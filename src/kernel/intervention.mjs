@@ -34,10 +34,21 @@ export const carryInterventions = async ({ state, prior, roots, evidenceStore })
     if(continuousPolicy(state)&&binding?.identityVersion!==3)continue;
     const parent = state.features.find(item => item.id === binding?.sourceFeatureId && roots.has(item.logicalRoot));
     if (!parent || binding.sourceDigest !== state.sourceDigest || state.features.some(item => item.id === feature.id)) continue;
-    assert(feature.allowedPaths.length === 0 && binding.contractDigest === featureContractDigest(parent)
+    const originalParent = prior.features.find(item => item.id === parent.id);
+    const result = feature.submissionId ? prior.submissions.find(item => item.submissionId === feature.submissionId) : null;
+    const changedContract = binding.contractDigest !== featureContractDigest(parent);
+    const diagnosis = result?.result?.outputs?.diagnosis?.value;
+    // A read-only unresolved diagnosis may remain audit evidence for a
+    // replaced contract. It cannot become an intervention on the new task.
+    const auditOnly = changedContract && continuousPolicy(state) && feature.state === 'completed'
+      && result?.result?.status === 'completed' && result.changedFiles?.length === 0
+      && result.evidenceRefs?.length && diagnosis?.conclusion === 'unresolved' && diagnosis.repairPaths?.length === 0
+      && (diagnosis.resolutionActions ?? []).every(item => item.kind === 'blocked')
+      && diagnosis.sourceSubmissionId === binding.sourceSubmissionId && diagnosis.contractDigest === binding.contractDigest
+      && originalParent && featureContractDigest(originalParent) === binding.contractDigest;
+    assert(feature.allowedPaths.length === 0 && (!changedContract || auditOnly)
       && state.metadata.interruptionLedger?.some(item => item.id === feature.id && item.sourceSubmissionId === binding.sourceSubmissionId),
     'INTERVENTION_CARRYOVER_INVALID', 'Diagnostic transfer requires its exact reservation and unchanged parent.');
-    const result = feature.submissionId ? prior.submissions.find(item => item.submissionId === feature.submissionId) : null;
     if (result) {
       assert(result.submissionDigest === digestJson(Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'submissionDigest')))
         && result.inputSourceDigest === result.outputSourceDigest && result.outputSourceDigest === state.sourceDigest,
@@ -49,13 +60,13 @@ export const carryInterventions = async ({ state, prior, roots, evidenceStore })
           && evidence.metadata.sourceDigest === result.inputSourceDigest,
         'INTERVENTION_CARRYOVER_EVIDENCE', 'Diagnostic transfer must verify the original evidence binding.');
       }
-      if(!state.submissions.some(s=>s.submissionId===result.submissionId))state.submissions.push(structuredClone(result));
       state.evidenceRefs = [...new Set([...state.evidenceRefs, ...result.evidenceRefs])];
+      if (auditOnly) continue;
+      if(!state.submissions.some(s=>s.submissionId===result.submissionId))state.submissions.push(structuredClone(result));
     }
     assert(['pending', 'completed', 'blocked', 'failed-budget'].includes(feature.state),
       'INTERVENTION_CARRYOVER_ACTIVE', 'Active diagnostic transport cannot transfer.');
     state.features.push(structuredClone(feature));
-    const originalParent=prior.features.find(f=>f.id===parent.id);
     const mixed=continuousPolicy(prior)&&prior.metadata.projectFilePolicy?.mode==='project-owned'&&hasMixedPrerequisiteDiagnosis(result?.result)
       &&prior.decisions.some(d=>d.kind==='execution-intervention-assessment'&&d.reviewSubmissionId===result.submissionId
         &&d.sourceSubmissionId===binding.sourceSubmissionId&&d.sourceDigest===state.sourceDigest

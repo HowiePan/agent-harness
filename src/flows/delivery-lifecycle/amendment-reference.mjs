@@ -13,6 +13,11 @@ export const readAmendmentReference = (revision, value, workspaceRoot) => {
     && /^[a-f0-9]{64}$/.test(ref.sha256 ?? ''),
   'PLAN_AMENDMENT_REFERENCE_INVALID', 'A compact result requires its pinned project-local delta.');
   const path = assertNoLinkPath(workspaceRoot, resolve(workspaceRoot, ref.path), 'amendment delta');
+  return readAmendmentDeltaFile(path, ref.sha256);
+};
+
+/** Read the observed file extent and reject growth before parsing. */
+export const readAmendmentDeltaFile = (path, expectedDigest) => {
   const fd = openSync(path, 'r');
   try {
     const info = fstatSync(fd); const limit = 128 * 1024 * 1024;
@@ -22,7 +27,8 @@ export const readAmendmentReference = (revision, value, workspaceRoot) => {
     assert(length === info.size && fstatSync(fd).size === info.size,
       'PLAN_AMENDMENT_INPUT_STALE', 'The pinned delta changed during reading.');
     const bytes = buffer.subarray(0, length);
-    assert(sha256(bytes) === ref.sha256, 'PLAN_AMENDMENT_INPUT_STALE', 'The pinned delta bytes changed.');
+    if (expectedDigest) assert(sha256(bytes) === expectedDigest,
+      'PLAN_AMENDMENT_INPUT_STALE', 'The pinned delta bytes changed.');
     return parseAmendmentJson(bytes.toString('utf8').replace(/^\uFEFF/, ''));
   } finally { closeSync(fd); }
 };

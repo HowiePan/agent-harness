@@ -2,7 +2,7 @@ import { digestJson } from '../common/canonical.mjs';
 import { assert } from '../common/errors.mjs';
 import { planApprovalSnapshot, planApprovalSatisfied, reviewedPlanProposal } from '../flows/delivery-lifecycle/plan-approval.mjs';
 import { validateAmendmentScope } from '../flows/delivery-lifecycle/plan-amendment.mjs';
-import { rejectedAmendmentDraftEvidence, selectAmendmentRetry } from './plan-amendment-retry.mjs';
+import { rejectedAmendmentDraftEvidence, returnedAmendmentDraft, selectAmendmentRetry } from './plan-amendment-retry.mjs';
 export { diffPlanFeatures } from '../flows/delivery-lifecycle/plan-diff.mjs';
 
 const planOutput = state => {
@@ -25,7 +25,7 @@ export const selectPlanRevisionParent = ({ intent, states }) => {
   && state.features.some(feature => feature.metadata?.stage === 'plan-review'))
     .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)));
   const selected = candidates.find(state => planOutput(state) && planApprovalSnapshot(state)) ?? candidates[0] ?? null;
-  if (intent.action === 'amend' && selected && rejectedAmendmentDraftEvidence(selected)) {
+  if (intent.action === 'amend' && selected && (rejectedAmendmentDraftEvidence(selected) || returnedAmendmentDraft(selected))) {
     const original = candidates.find(state => state.runId === selected.metadata.planRevision.parentRunId);
     if (original?.status === 'closed' && planApprovalSatisfied(original)
       && planApprovalSnapshot(original)?.planDigest === selected.metadata.planRevision.parentPlanDigest) return original;

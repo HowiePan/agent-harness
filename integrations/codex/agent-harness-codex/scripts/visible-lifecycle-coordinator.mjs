@@ -12,11 +12,12 @@ import { createCodexRolloutHostExchange } from '../lib/codex-rollout-host-exchan
 import { assertLocalProcessGateHost } from '../lib/local-process-gate-readiness.mjs';
 import { createHostExchangeDiagnosticWriter } from '../lib/host-exchange-diagnostics.mjs';
 import { resolveVisibleLifecycleIntentArgument } from '../lib/visible-lifecycle-intent-reference.mjs';
-import { createPlannedLifecycleEvent, createPreflightLifecycleEvent, preRunProcessGateRetry } from '../lib/visible-lifecycle-events.mjs';
+import { canRefreshReadinessLineage, createPlannedLifecycleEvent, createPreflightLifecycleEvent, preRunProcessGateRetry } from '../lib/visible-lifecycle-events.mjs';
 import { captureSourceManifest } from '../../../../src/platform/workflow/source-manifest.mjs';
 import { classifyLocalIncident } from '../../../../src/application/local-incident.mjs';
 import { resolveCommandIntent } from '../../../../src/platform/extensions/command-contract.mjs';
-import { selectImplementationContinuationRun, selectQualityContinuationRun } from '../../../../src/application/lifecycle-resume.mjs';
+import { selectAmendmentContinuationRun, selectImplementationContinuationRun, selectQualityContinuationRun } from '../../../../src/application/lifecycle-resume.mjs';
+import { readVerifiedRunHistory } from '../../../../src/application/authority-history-reader.mjs';
 import { retireUnresumableQualityRun } from '../../../../src/application/quality-run-retirement.mjs';
 import { describeInterruptionError } from '../../../../src/application/interruption-outcome.mjs';
 import { coordinationRecoveryDirective } from '../../../../src/application/coordination-recovery.mjs';
@@ -142,13 +143,22 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
     }
     let resume = null;
     let plan;
-    if (intent.command.action === 'implement' || intent.command.action === 'quality') {
+    if (['implement', 'quality', 'amend'].includes(intent.command.action)) {
       const extension = extensions.find(item => item.id === intent.project.extensionId);
       const resolved = extension?.commandManifest && resolveCommandIntent(extension.commandManifest, intent.command);
       if (resolved?.action !== intent.command.action) throw Object.assign(new Error('Lifecycle continuation requires the bound action.'), { code: 'VISIBLE_LIFECYCLE_CONTINUATION_COMMAND_INVALID' });
-      let states = await harness.authorityStore.list(descriptor.id);
-      let continuation = resolved.action === 'implement'
-        ? selectImplementationContinuationRun(states, resolved) : selectQualityContinuationRun(states, resolved);
+      const selectContinuation = resolved.action === 'implement' ? selectImplementationContinuationRun
+        : resolved.action === 'quality' ? selectQualityContinuationRun : selectAmendmentContinuationRun;
+      const readContinuation = async () => selectContinuation(
+        await readVerifiedRunHistory(harness.authorityStore, descriptor.id, {
+          include: state => Boolean(selectContinuation([state], resolved)),
+        }), resolved);
+      let continuation = await readContinuation();
+      // A changed registration or runtime uses the existing scoped replacement
+      // checks. Only identical bindings can resume the immutable old Plan.
+      if (resolved.action === 'amend' && continuation
+        && (continuation.metadata.projectDescriptorDigest !== descriptor.descriptorDigest
+          || continuation.artifactDigest !== releaseIdentity.artifactDigest)) continuation = null;
       if (resolved.action === 'quality' && continuation?.features.every(feature => feature.state === 'completed')
         && !continuation.leases.some(lease => lease.status === 'active')
         && !continuation.dispatches.some(dispatch => ['requested', 'assigned'].includes(dispatch.status))
@@ -161,8 +171,7 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
         await harness.kernel.finishRun(descriptor.id, continuation.runId,
           { status: 'incomplete', reason: 'quality-review-limit-reached', evidenceRefs: [...new Set(continuation.submissions.flatMap(item => item.evidenceRefs ?? []))] },
           { expectedRevision: continuation.revision, commandId: `${intent.commandId}.quality-prior-incomplete` });
-        states = await harness.authorityStore.list(descriptor.id);
-        continuation = selectQualityContinuationRun(states, resolved);
+        continuation = await readContinuation();
       }
       if (continuation) {
         if(continuation.metadata?.operatorStop?.requested && (continuation.leases.some(l=>l.status==='active')
@@ -190,7 +199,8 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
       if (continuation) {
         if (plan.run.profileId !== intent.project.profileId || plan.extension.id !== intent.project.extensionId
           || plan.intent.action !== resolved.action || plan.intent.target !== resolved.target
-          || plan.intent.workflowId !== resolved.workflowId || plan.intent.preset !== resolved.preset)
+          || plan.intent.workflowId !== resolved.workflowId || plan.intent.preset !== resolved.preset
+          || resolved.action === 'amend' && plan.intent.selector !== resolved.selector)
           throw Object.assign(new Error('Continuation Run differs from the verified Project binding.'), { code: 'VISIBLE_LIFECYCLE_CONTINUATION_BINDING_MISMATCH' });
       }
     }
@@ -219,7 +229,12 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
     assertMachineBoundQualityTransport(hostExchange, intent.command.action);
     if (developmentMode) assertLocalProcessGateHost({ recipes: descriptor.gateRecipes });
     const onGateProgress = event => emit({ kind: 'codex-visible-lifecycle-event', phase: 'gate-progress', commandId: intent.commandId, planDigest: plan.planDigest, event });
-    const preflight = await harness.createExecutionReadinessReport(plan, { onGateProgress });
+    let preflight = await harness.createExecutionReadinessReport(plan, { onGateProgress });
+    if (canRefreshReadinessLineage(preflight)) {
+      await harness.assertCurrentCommandPlan(plan);
+      onGateProgress({ phase: 'readiness-lineage-refresh', priorReportDigest: preflight.reportDigest });
+      preflight = await harness.createExecutionReadinessReport(plan, { onGateProgress });
+    }
     emit(createPreflightLifecycleEvent({ commandId: intent.commandId, intentDigest: intent.intentDigest, planDigest: plan.planDigest, report: preflight }));
     if (!preflight.executionReady) {
       if (localIncidentContext) {

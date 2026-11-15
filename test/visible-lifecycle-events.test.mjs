@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createPlannedLifecycleEvent, createPreflightLifecycleEvent, preRunProcessGateRetry } from '../integrations/codex/agent-harness-codex/lib/visible-lifecycle-events.mjs';
+import { canRefreshReadinessLineage, createPlannedLifecycleEvent, createPreflightLifecycleEvent, preRunProcessGateRetry } from '../integrations/codex/agent-harness-codex/lib/visible-lifecycle-events.mjs';
 
 test('visible lifecycle progress stays bounded before native Host requests', () => {
   const plan = {
@@ -63,5 +63,17 @@ test('captured-process denial permits one same-intent retry only before Run crea
   assert.equal(preRunProcessGateRetry({ error: { ...error, details: { processCode: 'ENOENT' } }, phase: 'planned' }), null);
   assert.equal(preRunProcessGateRetry({ error: { code: 'CODEX_HOST_EFFECT_UNCERTAIN' }, phase: 'planned' }), null);
   assert.equal(preRunProcessGateRetry({error:{code:'LOCAL_PROCESS_GATE_HOST_UNAVAILABLE',details:{processCode:'EPERM'}},phase:'planned'}),null);
+});
+
+test('visible preflight refreshes only an isolated lineage change', () => {
+  const changed = { id: 'run-lineage', ready: false, issues: [{ code: 'EXECUTION_READINESS_AUTHORITY_CHANGED' }] };
+  const protectedEffect = { id: 'visible-host-contract', ready: false, issues: [{ code: 'CODEX_HOST_EFFECT_UNCERTAIN' }] };
+  const ready = { id: 'workspace-source', ready: true, issues: [] };
+  assert.equal(canRefreshReadinessLineage({ executionReady: false, checks: [changed, ready] }), true);
+  assert.equal(canRefreshReadinessLineage({ executionReady: false, checks: [changed, protectedEffect] }), false);
+  assert.equal(canRefreshReadinessLineage({ executionReady: false, checks: [
+    { ...changed, issues: [...changed.issues, { code: 'RUN_LINEAGE_BLOCKED' }] },
+  ] }), false);
+  assert.equal(canRefreshReadinessLineage({ executionReady: true, checks: [ready] }), false);
 });
 import { assertLocalProcessGateHost } from '../integrations/codex/agent-harness-codex/lib/local-process-gate-readiness.mjs';

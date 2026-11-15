@@ -11,7 +11,11 @@ const within = (scope, path) => safe(scope) && (path === scope || path.startsWit
 const hash = value => /^[a-f0-9]{64}$/.test(value ?? '');
 
 /** A contained, abandoned Dispatch may leave a draft, never a completion. */
-export const assessInterruptedWorkspace = ({ state, before, after, effect }) => {
+export const assessInterruptedWorkspace = ({ state, before, after, effect, preparationPaths = [] }) => {
+  assert(Array.isArray(preparationPaths) && new Set(preparationPaths).size === preparationPaths.length
+    && preparationPaths.every(path => safe(path) && (path === 'harness.json' || path.startsWith('docs/versions/')))
+    && (!preparationPaths.length || state.metadata?.operatorStop?.requested === true), code,
+  'Only exact planning preparations of a user-stopped Run may accompany a draft.');
   assert(state.metadata?.commandIntent?.action === 'implement'
     && !['closed', 'failed', 'incomplete', 'superseded'].includes(state.status)
     && !state.leases.some(item => item.status === 'active')
@@ -49,7 +53,8 @@ export const assessInterruptedWorkspace = ({ state, before, after, effect }) => 
     && (outcome.disposition !== 'absent-after-interrupt' || hash(outcome.observationRequestDigest));
   const terminal = outcome?.disposition === 'already-terminal'
     && outcome.observedAgentName === lease.agentId && hash(outcome.observationRequestDigest);
-  assert(effect.state === 'contained' && outcome?.reason === 'preflight-reconciliation' && (interrupted || terminal)
+  assert(effect.state === 'contained' && (outcome?.reason === 'preflight-reconciliation'
+    || outcome?.reason === 'development-run-recovery' && state.metadata?.operatorStop?.requested === true) && (interrupted || terminal)
     && effect.canonicalAgentName === lease.agentId && effect.nativeTaskName === spawn.nativeTaskName
     && effect.sessionId === spawn.sessionId && effect.requestDigest === spawn.requestDigest
     && effect.binding?.projectId === state.projectId && effect.binding.runId === state.runId
@@ -62,7 +67,7 @@ export const assessInterruptedWorkspace = ({ state, before, after, effect }) => 
   'Source snapshots must bind the Dispatch baseline and the actual workspace.');
   const changedFiles = diffWorkspaceSnapshots(before, after);
   assert(changedFiles.length > 0 && changedFiles.every(path => safe(path)
-    && feature.allowedPaths.some(scope => within(scope, path))
+    && (feature.allowedPaths.some(scope => within(scope, path)) || preparationPaths.includes(path))
     && !(feature.forbiddenPaths ?? []).some(scope => within(scope, path))
     && !(feature.metadata?.verificationOutputPaths ?? []).some(scope => within(scope, path))), code,
   'Every preserved draft change must be inside the original source scope.');
@@ -81,7 +86,17 @@ const assertSnapshotEvidence = (record, state, dispatch) => {
 
 /** Application maintenance transaction: source provenance only; no Submission is invented. */
 export const recoverInterruptedWorkspace = async ({ state, project, authorityStore, evidenceStore,
-  controlRoot, dataRoot, commandId, patchReceiptDigest = null, readHostEffect = null }) => {
+  controlRoot, dataRoot, commandId, patchReceiptDigest = null, readHostEffect = null,
+  amendmentPreparation = null, maintenanceFiles = [] }) => {
+  let preparationPaths = [];
+  if (amendmentPreparation) {
+    const { readPlanAmendmentScope } = await import('./plan-amendment-artifacts.mjs');
+    const request = project.policy?.planChangeRequests?.[amendmentPreparation];
+    const scope = await readPlanAmendmentScope(request, state.metadata.workspace.root);
+    preparationPaths = scope.baselineCompatibilityPaths ?? [];
+    assert(hash(patchReceiptDigest) && state.metadata?.operatorStop?.requested === true, code,
+      'Amendment draft preservation requires a bound maintenance patch and a user stop.');
+  }
   const after = await captureWorkspace(state.metadata.workspace.root, { excluded: project.workspace.excluded ?? [] });
   if (after.digest === state.sourceDigest) return state;
   const candidates = state.dispatches.filter(item => item.status === 'superseded'
@@ -97,7 +112,14 @@ export const recoverInterruptedWorkspace = async ({ state, project, authoritySto
   const record = await evidenceStore.read(dispatch.sourceSnapshotRef);
   assertSnapshotEvidence(record, state, dispatch);
   const before = JSON.parse(record.bytes.toString('utf8'));
-  const { feature, changedFiles } = assessInterruptedWorkspace({ state, before, after, effect });
+  const { feature, changedFiles } = assessInterruptedWorkspace({ state, before, after, effect, preparationPaths });
+  assert(Array.isArray(maintenanceFiles) && new Set(maintenanceFiles.map(f => f.path)).size === maintenanceFiles.length
+    && (!maintenanceFiles.length || hash(patchReceiptDigest) && state.metadata?.operatorStop?.requested === true)
+    && maintenanceFiles.every(f => changedFiles.includes(f.path) && !preparationPaths.includes(f.path)
+      && hash(f.beforeSha256) && hash(f.afterSha256)
+      && before.files.find(x => x.path === f.path)?.sha256 === f.beforeSha256
+      && after.files.find(x => x.path === f.path)?.sha256 === f.afterSha256), code,
+  'Maintenance attribution requires distinct exact before/after bytes inside the original write scope.');
   const body = { kind: 'interrupted-workspace-draft', version: '1.0', projectId: state.projectId,
     runId: state.runId, epoch: state.epoch, generation: state.generation,
     priorAuthorityDigest: state.authorityDigest, priorRevision: state.revision,
@@ -105,7 +127,9 @@ export const recoverInterruptedWorkspace = async ({ state, project, authoritySto
     packetDigest: dispatch.packetDigest, hostEffectDigest: effect.effectDigest,
     sourceSnapshotRef: dispatch.sourceSnapshotRef, fromSourceDigest: before.digest, toSourceDigest: after.digest,
     changedFiles, changedFilesDigest: digestJson(changedFiles), snapshot: after,
-    attribution: 'unsubmitted-interrupted-dispatch-draft', patchReceiptDigest };
+    attribution: 'unsubmitted-interrupted-dispatch-draft', patchReceiptDigest,
+    ...(amendmentPreparation ? { amendmentPreparation, preparationPaths } : {}),
+    ...(maintenanceFiles.length ? { maintenanceFiles } : {}) };
   const evidence = await evidenceStore.put(body, { mediaType: 'application/json', projectId: state.projectId,
     runId: state.runId, epoch: state.epoch, generation: state.generation,
     featureId: feature.id, dispatchId: dispatch.dispatchId, sourceDigest: before.digest,
@@ -170,7 +194,14 @@ export const readInterruptedWorkspaceDraft = async ({ state, evidenceStore, cont
     submissions: state.submissions.filter(item => item.generation < body.generation),
     events: state.events.filter(item => item.sequence < event.sequence) };
   const assessed = assessInterruptedWorkspace({ state: prior,
-    before: JSON.parse(baselineRecord.bytes.toString('utf8')), after: body.snapshot, effect });
+    before: JSON.parse(baselineRecord.bytes.toString('utf8')), after: body.snapshot, effect,
+    preparationPaths: body.preparationPaths ?? [] });
+  const original = JSON.parse(baselineRecord.bytes.toString('utf8'));
+  assert((body.maintenanceFiles ?? []).every(f => body.changedFiles.includes(f.path)
+    && !(body.preparationPaths ?? []).includes(f.path)
+    && original.files.find(x => x.path === f.path)?.sha256 === f.beforeSha256
+    && body.snapshot.files.find(x => x.path === f.path)?.sha256 === f.afterSha256), code,
+  'Maintenance attribution changed after sealing.');
   assert(digestJson(assessed.changedFiles) === body.changedFilesDigest
     && digestJson(body.changedFiles) === body.changedFilesDigest, code, 'Draft source delta changed.');
   return { ...claim, changedFiles: body.changedFiles, featureId: body.featureId, patchReceiptDigest: body.patchReceiptDigest };

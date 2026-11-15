@@ -2,12 +2,27 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolve } from 'node:path';
 import { digestJson, withoutKeys } from '../src/common/canonical.mjs';
-import { amendmentReviewRecoveryIntent, createAmendmentReviewRecoveryPlan, interruptedAmendmentReviewDraft, interruptedAmendmentTransportDraft } from '../src/application/development-amendment-review-recovery.mjs';
+import { amendmentReviewRecoveryIntent, capacityBlockedAmendmentDraft, createAmendmentReviewRecoveryPlan,
+  interruptedAmendmentPlanningDraft, interruptedAmendmentReviewDraft, interruptedAmendmentTransportDraft,
+  interruptedLeasedAmendmentDraft } from '../src/application/development-amendment-review-recovery.mjs';
+import { featureContractDigest } from '../src/common/interruption-contract.mjs';
+import { assertDevelopmentRunRecoveryEffects } from '../src/application/development-run-recovery.mjs';
+import { verifyBlockedDraftArtifacts } from '../src/application/plan-amendment-draft-artifacts.mjs';
 import { selectAmendmentRetry } from '../src/application/plan-amendment-retry.mjs';
 import { assertPlanningReplacementScope } from '../src/application/development-planning-recovery.mjs';
 import { planApprovalSnapshot } from '../src/flows/delivery-lifecycle/plan-approval.mjs';
 import { deriveQualityTargetSnapshot } from '../src/platform/execution/quality-target.mjs';
 import { feature } from './test-support.mjs';
+
+test('identity-only retired history cannot be promoted into a recoverable read-only review', () => {
+  const { state } = fixture();
+  state.status = 'superseded';
+  state.metadata.supersededReason = 'development-h3-recovery:' + 'a'.repeat(64);
+  for (const value of [undefined, null, '']) {
+    state.features.find(f => f.id === 'review').allowedPaths = value;
+    assert.equal(interruptedAmendmentReviewDraft(state), null);
+  }
+});
 
 const fixture = () => {
   const snapshot = { protocolVersion: '1.0', root: resolve('.tmp/project'),
@@ -54,6 +69,317 @@ test('review recovery preserves committed draft and baseline ancestry without tr
   retired.status = 'superseded'; retired.metadata.supersededReason = `development-h3-recovery:${input.patchReceiptDigest}`;
   retired.leases[0].status = 'superseded'; retired.dispatches[1].status = 'superseded';
   assert.deepEqual(amendmentReviewRecoveryIntent({ ...input, state: retired }), intent);
+});
+
+test('recovery carries verified rejection feedback as draft input without an Authority Finding', () => {
+  const input = fixture();
+  const reviewFeedback = { dispatchId: 'review-dispatch', evidenceRef: 'review-evidence',
+    findings: ['PR-1'], findingDetails: [{ id: 'PR-1', summary: 'Recheck the current candidate.' }] };
+  const intent = amendmentReviewRecoveryIntent({ ...input, reviewFeedback });
+  assert.deepEqual(intent.planRevision.recoveryDraft.reviewFeedback, reviewFeedback);
+  assert.equal(intent.planRevision.recoveryDraft.acceptance, 'unaccepted-requires-planning-and-review');
+  assert.deepEqual(input.state.findings, []);
+  assert.deepEqual(input.state.decisions, []);
+});
+
+test('interrupted review verifies its committed candidate without attributing carried attempts to its Run', async () => {
+  const { state, snapshot } = fixture();
+  const before = { ...snapshot, files: [], digest: digestJson([]) };
+  const [planner] = state.submissions;
+  planner.inputSourceDigest = before.digest;
+  planner.submissionDigest = digestJson(withoutKeys(planner, ['submissionDigest']));
+  Object.assign(state.dispatches[0], { featureId: 'plan', sourceSnapshotRef: 'source',
+    featureSnapshot: { metadata: { stage: 'version-planning' } } });
+  state.metadata.attemptCarryover = { submissionIds: ['prior-run-attempt'] };
+  state.submissions.unshift({ submissionId: 'prior-run-attempt', dispatchId: 'prior-dispatch', featureId: 'plan',
+    changedFiles: ['docs/draft/from-prior-run.json'], result: { status: 'blocked', failureClass: 'planning-incomplete' } });
+  const identity = { projectId: state.projectId, runId: state.runId, sourceDigest: before.digest };
+  const evidenceStore = { read: async ref => {
+    if (ref === 'source') return { metadata: identity, bytes: Buffer.from(JSON.stringify(before)) };
+    assert.equal(ref, 'evidence');
+    return { metadata: { ...identity, dispatchId: 'dispatch', featureId: 'plan' }, bytes: Buffer.from(JSON.stringify({
+      sourceSnapshotRef: 'source', result: planner.result, inputSourceDigest: before.digest, outputSourceDigest: snapshot.digest,
+    })) };
+  } };
+  const options = { drafts: [state], snapshot, evidenceStore, artifactRoot: 'docs/draft' };
+  assert.deepEqual(await verifyBlockedDraftArtifacts(options), new Set(planner.changedFiles));
+  await assert.rejects(verifyBlockedDraftArtifacts({ ...options, snapshot: before }),
+    { code: 'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED' });
+});
+
+test('unleased planning interruption seals a partial draft only after an exact native fence', () => {
+  const input = fixture();
+  const { state, snapshot, project } = input;
+  state.metadata.continuousExecution = { version: 'continuous-execution/1' };
+  state.features[0].state = 'dispatched';
+  state.features[1].state = 'pending';
+  const digest = 'a'.repeat(64);
+  const submission = state.submissions[0];
+  submission.result = { status: 'failed', failureClass: 'planning-incomplete' };
+  submission.submissionDigest = digestJson(withoutKeys(submission, ['submissionDigest']));
+  Object.assign(state.dispatches[0], { featureId: 'plan', packetDigest: digest });
+  state.dispatches[1] = { dispatchId: 'unleased', featureId: 'plan', status: 'requested', packetDigest: digest,
+    sourceDigest: snapshot.digest, sourceSnapshotRef: 'exact-source-evidence' };
+  state.leases = [{ status: 'released', dispatchId: 'dispatch', leaseId: 'old-lease', agentId: '/root/old',
+    runtimeReceipt: { hostSpawnReceipt: { effectId: 'old-effect', nativeTaskName: '/root/old', sessionId: 'old-session',
+      requestDigest: digest }, prompt: { promptDigest: digest } } }];
+  const old = { effectId: 'old-effect', state: 'settled', canonicalAgentName: '/root/old', nativeTaskName: '/root/old',
+    sessionId: 'old-session', requestDigest: digest, outcome: { disposition: 'result-observed' },
+    binding: { projectId: state.projectId, runId: state.runId, dispatchId: 'dispatch', packetDigest: digest, promptDigest: digest } };
+  const effect = { effectId: 'new-effect', state: 'agent-observed', canonicalAgentName: '/root/new', nativeTaskName: '/root/new',
+    binding: { ...old.binding, dispatchId: 'unleased' } };
+  const intent = amendmentReviewRecoveryIntent(input);
+  assert.equal(intent.planRevision.recoveryDraft.kind, 'interrupted-amendment-planning/1');
+  assert.deepEqual(intent.planRevision.recoveryDraft.changedFiles, submission.changedFiles);
+  assert.deepEqual(intent.planRevision.implementationBaselines[0].retirementChain, ['earlier-draft', 'interrupted']);
+  assert.equal(interruptedAmendmentPlanningDraft(state).transport.dispatchId, 'unleased');
+  assert.throws(() => assertDevelopmentRunRecoveryEffects(state, [old, effect]), { code: 'DEVELOPMENT_RUN_HOST_EFFECT_PENDING' });
+  effect.state = 'contained';
+  effect.outcome = { reason: 'development-run-recovery-unleased', disposition: 'absent-after-interrupt', target: '/root/new',
+    observationRequestDigest: digest, interruptRequestDigest: digest, interruptResultDigest: digest, verificationRequestDigest: digest };
+  assertDevelopmentRunRecoveryEffects(state, [old, effect]);
+  const plan = { intent, project, logicalTaskKey: 'logical', stopCondition: state.metadata.stopCondition,
+    run: { sourceDigest: snapshot.digest, executionWorkspaceRoot: snapshot.root, features: state.features } };
+  assertPlanningReplacementScope({ retired: state, plan, project, before: snapshot, after: snapshot });
+  const retired = structuredClone(state);
+  retired.status = 'superseded';
+  retired.dispatches[1].status = 'superseded';
+  retired.metadata.supersededReason = `development-h3-recovery:${input.patchReceiptDigest}`;
+  assert.deepEqual(amendmentReviewRecoveryIntent({ ...input, state: retired }), intent);
+  const drifted = structuredClone(snapshot);
+  drifted.files[0].sha256 = 'f'.repeat(64);
+  drifted.digest = digestJson(drifted.files);
+  assert.throws(() => amendmentReviewRecoveryIntent({ ...input, snapshot: drifted }), { code: 'DEVELOPMENT_AMENDMENT_REVIEW_RECOVERY_UNSAFE' });
+});
+
+test('partial drafts verify rewritten files and never attribute carried paths to the current Run', async () => {
+  const { state, snapshot } = fixture();
+  const path = snapshot.files[0].path;
+  const extra = { ...snapshot.files[0], path: 'docs/draft/checkpoint.json' };
+  const snap = files => ({ ...snapshot, files, digest: digestJson(files) });
+  const before = snap([]), between = snap([{ ...snapshot.files[0], sha256: 'c'.repeat(64) }, extra]);
+  const records = new Map();
+  const evidenceStore = { read: async ref => records.get(ref) };
+  const record = (ref, sourceDigest, payload, binding = {}) => records.set(ref, {
+    metadata: { projectId: state.projectId, runId: state.runId, sourceDigest, ...binding },
+    bytes: Buffer.from(JSON.stringify(payload)),
+  });
+  const commit = (id, input, output, changedFiles) => {
+    const dispatchId = `dispatch-${id}`, sourceSnapshotRef = `source-${id}`, ref = `result-${id}`;
+    const result = { status: 'failed', failureClass: 'planning-incomplete',
+      blocker: { kind: 'verification', summary: 'Unresolved proof order' } };
+    const row = { submissionId: id, featureId: 'plan', dispatchId, evidenceRefs: [ref], changedFiles, result,
+      inputSourceDigest: input.digest, outputSourceDigest: output.digest };
+    row.submissionDigest = digestJson(row);
+    record(sourceSnapshotRef, input.digest, input);
+    record(ref, input.digest, { sourceSnapshotRef, result, inputSourceDigest: input.digest, outputSourceDigest: output.digest },
+      { dispatchId, featureId: 'plan' });
+    state.submissions.push(row);
+    state.dispatches.push({ dispatchId, featureId: 'plan', status: 'committed', submissionId: id, sourceSnapshotRef,
+      featureSnapshot: { metadata: { stage: 'version-planning' } } });
+  };
+  state.submissions = []; state.dispatches = []; state.leases = [];
+  state.metadata.continuousExecution = { version: 'continuous-execution/1' };
+  state.features[0].state = 'dispatched'; state.features[1].state = 'pending';
+  commit('first', before, between, [path, extra.path]);
+  commit('second', between, snapshot, [path, extra.path]);
+  state.dispatches.push({ dispatchId: 'unleased', featureId: 'plan', status: 'requested', sourceDigest: snapshot.digest,
+    sourceSnapshotRef: 'current-source' });
+  const input = { drafts: [state], snapshot, evidenceStore, artifactRoot: 'docs/draft' };
+  assert.deepEqual(await verifyBlockedDraftArtifacts(input), new Set([path, extra.path]));
+  await assert.rejects(verifyBlockedDraftArtifacts({ ...input, snapshot: between }), { code: 'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED' });
+
+  // A later Run carries attempts for accounting but has no local transport
+  // for them. Its own committed draft still needs the full source chain.
+  state.status = 'ready';
+  state.dispatches.pop();
+  Object.assign(state.features[0], { state: 'blocked', submissionId: 'second', blocker: state.submissions.at(-1).result.blocker });
+  state.metadata.attemptCarryover = { submissionIds: ['prior-run-attempt'] };
+  state.submissions.unshift({ submissionId: 'prior-run-attempt', featureId: 'plan',
+    changedFiles: ['docs/draft/from-prior-run.json'], result: { status: 'blocked', failureClass: 'protected-plan-blocker' } });
+  assert.deepEqual(await verifyBlockedDraftArtifacts(input), new Set([path, extra.path]));
+  await assert.rejects(verifyBlockedDraftArtifacts({ ...input, snapshot: between }), { code: 'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED' });
+});
+
+test('a committed capacity blocker recovers only the original planning bytes and matching read-only diagnosis', async () => {
+  const input = fixture(), { state, snapshot, project } = input;
+  const [planner, review] = state.features;
+  Object.assign(planner, { state: 'blocked', acceptance: [],
+    blocker: { kind: 'protected', code: 'PLAN_AMENDMENT_TOO_LARGE', summary: 'Capacity' } });
+  review.state = 'pending';
+  state.status = 'ready'; state.leases = []; state.dispatches = []; state.submissions = [];
+  state.metadata.continuousExecution = { version: 'continuous-execution/1' };
+  state.metadata.attemptCarryover = { submissionIds: ['earlier'] };
+  state.submissions.push({ submissionId: 'earlier', featureId: planner.id, changedFiles: ['docs/draft/earlier.json'],
+    result: { status: 'failed', failureClass: 'planning-incomplete' } });
+  const spec = { sourceSubmissionId: 'submission', sourceFeatureId: planner.id, sourceDigest: snapshot.digest,
+    contractDigest: featureContractDigest(planner) };
+  state.metadata.interruptionLedger = [{ id: 'diagnosis', sourceSubmissionId: spec.sourceSubmissionId }];
+  state.features.push({ id: 'diagnosis', kind: 'execution-diagnostic', state: 'completed',
+    submissionId: 'diagnostic-result', allowedPaths: [], metadata: { intervention: spec } });
+  const before = { ...snapshot, files: [], digest: digestJson([]) };
+  const records = new Map();
+  const commit = (submissionId, featureId, from, changedFiles, result) => {
+    const dispatchId = `dispatch-${submissionId}`, sourceSnapshotRef = `source-${submissionId}`;
+    const source = { projectId: state.projectId, runId: state.runId, sourceDigest: from.digest };
+    const inputSourceDigest = from.digest, outputSourceDigest = snapshot.digest;
+    const row = { submissionId, featureId, dispatchId, evidenceRefs: [submissionId], changedFiles,
+      inputSourceDigest, outputSourceDigest, result };
+    row.submissionDigest = digestJson(row);
+    state.submissions.push(row);
+    state.dispatches.push({ dispatchId, featureId, sourceSnapshotRef, sourceDigest: from.digest, status: 'committed',
+      submissionId, featureSnapshot: { metadata: { stage: 'version-planning' } } });
+    records.set(sourceSnapshotRef, { metadata: source, bytes: Buffer.from(JSON.stringify(from)) });
+    records.set(submissionId, { metadata: { ...source, featureId, dispatchId },
+      bytes: Buffer.from(JSON.stringify({ inputSourceDigest, outputSourceDigest, sourceSnapshotRef, result })) });
+    return row;
+  };
+  commit('submission', planner.id, before, [snapshot.files[0].path], {
+    status: 'blocked', failureClass: 'protected-plan-blocker', blocker: planner.blocker });
+  const diagnostic = commit('diagnostic-result', 'diagnosis', snapshot, [], {
+    status: 'completed', outputs: { diagnosis: { value: { sourceSubmissionId: spec.sourceSubmissionId,
+      contractDigest: spec.contractDigest, conclusion: 'unresolved', repairPaths: [] } } } });
+  assert.equal(capacityBlockedAmendmentDraft(state).diagnostic, diagnostic);
+  const intent = amendmentReviewRecoveryIntent(input);
+  assert.equal(intent.planRevision.recoveryDraft.diagnosticSubmissionId, diagnostic.submissionId);
+  const plan = { intent, project, logicalTaskKey: 'logical', stopCondition: state.metadata.stopCondition,
+    run: { sourceDigest: snapshot.digest, executionWorkspaceRoot: snapshot.root, features: [planner, review] } };
+  assertPlanningReplacementScope({ retired: state, plan, project, before: snapshot, after: snapshot });
+  const verification = { drafts: [state], snapshot, artifactRoot: 'docs/draft',
+    evidenceStore: { read: async ref => records.get(ref) } };
+  assert.deepEqual(await verifyBlockedDraftArtifacts(verification), new Set([snapshot.files[0].path]));
+  await assert.rejects(verifyBlockedDraftArtifacts({ ...verification, snapshot: before }),
+    { code: 'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED' });
+  records.get(diagnostic.submissionId).metadata.sourceDigest = before.digest;
+  await assert.rejects(verifyBlockedDraftArtifacts(verification), { code: 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID' });
+  diagnostic.changedFiles = [snapshot.files[0].path];
+  diagnostic.submissionDigest = digestJson(withoutKeys(diagnostic, ['submissionDigest']));
+  assert.equal(capacityBlockedAmendmentDraft(state), null);
+});
+
+test('leased planning recovery keeps observed draft files unaccepted and rejects writes beyond the registered root', () => {
+  const input = fixture(), { state, project, snapshot: before } = input;
+  state.metadata.continuousExecution = { version: 'continuous-execution/1' };
+  state.features[0].state = 'running'; state.features[1].state = 'pending';
+  state.submissions = [];
+  state.dispatches = [{ dispatchId: 'leased', status: 'assigned', featureId: 'plan', sourceDigest: before.digest,
+    sourceSnapshotRef: 'exact-input' }];
+  state.leases = [{ dispatchId: 'leased', status: 'active', featureId: 'plan', runtimeReceipt: { hostSpawnReceipt: {} } }];
+  const draft = interruptedLeasedAmendmentDraft(state);
+  assert.equal(draft.transport.dispatchId, 'leased');
+  const verify = path => {
+    const files = [...before.files, { path, sha256: 'c'.repeat(64), size: 1 }];
+    const after = { ...before, files, digest: digestJson(files) };
+    const intent = amendmentReviewRecoveryIntent({ ...input, snapshot: after, leased: { draft, changedFiles: [path] } });
+    assert.equal(intent.planRevision.recoveryDraft.kind, 'interrupted-leased-amendment-planning/1');
+    assert.equal(intent.planRevision.recoveryDraft.submissionId, undefined);
+    const plan = { intent, project, logicalTaskKey: 'logical', stopCondition: state.metadata.stopCondition,
+      run: { sourceDigest: after.digest, executionWorkspaceRoot: after.root, features: state.features } };
+    return assertPlanningReplacementScope({ retired: state, plan, project, before, after });
+  };
+  assert.deepEqual(verify('docs/draft/checkpoint.json').changedPaths, ['docs/draft/checkpoint.json']);
+  assert.throws(() => verify('docs/outside.json'), { code: 'DEVELOPMENT_PLANNING_RECOVERY_SCOPE_CHANGED' });
+  state.submissions.push({ dispatchId: 'leased', featureId: 'plan' });
+  assert.equal(interruptedLeasedAmendmentDraft(state), null);
+});
+
+test('leased review revision recovery accepts only the completed review chain and its explained findings', () => {
+  const { state, snapshot } = fixture();
+  state.metadata.continuousExecution = { version: 'continuous-execution/1' };
+  state.metadata.planRevision.replacesAmendment = { preservedDraft: { reviewRoundsUsed: 8 } };
+  const [plan, review] = state.features;
+  Object.assign(review, { state: 'completed', submissionId: 'review-submission' });
+  const reviewed = { submissionId: review.submissionId, featureId: review.id, dispatchId: 'review-dispatch',
+    inputSourceDigest: snapshot.digest, outputSourceDigest: snapshot.digest, evidenceRefs: ['review-evidence'], changedFiles: [],
+    result: { status: 'completed', outputs: { 'plan-review': { value: { approved: false, findings: ['finding'] } } } } };
+  reviewed.submissionDigest = digestJson(reviewed);
+  state.submissions.push(reviewed);
+  for (const row of state.submissions) Object.assign(state.dispatches.find(item => item.dispatchId === row.dispatchId), {
+    status: 'committed', submissionId: row.submissionId, featureId: row.featureId,
+    sourceDigest: row.inputSourceDigest, sourceSnapshotRef: `${row.featureId}-input`,
+  });
+  const planner = { ...plan, id: 'plan-2', state: 'running', dependsOn: [review.id], metadata: { ...plan.metadata,
+    planReviewRound: 2, planReviewFeedback: { priorReviewFeatureId: review.id, findings: ['finding'], findingDetails: [{ id: 'finding' }] } } };
+  state.features.push(planner, { ...review, id: 'review-2', state: 'pending', dependsOn: [planner.id],
+    metadata: { ...review.metadata, planReviewRound: 2 } });
+  state.dispatches.push({ dispatchId: 'leased', featureId: planner.id, status: 'assigned', sourceDigest: snapshot.digest,
+    sourceSnapshotRef: 'revision-input' });
+  state.leases = [{ dispatchId: 'leased', status: 'active', featureId: planner.id, runtimeReceipt: { hostSpawnReceipt: {} } }];
+  state.findings = [{ id: 'finding', status: 'open' }];
+  const draft = interruptedLeasedAmendmentDraft(state);
+  assert.equal(draft.planner.id, planner.id);
+  assert.equal(draft.priorReview, reviewed);
+  assert.deepEqual(draft.history, state.submissions);
+  reviewed.result.outputs['plan-review'].value.approved = true;
+  reviewed.submissionDigest = digestJson(withoutKeys(reviewed, ['submissionDigest']));
+  assert.equal(interruptedLeasedAmendmentDraft(state), null);
+  reviewed.result.outputs['plan-review'].value.approved = false;
+  reviewed.submissionDigest = digestJson(withoutKeys(reviewed, ['submissionDigest']));
+  state.findings.push({ id: 'unrelated', status: 'open' });
+  assert.equal(interruptedLeasedAmendmentDraft(state), null);
+});
+
+test('a retired leased draft and its committed partial history need exact scoped snapshots and a sealed successor', async () => {
+  const { state, snapshot: before, patchReceiptDigest } = fixture();
+  const path = before.files[0].path;
+  const earlierPath = 'docs/draft/earlier.json';
+  before.files.push({ path: earlierPath, sha256: 'b'.repeat(64), size: 1 });
+  before.digest = digestJson(before.files);
+  state.sourceDigest = before.digest;
+  const files = [{ ...before.files[0], sha256: 'c'.repeat(64) }];
+  files.push(before.files[1]);
+  const after = { ...before, files, digest: digestJson(files) };
+  const initial = { ...before, files: [], digest: digestJson([]) };
+  Object.assign(state, { status: 'superseded', epoch: 1, generation: 1, submissions: [] });
+  Object.assign(state.metadata, { continuousExecution: { version: 'continuous-execution/1' },
+    supersededByRunId: 'successor', supersedePlanDigest: 'f'.repeat(64),
+    supersededReason: `development-h3-recovery:${patchReceiptDigest}` });
+  state.features[0].state = 'running';
+  state.features[1].state = 'pending';
+  const transport = { dispatchId: 'leased', featureId: 'plan', status: 'superseded',
+    sourceDigest: before.digest, sourceSnapshotRef: 'original-source', epoch: 1, generation: 1 };
+  const partial = { submissionId: 'partial', dispatchId: 'first', featureId: 'plan',
+    evidenceRefs: ['partial-result'], changedFiles: [path, earlierPath],
+    inputSourceDigest: initial.digest, outputSourceDigest: before.digest,
+    result: { status: 'blocked', failureClass: 'planning-incomplete' } };
+  partial.submissionDigest = digestJson(partial);
+  state.submissions = [partial];
+  state.dispatches = [{ dispatchId: 'first', featureId: 'plan', status: 'committed', submissionId: 'partial',
+    sourceDigest: initial.digest, sourceSnapshotRef: 'initial-source' }, transport];
+  state.leases = [{ dispatchId: 'leased', featureId: 'plan', status: 'superseded',
+    runtimeReceipt: { hostSpawnReceipt: {} } }];
+  const successor = { runId: 'successor', submissions: [], features: [], metadata: {
+    lifecyclePlanDigest: state.metadata.supersedePlanDigest, planRevision: { recoveryDraft: {
+      kind: 'interrupted-leased-amendment-planning/1', priorRunId: state.runId, retiredRunId: state.runId,
+      patchReceiptDigest, sourceDigest: after.digest, inputSourceDigest: before.digest, dispatchId: transport.dispatchId,
+      sourceSnapshotRef: transport.sourceSnapshotRef, changedFiles: [path], acceptance: 'unaccepted-requires-planning-and-review',
+    } },
+  } };
+  const evidenceStore = { read: async ref => {
+    const identity = { projectId: state.projectId, runId: state.runId };
+    if (ref === 'initial-source') return { metadata: { ...identity, sourceDigest: initial.digest },
+      bytes: Buffer.from(JSON.stringify(initial)) };
+    if (ref === 'partial-result') return { metadata: { ...identity, sourceDigest: initial.digest,
+      featureId: 'plan', dispatchId: 'first' }, bytes: Buffer.from(JSON.stringify({
+      inputSourceDigest: initial.digest, outputSourceDigest: before.digest, sourceSnapshotRef: 'initial-source',
+      result: partial.result,
+    })) };
+    assert.equal(ref, transport.sourceSnapshotRef);
+    return { metadata: { ref, projectId: state.projectId, runId: state.runId, epoch: 1, generation: 1,
+      featureId: null, dispatchId: null, sourceDigest: before.digest, artifactDigest: state.artifactDigest,
+      labels: ['workspace-snapshot'], mediaType: 'application/json' }, bytes: Buffer.from(JSON.stringify(before)) };
+  } };
+  const options = { drafts: [state, successor], snapshot: after, evidenceStore, artifactRoot: 'docs/draft' };
+  assert.deepEqual(await verifyBlockedDraftArtifacts(options), new Set([path, earlierPath]));
+  await assert.rejects(verifyBlockedDraftArtifacts({ ...options, drafts: [state] }),
+    { code: 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID' });
+  await assert.rejects(verifyBlockedDraftArtifacts({ ...options, snapshot: before }),
+    { code: 'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED' });
+  await assert.rejects(verifyBlockedDraftArtifacts({ ...options, snapshot: { ...after, files: [after.files[0]] } }),
+    { code: 'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED' });
+  partial.outputSourceDigest = initial.digest;
+  partial.submissionDigest = digestJson(withoutKeys(partial, ['submissionDigest']));
+  assert.equal(interruptedLeasedAmendmentDraft(state), null);
 });
 
 test('review recovery rejects changed source, scope, evidence, writes, approval and completed review', () => {

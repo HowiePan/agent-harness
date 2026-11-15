@@ -4,6 +4,7 @@ import { defineNodeTaskContract, taskFeatureProjection } from '../../common/task
 import { validateDeliveryBatches, deliveryBatchProjection, DELIVERY_BATCH_POLICY } from './delivery-batches.mjs';
 import { approvedImplementationValueSchema } from './contracts/index.mjs';
 import { digestJson } from '../../common/canonical.mjs';
+import { isStagedDelivery } from './staged-delivery.mjs';
 
 const compactProposal = proposal => {
   const { deliveryBatches: _batches, ...value } = proposal;
@@ -11,10 +12,12 @@ const compactProposal = proposal => {
 };
 
 /** Lower approved deliveries to ordinary native Agent Features, never a CLI worker. */
-export const compileDeliveryBatches = feature => {
+export const compileDeliveryBatches = (feature, { milestoneGraph = null, completedProposalIds = new Set(), packageId } = {}) => {
   const proposal = feature.metadata.approvedProposal;
   if (proposal.deliveryPolicy !== DELIVERY_BATCH_POLICY) return [feature];
   const plan = validateDeliveryBatches(proposal);
+  assert(!isStagedDelivery(proposal) || milestoneGraph && typeof packageId === 'function',
+    'DELIVERY_MILESTONE_GRAPH_REQUIRED', 'Staged batches must lower through the complete approved milestone graph.');
   const lineage = [proposal];
   while (lineage.at(-1).splitFrom) lineage.push(feature.metadata.approvedDeliveryPlan.proposedFeatures.find(item => item.id === lineage.at(-1).splitFrom));
   const sourcePlan = { proposedFeatures: lineage.map(compactProposal) };
@@ -22,6 +25,16 @@ export const compileDeliveryBatches = feature => {
   const obligationSetDigest = digestJson(plan.batches.flatMap(item => item.obligationIds).sort());
   const idFor = batch => batch.phase === 'convergence' ? feature.id : `${feature.id}/delivery/${batch.id}`;
   return plan.batches.map(batch => {
+    const staged = isStagedDelivery(proposal);
+    const defaultDependencies = [...new Set([...feature.dependsOn, ...batch.dependsOn.map(id => idFor(plan.batches.find(item => item.id === id)))])];
+    const dependencies = staged && milestoneGraph ? [
+      ...feature.dependsOn.filter(id => !feature.metadata.approvedDeliveryPlan.proposedFeatures.some(p => packageId(p) === id)),
+      ...milestoneGraph.dependencies(proposal, batch).filter(ref => !completedProposalIds.has(ref.proposalId)).map(ref => {
+        const p = feature.metadata.approvedDeliveryPlan.proposedFeatures.find(item => item.id === ref.proposalId);
+        const b = p.deliveryBatches?.find(item => item.id === ref.batchId);
+        return !b || b.phase === 'convergence' ? packageId(p) : `${packageId(p)}/delivery/${b.id}`;
+      }),
+    ] : defaultDependencies;
     const projection = deliveryBatchProjection(proposal, batch);
     const acceptance = [...projection.contracts.map(value => typeof value === 'string' ? value : JSON.stringify(value)),
       ...projection.verification.map(value => `Verify: ${typeof value === 'string' ? value : JSON.stringify(value)}`)];
@@ -34,6 +47,7 @@ export const compileDeliveryBatches = feature => {
         'A completed batch is a valid planned handoff. Return completed only when every assigned obligation and required check has bound evidence. Harness schedules other deliveries through the approved dependency/conflict graph; it never launches a CLI Agent fallback.',
         'If the batch cannot finish, preserve verified partial progress and the exact next action. Use the existing interruption, external-blocker and retry budget rules; a batch split never resets a shared budget.',
         'Use cached verification only when Harness marks its complete inputs, outputs and attested environment reusable. Source/config/toolchain changes invalidate dependent evidence. Final convergence requires fresh final checks and valid evidence for the entire original proposal.',
+        ...(staged ? ['This is an approved staged-delivery/1 plan. Complete only the current phase and its declared checks. A development milestone permits dependent development, not full functional, historical, performance or release acceptance. Do not expand compile/smoke into repeated full matrices. Preserve later original obligations and final convergence.'] : []),
         'Complete outputs.implement using the packet outputValueSchemas.implement: exact proposalId, completedContracts and verificationResults. A non-convergence batch does not claim original Feature acceptance or source retirement authority.',
       ],
       steps: [{ id: 'inspect', instruction: 'Inspect the approved batch, current source, dependency evidence and feasible paths.' },
@@ -43,7 +57,7 @@ export const compileDeliveryBatches = feature => {
       acceptance: acceptance.length ? acceptance : [...batch.acceptance, ...batch.verification.map(value => `Verify: ${value}`)],
     }));
     return { ...feature, ...nextTask, id: idFor(batch),
-      dependsOn: [...new Set([...feature.dependsOn, ...batch.dependsOn.map(id => idFor(plan.batches.find(item => item.id === id)))])],
+      dependsOn: [...new Set(dependencies)],
       allowedPaths: [...batch.allowedPaths],
       contracts: projection.contracts.map(value => typeof value === 'string' ? value : JSON.stringify(value)),
       conflictKeys: [...(batch.conflictKeys ?? [])],

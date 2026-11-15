@@ -42,6 +42,31 @@ export const readExecutionLineageHistory = async (store,plan) => {
   return rows.sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt)));
 };
 
+// Keep the established plan lineage lookup independent of archived plan bodies.
+export const readImplementationApprovalCandidates = async (store, projectId, { target, workflowId }) => {
+  const candidates = [];
+  await readVerifiedRunHistory(store, projectId, { include: state => {
+    if (state.status !== 'superseded' && state.metadata?.commandIntent?.target === target
+      && state.metadata?.workflow?.id === workflowId
+      && state.features.some(feature => feature.metadata?.stage === 'plan-review')) {
+      candidates.push({ runId: state.runId, status: state.status, updatedAt: state.updatedAt,
+        authorityDigest: state.authorityDigest, logicalTaskKey: state.metadata?.logicalTaskKey });
+    }
+    return false;
+  }});
+  return candidates.sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)));
+};
+
+// Source compatibility and carry-over ancestry only consume records bound to
+// the exact approved plan and artifact. The complete matching records remain
+// available for validating the submission, evidence, and recovery chains.
+export const readImplementationApprovalHistory = (store, planRun, artifact) =>
+  readVerifiedRunHistory(store, planRun.projectId, { include: state => {
+    const binding = state.metadata?.approvedPlan;
+    return binding?.runId === planRun.runId && binding.planDigest === artifact.planDigest
+      && binding.artifactDigest === artifact.artifactDigest;
+  }});
+
 export const readActiveLeaseHistory = async store => {
   if(!store.root||!store.runFile)return (await store.listAll()).filter(s=>s.leases.some(l=>l.status==='active'));
   let entries;

@@ -5,6 +5,7 @@ import { assertNoLinkPath, safeSegment } from '../common/paths.mjs';
 import { atomicWrite } from '../kernel/atomic-io.mjs';
 import { readVerifiedRunRecord } from './authority-history-reader.mjs';
 import { assessInputDiscovery } from './diagnostic-input-discovery.mjs';
+import {featureContractDigest} from '../common/interruption-contract.mjs';
 
 /** Follow declared Authority ancestry only, one Run at a time; never scan a data root. */
 export const collectImplementationDraftInputs = async ({ state, feature, authorityStore, evidenceStore }) => {
@@ -71,8 +72,13 @@ export const prepareImplementationEvidenceInputs = async options => {
     const found=assessment.inputDiscoveries?.filter(d=>d.status==='found')??[];
     const admissions=assessment.inputAdmissions??[];
     if(admissions.length){
-      const {captureWorkspace}=await import('../common/workspace-snapshot.mjs');
-      const snapshot=await captureWorkspace(state.metadata.workspace.root,{excluded:state.metadata.workspace.excluded??[]});
+      // Dispatch already captured and verified this inventory with the registered
+      // project exclusions. Never rescan with incomplete workspace metadata:
+      // generated artifacts can be huge and are not source candidates.
+      const snapshot=options.sourceSnapshot;
+      assert(snapshot?.root===state.metadata.workspace.root&&Array.isArray(snapshot.files)
+        &&snapshot.digest===state.sourceDigest&&digestJson(snapshot.files)===snapshot.digest,
+      'INPUT_ADMISSION_SOURCE_DRIFT','Input preparation requires the current verified Dispatch source inventory.');
       for(const a of admissions)assert(a.candidates.every(c=>snapshot.files.some(f=>f.path===c.path&&f.sha256===c.sha256)),
         'INPUT_ADMISSION_SOURCE_DRIFT','Input preparation must retain its current source candidates.');
       values.push({kind:'input-admission-work',version:'1.0',projectId:state.projectId,originRunId:state.runId,
@@ -94,6 +100,25 @@ export const prepareImplementationEvidenceInputs = async options => {
     values.push({kind:'dependency-repair-input',version:'1.0',projectId:state.projectId,originRunId:repair.originRunId,
       evidenceRef:repair.assessmentRef,completionCredit:false,status:'unaccepted',repair,
       blocker:source.result,diagnosis:review.result.outputs.diagnosis.value});
+  }
+  if(options.feature.metadata?.deliveryBatch&&(state.metadata?.completionCarryover||state.metadata?.attemptCarryover)){
+    const original=state.submissions.findLast(s=>s.featureId===options.feature.id&&!s.supersededAt
+      &&['blocked','failed'].includes(s.result?.status));
+    const review=original&&state.submissions.findLast(s=>s.result?.outputs?.diagnosis?.value?.sourceSubmissionId===original.submissionId
+      &&s.result.outputs.diagnosis.value.contractDigest===featureContractDigest(options.feature));
+    if(original){
+      for(const s of [original,review].filter(Boolean)){
+        assert(s.submissionDigest===digestJson(Object.fromEntries(Object.entries(s).filter(([k])=>k!=='submissionDigest'))),
+          'IMPLEMENTATION_HISTORY_INVALID','Resumed context must preserve original Submission bytes.');
+        for(const ref of s.evidenceRefs)await evidenceStore.read(ref);
+      }
+      values.push({kind:'interruption-history-input',version:'1.0',projectId:state.projectId,
+        originRunId:original.originRunId??state.metadata.completionCarryover?.priorRunId??state.runId,
+        evidenceRef:original.evidenceRefs[0],completionCredit:false,status:'unaccepted',
+        sourceSubmissionId:original.submissionId,originalResult:original.result,
+        ...(review?{reviewSubmissionId:review.submissionId,priorDiagnosis:review.result.outputs.diagnosis.value}:{}),
+        instructions:'Preserved interruption context, not current acceptance or permission to replay a failed strategy. Reconcile exact approved criteria and baseline applicability before repeating missing-input work. Retain true prerequisites, existing changes, original checks and repetition history. A prior external label is not proof that a contract interpretation is correct.'});
+    }
   }
   const refs = [];
   for (const value of values) {

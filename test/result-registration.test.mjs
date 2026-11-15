@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir,writeFile,readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
-import {makeFixture,startRun,dispatchAndBind,command} from './test-support.mjs';
+import {makeFixture,startRun,dispatchAndBind,command,feature} from './test-support.mjs';
 import {compile,completion} from './delivery-batch-support.mjs';
 import {digestJson} from '../src/common/canonical.mjs';
 import {recordResultContinuously} from '../src/application/record-result-continuously.mjs';
 import {createTestHarness as createHarness} from './lifecycle-command-support.mjs';
 import {ResultRegistration,registrationBinding} from '../src/application/result-registration.mjs';
+import {createVisibleHostAdapter} from '../src/platform/plugins/runtime/visible-host-adapter.mjs';
+import {extensionPack as codexRuntimeExtension} from '../integrations/codex/extensions/codex-runtime.mjs';
 
 const setup=async t=>{
  const f=await makeFixture();t.after(f.cleanup);
@@ -108,4 +110,53 @@ test('corrupted checkpoint evidence cannot become completion or a recovery allow
  await writeFile(resolve(f.dataRoot,'evidence','sha256',hash.slice(0,2),hash),'corrupted retained evidence');
  await assert.rejects(recordResultContinuously(f.harness,f.projectId,'run',dispatch.dispatchId,f.result,{commandId:'corrupt'}),{code:'EVIDENCE_DIGEST_MISMATCH'});
  assert.equal((await f.harness.authorityStore.read(f.projectId,'run')).submissions.length,0);
+});
+
+test('slow native result registration renews its own terminal Lease before verification and commit', async t => {
+ const runtime = 'codex-conversation-runtime';
+ let time = Date.now(), status = 'running', observations = 0;
+ const now = () => new Date(time).toISOString();
+ const adapter = createVisibleHostAdapter({
+   provider: 'test-host',
+   inspectVisibleAgent: async input => {
+     observations++;
+     return { ...input, verified: true, status, assertionId: `observation-${observations}`, observedAt: now(),
+       visibility: { mode: 'user-visible', surface: input.surface, inspectRef: input.inspectRef } };
+   },
+ });
+ const f = await makeFixture({ now, extensions: [codexRuntimeExtension], agentAdapter: adapter,
+   policy: { agentExecutionMode: 'conversation-visible', runtimePlugins: [runtime], defaultRuntimePlugin: runtime } });
+ t.after(f.cleanup);
+ const initial = await startRun(f, { features: [feature('planner')] });
+ const scheduled = await f.harness.dispatch(f.projectId, 'run', { maxConcurrency: 1, runtimePluginId: runtime }, command(initial));
+ const [dispatch] = scheduled.result.dispatches;
+ const { prompt } = await f.harness.readDispatchPacket(f.projectId, 'run', dispatch.dispatchId);
+ const agentId = 'original-agent', effectId = 'original-effect';
+ const bound = await f.harness.bindDispatch(f.projectId, 'run', { dispatchId: dispatch.dispatchId, agentId,
+   runtimeReceipt: { runtimePluginId: runtime, agentId, dispatchId: dispatch.dispatchId, packetDigest: dispatch.packetDigest,
+     resultContractDigest: dispatch.execution.result.contractDigest, prompt,
+     visibility: { mode: 'user-visible', surface: 'codex-task', inspectRef: agentId },
+     hostSpawnReceipt: { effectId, provider: 'test-host' } } }, command(scheduled.state));
+ await f.harness.recordHeartbeat(f.projectId, 'run', { leaseId: bound.result.lease.leaseId, dispatchId: dispatch.dispatchId, agentId }, command(bound.state));
+ const result = { status: 'completed', summary: 'Planning finished.', changedFiles: [] };
+ const receipt = { provider: 'test-host', operation: 'result', effectId, agentId, dispatchId: dispatch.dispatchId,
+   resultDigest: digestJson(result), observationRequestDigest: 'a'.repeat(64) };
+ const register = (commandId, hostResultReceipt, onVerificationProgress) =>
+   f.harness.recordResult(f.projectId, 'run', dispatch.dispatchId, result,
+     { commandId, runtimeEvidence: { hostResultReceipt }, onVerificationProgress });
+ time += 120001;
+ await assert.rejects(register('wrong-effect', { ...receipt, effectId: 'another-effect' }), { code: 'VISIBLE_AGENT_HEARTBEAT_EXPIRED' });
+ await assert.rejects(register('still-running', receipt), { code: 'VISIBLE_AGENT_TERMINAL_OBSERVATION_REQUIRED' });
+ status = 'completed';
+ const resultState = await register('completed-terminal', receipt, event => {
+   if (event.stage === 'verified') time += 120001;
+ });
+ assert.equal(observations, 5);
+ assert.equal(resultState.state.submissions.length, 1);
+ assert.equal(resultState.state.dispatches.length, 1);
+ assert.equal(resultState.state.leases[0].heartbeatCount, 3);
+ assert.equal(resultState.state.features[0].state, 'completed');
+ const repeated = await register('completed-terminal', receipt);
+ assert.equal(repeated.reused, true);
+ assert.equal(repeated.state.revision, resultState.state.revision);
 });

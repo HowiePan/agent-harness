@@ -6,6 +6,7 @@ import { sha256 } from '../common/canonical.mjs';
 import { assertNoLinkPath } from '../common/paths.mjs';
 import { assertFeatureFileAccess } from '../common/project-file-policy.mjs';
 import { assessInputDiscovery, resolutionActionSchema, projectInputPathPermitted } from './diagnostic-input-discovery.mjs';
+import {contractReviewSchema,assessContractReview} from './diagnostic-contract-review.mjs';
 
 const fileSchema = { type: 'object', required: ['path', 'sha256'], additionalProperties: false,
   properties: { path: { type: 'string', minLength: 1 }, sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' } } };
@@ -23,6 +24,7 @@ export const diagnosisSchema = { type: 'object', additionalProperties: false,
     observations: { type: 'array', maxItems: 32, items: fileSchema },
     repairPaths: { type: 'array', maxItems: 64, uniqueItems: true, items: { type: 'string', minLength: 1 } },
     resolutionActions: { type: 'array', minItems: 1, maxItems: 16, items: resolutionActionSchema },
+    contractReview: contractReviewSchema,
     remainingWork: { type: 'array', minItems: 1, maxItems: 32, items: { type: 'object', additionalProperties: false,
       required: ['work', 'existingImplementation', 'remainingDevelopment', 'verification', 'unknowns', 'units'], properties: {
         work: { type: 'string', minLength: 1 }, existingImplementation: { type: 'string', minLength: 1 },
@@ -39,10 +41,12 @@ const inScope = (feature, path) => projectPath(path)
   && !feature.forbiddenPaths.some(root => path === root || path.startsWith(`${root}/`));
 
 /** Model recommendation defects are feedback, never evidence of lost Authority. */
-export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, evidenceStore, evidenceContext, projectFilePolicy = null }) => {
+export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, evidenceStore, evidenceContext, projectFilePolicy = null, requireContractReview=false, sourceSubmissionId=null, submissions=[], planningDeliveryPrerequisites=[] }) => {
   const issues = [], observations = [], boundaries = [];
   const inputDiscoveries = [];
   const inputAdmissions = [];
+  const deliveryPrerequisites = [];
+  const questions = value.remainingWork.flatMap(work => work.unknowns);
   const actionIds = new Set();
   for (const action of value.resolutionActions ?? []) {
     if (actionIds.has(action.id)) issues.push({code:'DUPLICATE_RESOLUTION_ACTION',actionId:action.id});
@@ -63,8 +67,27 @@ export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, 
     if (action.kind === 'input-discovery') {
       const result = await assessInputDiscovery({action,snapshot,workspaceRoot,projectFilePolicy});
       if (result.issue) issues.push(result.issue);
-      else {inputDiscoveries.push(result.discovery);
-        if(result.discovery.status!=='found')boundaries.push({classification:'input-discovery',actionId:action.id,status:result.discovery.status});}
+      else {
+        inputDiscoveries.push(result.discovery);
+        const linked = questions.filter(question => question.actionId === action.id);
+        // A version planner can record an unavailable delivery input while
+        // still doing the current work. Keep both the discovery and its proof
+        // requirement, and require the independent review to name the boundary.
+        const matches = planningDeliveryPrerequisites.filter(item => item.id === action.id);
+        const item = matches.length === 1 ? matches[0] : null;
+        const escalation = value.contractReview?.escalation;
+        if (result.discovery.status === 'unavailable' && value.conclusion === 'in-scope'
+          && value.contractReview?.alternatives.some(alternative => alternative.state === 'remaining' && alternative.actionId !== action.id)
+          && value.contractReview?.alternatives.some(alternative => alternative.state === 'unavailable' && alternative.actionId === action.id)
+          && escalation?.requiredDecision.trim() && escalation.missingInputs.length && escalation.nextAction.trim()
+          && linked.length && linked.every(question => question.classification === 'external-prerequisite' && !question.unitsIncluded)
+          && item?.classification === 'delivery-prerequisite'
+          && item.evidence.some(path => value.evidence.some(entry => entry.path === path))) {
+          deliveryPrerequisites.push({ ...item, completionCredit: false });
+        } else if (result.discovery.status !== 'found') {
+          boundaries.push({classification:'input-discovery',actionId:action.id,status:result.discovery.status});
+        }
+      }
     }
   }
   for (const item of value.evidence) {
@@ -115,15 +138,22 @@ export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, 
       instruction: 'Classify each question. Ordinary work or pending verification requires a concrete in-scope action, retained verification and cost already included in this work estimate. Do not relabel unresolved authorization or prerequisites as ordinary work.' });
     else if (!['in-scope-work', 'verification-pending'].includes(question.classification)
       && !(question.classification === 'external-prerequisite' && (inputDiscoveries.some(d=>d.actionId===question.actionId&&d.status==='found')
-        ||inputAdmissions.some(d=>d.actionId===question.actionId)))) boundaries.push({ workIndex: index, ...question });
+        ||inputAdmissions.some(d=>d.actionId===question.actionId)
+        ||deliveryPrerequisites.some(d=>d.id===question.actionId)))) boundaries.push({ workIndex: index, ...question });
   }
   const capacity = parent.metadata?.deliveryBatch?.sizing?.capacityUnits;
   const units = value.remainingWork.reduce((sum, work) => sum + work.units, 0);
   if (Number.isFinite(capacity) && units > capacity) boundaries.push({ classification: 'capacity', units, capacity });
   const resolvedExternal = value.conclusion === 'external-prerequisite' && (inputDiscoveries.some(d=>d.status==='found')||inputAdmissions.length>0) && !boundaries.length
     && value.remainingWork.some(w=>w.unknowns.some(q=>typeof q==='object'&&q.classification==='external-prerequisite'&&q.actionId));
-  return { disposition: issues.length ? 'correction-required' : value.conclusion !== 'in-scope' && !resolvedExternal || boundaries.length ? 'blocked' : 'accepted',
+  const blocked=value.conclusion!=='in-scope'&&!resolvedExternal||boundaries.length>0;
+  const contractAssessment=assessContractReview({value,parent,sourceSubmissionId,submissions,
+    required:requireContractReview&&(blocked||Boolean(value.contractReview)),blocked});
+  if(contractAssessment.issue)issues.push(contractAssessment.issue);
+  return { disposition: issues.length ? 'correction-required' : blocked ? 'blocked' : 'accepted',
+    ...contractAssessment,
     issues, boundaries, observations, remainingUnits: units, capacity: capacity ?? null,
     ...(inputDiscoveries.length ? {inputDiscoveries} : {}),...(inputAdmissions.length?{inputAdmissions}:{}),
+    ...(deliveryPrerequisites.length ? {deliveryPrerequisites} : {}),
     ...(inputAdmissions.length?{continuationPurpose:'prepare-and-verify-existing-inputs',acceptanceCredit:false}: {}) };
 };

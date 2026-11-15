@@ -136,7 +136,8 @@ const finishExhaustedQualityRun = async (api, plan, state, commandId, reason) =>
 };
 
 const rejectVisibleResult = ({ error, result, receipt, runtimeReceipt, agentId, dispatchId, packetDigest }) => {
-  const summary = `Agent result rejected by ${error.code}: ${error.message}${error.details?.reason ? ` (${error.details.reason})` : ''}${error.code.startsWith('RESULT_OUTPUT_') ? ' Return the full declared outputs in the native JSON result itself; a path to a JSON file is not a typed output.' : ''}`;
+  const fields = (error.details?.errors ?? []).slice(0, 8);
+  const summary = `Agent result rejected by ${error.code}: ${error.message}${error.details?.reason ? ` (${error.details.reason})` : ''}${fields.length ? ` Validation details: ${JSON.stringify(fields)}` : ''}${error.code === 'RESULT_OUTPUT_VALUE_SCHEMA_INVALID' ? ' Correct the reported fields against the declared output value Schema; preserve the original native result as rejected evidence.' : error.code.startsWith('RESULT_OUTPUT_') ? ' Return the full declared outputs in the native JSON result itself; a path to a JSON file is not a typed output.' : ''}`;
   const body = {
     kind: 'result-rejected-receipt', version: '1.0', agentId, dispatchId,
     packetDigest,
@@ -479,13 +480,9 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
         ()=>trustedAgentAdapter.result({ agentId: lease.agentId, dispatchId: lease.dispatchId, visibility: structuredClone(lease.runtimeReceipt.visibility), runtimeReceipt: structuredClone(lease.runtimeReceipt) }));
       timing.resultMs += performance.now() - resultStarted;
       assert(transported?.result, 'VISIBLE_AGENT_STRUCTURED_RESULT_REQUIRED', 'Host result transport must return a structured Agent result.');
-      // Native result observation can outlast the Lease heartbeat window. Renew
-      // through the trusted Host adapter after transport, before submission.
+      // Registration rechecks the Lease and renews it through the trusted Host
+      // only if transport or verification has outlasted the heartbeat window.
       state = await authorityStore.read(plan.project.id, activeRunId);
-      const resultHeartbeat = await api.recordHeartbeat(plan.project.id, activeRunId, {
-        leaseId: lease.leaseId, dispatchId: lease.dispatchId, agentId: lease.agentId, progress: 'result-observed',
-      }, { expectedRevision: state.revision, commandId: `${commandId}.result-heartbeat.${lease.dispatchId}.${state.revision}` });
-      state = resultHeartbeat.state;
       const feature = state.features.find(item => item.id === dispatch.featureId);
       let businessResult = transported.result;
       let hostResultReceipt = transported.receipt ?? null;

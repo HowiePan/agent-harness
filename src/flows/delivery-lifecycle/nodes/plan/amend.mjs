@@ -1,6 +1,7 @@
 import { deliveryNode, deliveryTask } from '../node.mjs';
 import { deliveryPlanningInstructions } from '../../delivery-batches.mjs';
 import { sourceExitPlanningInstructions, sourceExitReviewInstruction } from '../../plan-source-exits.mjs';
+import { stagedDeliveryInstructions } from '../../staged-delivery.mjs';
 
 const inputs = [
   { id: 'approved-base', source: 'intent', path: 'planRevision', required: true,
@@ -22,10 +23,14 @@ export const amendNode = deliveryNode('plan', 'amend', 'version-planning', [], {
       'Write the draft delta only inside amendmentScope.artifactRoot. Use the official dev amendment-materialize command with the verified development manifest, this Run ID and --patch <draft.json>. It generates immutable content-addressed document copies, amendment.json, changes.md and plan.json, rebinds references, and returns compact outputValue with the exact delta reference. Application verifies that file, preserves the native result and records a digest-bound resolution Receipt.',
       'Do not edit any base plan/inventory or implementation source. A materializer scope, identity or graph rejection is not permission to weaken its checks. Return an exact protected blocker if this change requires broader Replan.',
       'After review rejection, produce a corrected delta against the same original base. New delta bytes use a new generated directory; retain prior review artifacts and findings.',
+      'If planRevision.replacesAmendment.preservedDraft contains returnedReview, load the exact prior deltaRef and correct the returnedReview.issues against the same original approved base. Preserve unrelated delta entries and never edit the prior candidate files. Materialize a new candidate for independent review.',
       'Before a consumer-allocation scope blocker, reconcile exact consumers/assertions to existing executable owners and their complete compilation closures. Include ordered shared-helper writers, focused selectors, actual remaining mechanism/consumer/proof/integration costs and each unchanged batch capacity. Do this planning analysis within the registered artifactRoot; missing estimates alone do not prove a protected contract change. Keep convergence as verification after its concrete development producers. If the complete work does not fit, identify the smallest necessary protected pointer with evidence; never compress estimates or drop assertions.',
       'When planRevision.recoveryDraft is present, inspect its digest-bound candidate and evidence first. Reuse verified draft work and helper checkpoints under the current resource policy. It is unaccepted input: validate or correct it against this original base, materialize under this Run, and require fresh independent review and exact human approval. Do not transfer planning completion or old approval.',
-      'Avoid retransmitting unchanged contracts in whole-array replacements. The materializer supports --compact to derive an exactly equivalent smaller delta from pinned originals. An op:add entry creates only an absent object member or ordered numeric array tail and pins expectedDigest to its original parent. The complete resulting delta still must fit 2 MiB; compaction never waives scope, graph, source identity or review.',
+      'When the recovery draft includes reviewFeedback, address its findings and findingDetails against the exact recovered delta before materializing a correction. This feedback is a verified native observation of a rejection without an Authority Submission or Finding.',
+      'When recoveryDraft.priorReview is present, validate each of its findings against the recovered delta before deciding whether a correction is needed. The recovered delta has not been independently reviewed.',
+      'Avoid retransmitting unchanged contracts in whole-array replacements. The materializer supports --compact to derive an exactly equivalent smaller delta from pinned originals. An op:add entry creates only an absent object member or ordered numeric array tail and pins expectedDigest to its original parent. The complete project-local artifact delta must fit 16 MiB of compact lossless JSON. Compaction preserves scope, graph, source identity and review requirements.',
       ...sourceExitPlanningInstructions,
+      'For affected evidence-sensitive obligations, verify baseline capability and prerequisite provenance, availability, preparation owner and check. Distinguish old behavior from new capabilities and migration mechanisms. Resolve uncertain applicability during bounded planning, or identify the exact minimal contract decision; never invent historical inputs or strengthen unchanged acceptance. Reviewers verify the mapping for every affected criterion.',
     ],
     inputs,
     steps: [
@@ -53,11 +58,15 @@ export const amendReviewNode = deliveryNode('plan-review', 'plan-review', 'plan-
       sourceExitReviewInstruction,
       'Return plan-review with approved, findings, basePlanDigest, deltaDigest and reviewedFeatureIds. Bind basePlanDigest to the original approved base, deltaDigest to the exact typed amendment and reviewedFeatureIds to every registered affected Feature. An old review or user approval cannot approve this delta.',
       'When planRevision.replacesAmendment.preservedDraft contains a rejected review, inspect its candidate, corrected draft and every openFindings entry. Those Findings remain open. For each verified fix, report its exact ID in plan-review.resolvedFindings and a checkpoint with that ID, status resolved, a specific summary and non-empty evidence. Keep unresolved IDs in the typed findings; do not duplicate existing Authority Findings in top-level findings. Approval alone closes none.',
+      'If planRevision.replacesAmendment.preservedDraft contains returnedReview, compare against its exact prior deltaRef. Verify every returned issue and report a specific evidence checkpoint for each issue ID. Preserve unrelated changes from the prior candidate. A review of the unchanged candidate is insufficient.',
+      'When planRevision.recoveryDraft.priorReview is present, independently verify each listed finding against the submitted candidate and report an evidence checkpoint for each verified fix. Keep any remaining issue in the review findings.',
     ],
     inputs,
     steps: [{ id: 'inspect', instruction: 'Inspect the delta, impact boundary, deterministic artifacts and all registered acceptance.' },
       { id: 'decide', instruction: 'Return a digest-bound independent review; preserve unresolved Finding identities.' }],
     constraints: ['No writes, implementation, inherited approval or implicit scope expansion.',
+      ...stagedDeliveryInstructions,
+      'Verify affected evidence-sensitive baseline capabilities, actual input provenance/availability and preparation owner/check. Reject unsupported historical requirements and silent acceptance reductions; unresolved applicability requires a precise bounded planning finding.',
       'For bounded-delivery/2 scope, review moderate session sizing/cohesion, the 20-delivery estimate including reserve, all four original obligation kinds, dependency/proof input order, exact checks and stable shared budget ancestry. Reject tiny repetitive slices, giant sessions disguised by estimates, and missing final convergence. Scenario applicability is not a dispatch completion quota.'],
     acceptance: ['The exact delta and affected Feature set are reviewed independently.',
       'No affected contract, producer, consumer or check is left without an executable owner.'],

@@ -1,14 +1,14 @@
 import { assert } from '../../common/errors.mjs';
-import { digestAmendmentJson as digestJson, isExactAmendmentNumber } from './amendment-json.mjs';
+import { digestAmendmentJson as digestJson, isExactAmendmentNumber, stringifyAmendmentJson } from './amendment-json.mjs';
 import { applyAmendmentChanges } from './plan-amendment.mjs';
 
 const escaped = key => String(key).replaceAll('~', '~0').replaceAll('/', '~1');
-const bytes = value => Buffer.byteLength(JSON.stringify(value));
+const bytes = value => Buffer.byteLength(stringifyAmendmentJson(value, 0));
 
 /** Emit a smaller exact delta; additions pin their immutable original parent. */
-export const compactAmendmentChanges = (base, changes, allowedPointers) => {
+export const compactAmendmentChanges = (base, changes, allowedPointers, options) => {
   // Keep the original per-document bounds and validate all incoming preimages.
-  const expected = applyAmendmentChanges(base, changes, allowedPointers);
+  const expected = applyAmendmentChanges(base, changes, allowedPointers, options);
   const digestCache = new WeakMap();
   const digest = value => {
     if (!value || typeof value !== 'object') return digestJson(value);
@@ -36,7 +36,7 @@ export const compactAmendmentChanges = (base, changes, allowedPointers) => {
   const compact = changes.flatMap(change => change.op === 'add' ? [change]
     : walk(read(base, change.path), change.value, change.path));
   const selected = compact.length <= 1000 && bytes(compact) < bytes(changes) ? compact : changes;
-  const actual = applyAmendmentChanges(base, selected, allowedPointers);
+  const actual = applyAmendmentChanges(base, selected, allowedPointers, options);
   assert(digestJson(actual) === digestJson(expected),
     'PLAN_AMENDMENT_COMPACTION_MISMATCH', 'Compaction must preserve the exact resulting JSON, including numeric tokens.');
   return structuredClone(selected);

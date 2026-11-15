@@ -19,11 +19,11 @@ Project 的 `policy.planChangeRequests[id]` 必须在原有 target/kind/summary/
 }
 ```
 
-planPointers 是原 typed plan 的 JSON pointer 修改上界。外置计划/库存使用 documents，每项固定 id、source 的 path/sha256、新 outputPath 和 allowedPointers；文档来源必须由原批准计划固定摘要。每个替换带原 JSON 值的 expectedDigest。禁止根替换、原型路径、重叠/无操作补丁、未登记提案增删或归属变化，以及最终 targetLayout/target/protectedOperations 改动。完整补丁上限 2 MiB，超限或越界明确要求 Replan。
+planPointers 是原 typed plan 的 JSON pointer 修改上界。外置计划/库存使用 documents，每项固定 id、source 的 path/sha256、新 outputPath 和 allowedPointers；文档来源必须由原批准计划固定摘要。每个替换带原 JSON 值的 expectedDigest。禁止根替换、原型路径、重叠/无操作补丁、未登记提案增删或归属变化，以及最终 targetLayout/target/protectedOperations 改动。完整文件增量按紧凑无损 JSON 计量，上限 16 MiB。旧内联增量仍按 2 MiB 校验。
 
 新增成员使用 `{op:"add", path, expectedDigest, value}`：对象键在原始基底与当前结果中均须不存在；数组只允许按数字索引依次追加末尾，不允许插入、稀疏索引或 `-`。expectedDigest 固定**原父值**，同一原数组的多个追加共享原父摘要。替换格式保持兼容，原有范围、提案身份、受限拆分、图、冻结源码和精确数字校验全部继续执行。
 
-若整个数组/对象替换重复携带未变合同，可在活动规划 Dispatch 的 `dev amendment-materialize` 命令加 `--compact`。工具只从固定摘要的原值推导等价的细粒度替换/新增，逐文档复算内容摘要相等后，再经过完整物化流程；不改原草稿或基底。每份输入 changes 及最终完整增量仍各受 2 MiB 限制，变化数量仍最多 1000；实际新增内容过大仍拒绝。完整计划、合同与验收留在生成制品中，原生结果继续返回紧凑引用。
+若整个数组/对象替换重复携带未变合同，可在活动规划 Dispatch 的 `dev amendment-materialize` 命令加 `--compact`。工具只从固定摘要的原值推导等价的细粒度替换/新增，逐文档复算内容摘要相等后，再经过完整物化流程。每份 changes 仍最多 1000 条。完整计划、合同与验收留在生成制品中，原生结果继续返回紧凑引用。
 
 规模修订可额外登记 `featureSplits: [{featureId, prefix, maxNewFeatures}]` 和 `batchPolicy: {maxBatchesPerFeature: 20}`。prefix 必须是原 Feature ID 加 `-`，每个原 Feature 最多追加 20 个同项目子提案，总 owned 提案最多 100。原提案顺序和身份不变，保留全部合同/验证并作为子提案的验收汇合点；子提案使用 `splitFrom` 绑定原 ID、继承原前置条件、保留禁止路径且不扩大源码路径。已完成提案禁止拆分。typed 和 expanded 均重新执行同一校验；默认未登记的 Amend 继续拒绝新增提案。
 
@@ -47,7 +47,15 @@ Application 接收原生结果前再次计算制品，拒绝内容、原始来�
 
 ## 成果承接和恢复
 
-结果传输与制品容量分别受限：Agent 和 Kernel 提交的 `outputs` 均保持紧凑 `deltaRef`，保留 256 KiB 上限。Profile、审查与批准按项目边界读取固定摘要的增量并确定性重建计划；增量紧凑语义序列化最多 2 MiB，格式化制品文件读取上限与既有物化器一致为 128 MiB；读取期间大小变化、摘要漂移、越界路径或缺失文件均拒绝。完整计划保留在已核验制品中，不能塞回 typed output。旧版已经封存的内联计划继续兼容读取。
+用户停止后，已被原生观察证明收束的实施 Dispatch 可先封存未提交草稿，再将其快照接入 Amend 基线。该封存不创建 Submission、不完成 Feature、不解除停止。准确的登记准备文件仅限 harness.json 与 docs/versions 内的规划文件；独立维护变更保留精确前后 hash，仍必须处于原写入范围，不能作为规划例外绕过源码校验。Amend 在首次检查、重试承接及批准后复验均重新核对原 Authority 事件、快照与原生收束证明。草稿和维护归因仅记录来源及待复验状态，不授予验收信用或发起新命令。
+
+独立审查通过、仍待人工批准的闲置 Amend，可由项目 checkout 的操作员通过 `dev amendment-return --manifest <json> --request <json> --expected-revision <n> --command-id <id>` 正式退回。请求绑定 `projectId`、`runId`、`planDigest`、`artifactDigest` 和 `issues`，每个问题登记 `id`、原范围内的 `featureId` 与 `summary`。`--check` 只核验精确候选、审阅稿、源码和提交证据。正式登记禁止批准旧候选，保留原提交及审查记录，不创建新 Run。下一条由用户发起的同一 Amend 才承接原增量，在原范围内生成新候选；独立审查必须逐项提供解决证据，再按新摘要等待批准。
+
+Agent 和 Kernel 提交的 `outputs` 均保持紧凑 `deltaRef`，保留 256 KiB 上限。Profile、审查与批准按项目边界读取固定摘要的增量并确定性重建计划。格式化制品文件读取上限为 128 MiB，读取期间大小变化、摘要漂移、越界路径或缺失文件均拒绝。完整计划保留在已核验制品中。旧版已经封存的内联计划继续兼容读取。
+
+首轮规划因文件增量容量阻断后，可在可信 H2/H3 物化修复和重新绑定后用 `--prepare-only` 承接。恢复核对原批准基线、同一变更登记、已提交阻断和只读诊断、精确工作区字节及宿主收束。旧结果和计数保留，草稿仍须在用户下一次 Amend 中完成物化和独立审查。
+
+若替代规划改变了任务合同，已封存的只读未决诊断可作为历史证据承接。其登记、摘要及证据仍需复验，旧诊断不挂到新任务上参与调度。对尚未创建的容量恢复 Run，可信闲置 H4 诊断修复可通过 `--prepare-only` 复核原 H3 和当前 H4 回执，重封存替代计划并演练诊断承接。
 
 若旧协调器在原生结果已观测后因内部展开超过输出上限退出，可在可信 H2/H3 修复及重新绑定后，从项目 checkout 执行 `dev preserve-planning-result --manifest <manifest> --run <exact-run> --command-id <stable-id>`。该维护操作仅核验原 Host journal/rollout、原 Dispatch Schema、精确变更集合、原生结果与物化文件，复现旧上限问题后封存未接受结果和完整快照，通过原子事务撤销旧 Transport。它不提交 completed、不改变预算或来源归属、不创建 Run 或派发 Agent。再次 Amend 仍由新的用户命令、预检、规划、独立审查和新批准完成；旧候选只能作为未接受输入复用。
 
@@ -58,6 +66,14 @@ Application 接收原生结果前再次计算制品，拒绝内容、原始来�
 另一条窄恢复分支处理已接收候选、独立审查拒绝、随后修订被 `PLAN_AMENDMENT_TOO_LARGE` 阻断的闲置 Amend：仅当绑定 Runtime 经修复发生变化、登记请求与范围完全相同、没有批准时，下一次用户命令可固定替换旧 Run。候选、被拒审查及修订 Submission 必须有原摘要、已提交 Dispatch/Evidence 和精确文件快照；审查结果仍为未通过，修订稿只作待核验输入。仅这次被拒审查原样登记的 open Findings 可承接：Application 核验原封存审查，经 Kernel 在新 Run 保持 open；其他未解决 Finding 阻断替换。新独立只读审查须逐 ID 返回 resolvedFindings、具体 checkpoint 及证据，核验原审查与新审查封存字节后才由 Kernel 关闭新 Run 中对应问题；approved 本身不能关闭问题，旧 Run 的原问题和拒绝结论不修改。新 Run 重新规划与独立审查，不继承规划完成或批准；原实施完成项、预算记录及整条退役链继续逐项复验。候选/草稿漂移、额外未声明制品、活动工作、不同请求或任何已通过审查均拒绝此分支。
 
 启动前必须无活动实施 Lease/Dispatch 和未解决 Finding；旧实施 Run 经 Kernel 安全退役，原完成状态、Submission、Evidence 及计数历史保留。未受影响的已完成提案只有在提案内容、原 Submission/Evidence 和可信源码快照均核验通过后，才作为新实施图的已满足前置，避免重复开发。受影响项重新验证，未完成项的历史检查点与计数只作基线，不冒充新鲜认证。
+
+独立诊断将退回候选的范围阻断定为外部前置时，已验证的 Runtime 变更可为同一阻断和审查项准备一次原范围重试。只承接原候选、开放审查项和已提交的只读诊断所绑定的阻断记录。新规划仍须验证前置，再送独立审查；Runtime 变更本身不代表前置通过。
+
+同一变更单的再次 Amend 在绑定未变时从 Authority 重建原 Plan，再通过当前 Host 和工作区预检。若 H2/H3 补丁需要替换一个已观察到原生子 Agent、尚未绑定 Lease 的中断规划，准备阶段要求原规划草稿及整个工作区摘要一致，并核验该派发的原生终态或隔离回执。封存替代计划可带入已登记的部分规划和原重试记录，仍从规划阶段开始，等待新的独立审查与人工批准。准备阶段不启动替代 Run。
+
+若中断时已有一个绑定的规划 Lease、当前派发未提交结果且审查仍待处理，准备阶段从原派发的工作区快照核对逐路径差异。只有原派发写入边界和修订制品根同时允许的差异才可封存，核验原生终态或隔离后再复查整个工作区。封存的差异是未接受的规划输入，原租约退役，原提交和重试历史仍按证据承接。
+
+同一 Run 已提交部分规划、随后在续接派发中失联时，准备阶段逐次核对已提交的部分规划与下一次派发的输入快照。当前派发可以更新已核验的草稿路径。接续时重新核验本次封存的修改和此前未被改动的草稿文件，保留已提交的重试记录。
 
 承接仅允许登记的精确准备文件、受限修订制品及本次精确审阅归档改变；业务源码漂移、Evidence 缺失或歧义均拒绝承接。没有可信快照时不猜测完成，按正常增量复验处理。中断与补丁恢复沿用原 Host Receipt、H0–H4 和单命令规则。
 

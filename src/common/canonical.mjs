@@ -20,6 +20,54 @@ const normalize = value => {
 };
 
 export const canonicalize = value => JSON.stringify(normalize(value));
+
+// Emit the established canonical bytes without a normalized graph or a whole
+// serialized record. Keep UTF-16 pairs intact at string shard boundaries.
+export function* canonicalChunks(value) {
+  const string = function* (text) {
+    yield '"';
+    for (let start = 0; start < text.length;) {
+      let end = Math.min(start + 8192, text.length);
+      if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+      yield JSON.stringify(text.slice(start, end)).slice(1, -1);
+      start = end;
+    }
+    yield '"';
+  };
+  const visit = function* (item) {
+    if (typeof item === 'string') { yield* string(item); return; }
+    if (item === null || typeof item === 'boolean') { yield JSON.stringify(item); return; }
+    if (typeof item === 'number') {
+      if (!Number.isFinite(item)) fail('CANONICAL_NUMBER_INVALID', 'Canonical JSON does not support non-finite numbers.');
+      yield JSON.stringify(Object.is(item, -0) ? 0 : item); return;
+    }
+    if (Array.isArray(item)) {
+      yield '[';
+      for (let i = 0; i < item.length; i++) { if (i) yield ','; if (i in item) yield* visit(item[i]); else yield 'null'; }
+      yield ']'; return;
+    }
+    if (typeof item === 'object') {
+      const order = {};
+      for (const key of Object.keys(item).sort()) {
+        assert(item[key] !== undefined, 'CANONICAL_UNDEFINED', `Canonical JSON does not support undefined at ${key}.`);
+        if (key === '__proto__') normalize(item[key]); else order[key] = null;
+      }
+      yield '{'; let first = true;
+      for (const key of Object.keys(order)) {
+        if (!first) yield ','; first = false;
+        yield* string(key); yield ':'; yield* visit(item[key]);
+      }
+      yield '}'; return;
+    }
+    fail('CANONICAL_TYPE_INVALID', `Canonical JSON does not support ${typeof item}.`);
+  };
+  let pending = '';
+  for (const piece of visit(value)) {
+    pending += piece;
+    if (pending.length >= 65536) { yield pending; pending = ''; }
+  }
+  if (pending) yield pending;
+}
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 // Hash the identical canonical byte sequence incrementally. Authority histories
 // contain repeated large contracts: do not allocate a second normalized graph

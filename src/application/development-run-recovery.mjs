@@ -22,9 +22,13 @@ import { approvedBudgetExtensionProgress, approvedPostPatchBudgetProgress } from
 import { environmentBlockedFeatures, reviewDevelopmentEnvironment } from './development-environment-review.mjs';
 import { reviewDevelopmentHostCheck } from './development-host-check-review.mjs';
 import { assertDeliveryOutputRejection, inspectDeliveryOutputRejection } from './delivery-output-rejection.mjs';
-import { createAmendmentReviewRecoveryPlan, interruptedAmendmentReviewDraft, interruptedAmendmentTransportDraft } from './development-amendment-review-recovery.mjs';
+import { capacityBlockedAmendmentDraft, createAmendmentReviewRecoveryPlan, interruptedAmendmentPlanningDraft,
+  interruptedAmendmentReviewDraft, interruptedAmendmentTransportDraft, interruptedLeasedAmendmentDraft,
+  recoverableAmendmentPlanningDraft } from './development-amendment-review-recovery.mjs';
 import { validateLifecycleCommandPlan } from './lifecycle-command-plan.mjs';
 import {inspectPendingConfigurationRebase} from './development-configuration-rebase.mjs';
+import { carryInterventions } from '../kernel/intervention.mjs';
+import { validateWorkGraph } from '../kernel/work-graph.mjs';
 
 const activeLeaseIds = state => state.leases.filter(lease => lease.status === 'active').map(lease => lease.leaseId).sort();
 const activeDispatchIds = state => state.dispatches.filter(dispatch => ['requested', 'assigned'].includes(dispatch.status)).map(dispatch => dispatch.dispatchId).sort();
@@ -88,6 +92,24 @@ export const assertDevelopmentRunRecoveryEffects = (state, effects) => {
       && effect.binding.promptDigest === lease.runtimeReceipt?.prompt?.promptDigest
       && effect.sessionId === spawn.sessionId && effect.requestDigest === spawn.requestDigest,
     'DEVELOPMENT_RUN_HOST_EFFECT_UNSETTLED', 'The active Lease has no terminal result or identity-bound native absence fence.', { leaseId: lease.leaseId, effectId: effect.effectId });
+  }
+  const partial = interruptedAmendmentPlanningDraft(state);
+  if (partial) {
+    const transport = partial.transport;
+    const bound = effects.filter(effect => effect.binding?.projectId === state.projectId
+      && effect.binding?.runId === state.runId && effect.binding?.dispatchId === transport.dispatchId);
+    const effect = bound[0], outcome = effect?.outcome;
+    const hasDigests = (...values) => values.every(value => /^[a-f0-9]{64}$/.test(value ?? ''));
+    assert(bound.length === 1 && effect.binding.packetDigest === transport.packetDigest
+      && effect.canonicalAgentName && effect.nativeTaskName === effect.canonicalAgentName,
+    'DEVELOPMENT_RUN_HOST_EFFECT_REQUIRED', 'Interrupted planning requires the original native identity and Dispatch.');
+    assert(effect.state === 'contained' && ['development-run-recovery-unleased', 'preflight-reconciliation'].includes(outcome?.reason)
+      && (outcome.disposition === 'already-terminal' && outcome.observedAgentName === effect.canonicalAgentName
+        && hasDigests(outcome.observationRequestDigest)
+      || ['interrupted', 'absent-after-interrupt'].includes(outcome.disposition) && outcome.target === effect.canonicalAgentName
+        && hasDigests(outcome.interruptRequestDigest, outcome.interruptResultDigest, outcome.verificationRequestDigest)
+        && (outcome.disposition === 'interrupted' || hasDigests(outcome.observationRequestDigest))),
+    'DEVELOPMENT_RUN_HOST_EFFECT_PENDING', 'The unleased planning Agent needs a verified native fence.', { effectId: effect.effectId });
   }
   assert(!effects.some(effect => effect.binding?.projectId === state.projectId && effect.binding?.runId === state.runId
     && !['settled', 'contained'].includes(effect.state)), 'DEVELOPMENT_RUN_HOST_EFFECT_PENDING', 'A Codex Host Effect for this Run is unresolved.');
@@ -242,10 +264,12 @@ export const planningRecoverySnapshots = async ({ state, plan, project, evidence
   const running = state.features.filter(feature => feature.state === 'running');
   const reviewDraft = interruptedAmendmentReviewDraft(state);
   const transportDraft = interruptedAmendmentTransportDraft(state);
-  assert(transportDraft || running.length === 1 && (running[0].metadata?.stage === 'version-planning' || reviewDraft),
+  const partial = recoverableAmendmentPlanningDraft(state);
+  const leased = interruptedLeasedAmendmentDraft(state);
+  assert(leased || partial || transportDraft || running.length === 1 && (running[0].metadata?.stage === 'version-planning' || reviewDraft),
     'DEVELOPMENT_PLANNING_RECOVERY_DISPATCH_REQUIRED', 'Planning recovery requires exactly one interrupted planning Feature.');
-  const feature = transportDraft ? state.features.find(row => row.metadata?.stage === 'version-planning') : running[0];
-  const dispatches = state.dispatches.filter(dispatch => dispatch.featureId === feature.id
+  const feature = partial?.planner ?? (transportDraft ? state.features.find(row => row.metadata?.stage === 'version-planning') : running[0]);
+  const dispatches = leased || partial ? [(leased ?? partial).transport] : state.dispatches.filter(dispatch => dispatch.featureId === feature.id
     && dispatch.sourceDigest === state.sourceDigest && dispatch.sourceSnapshotRef);
   assert(dispatches.length === 1, 'DEVELOPMENT_PLANNING_RECOVERY_DISPATCH_REQUIRED',
     'Planning recovery requires the exact interrupted source snapshot.');
@@ -446,7 +470,13 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
     await prepareDevelopmentCoordinationReview({state,project,review:environmentReview,authorityStore:harness.authorityStore,evidenceStore:harness.evidenceStore});
     onEnvironmentProgress?.({phase:'coordination-input-preflight',status:'verified',runId});
   }
-  const plan = (interruptedAmendmentReviewDraft(state) || interruptedAmendmentTransportDraft(state)) && ['H2', 'H3'].includes(receipt.level)
+  if (capacityBlockedAmendmentDraft(state)) {
+    assert(['H2', 'H3'].includes(receipt.level) && receipt.changes?.some(row =>
+      row.path === 'src/flows/delivery-lifecycle/plan-amendment.mjs'),
+    'DEVELOPMENT_AMENDMENT_CAPACITY_PATCH_REQUIRED', 'This blocked draft requires a verified amendment materialization patch.');
+  }
+  const plan = (interruptedLeasedAmendmentDraft(state) || recoverableAmendmentPlanningDraft(state) || interruptedAmendmentReviewDraft(state)
+    || interruptedAmendmentTransportDraft(state)) && ['H2', 'H3'].includes(receipt.level)
     ? await createAmendmentReviewRecoveryPlan({ state, project, extension, releaseIdentity,
       snapshot: await captureWorkspace(state.metadata.workspace.root, { excluded: project.workspace.excluded ?? [] }),
       patchReceiptDigest: receipt.receiptDigest, authorityStore: harness.authorityStore, evidenceStore: harness.evidenceStore,
@@ -583,6 +613,76 @@ export const pendingCarryoverRefreshOriginValid = (prior, receipt = null) => {
     && receipt.receiptDigest === developmentPatchReceiptDigest(receipt)
     && prior.metadata?.completionCarryover?.plan?.patchReceiptDigest === receipt.receiptDigest
     && receipt.affectedRuns?.some(run => run.projectId === prior.projectId && run.runId === prior.runId);
+};
+
+/** Rebind an unstarted amendment recovery after a verified follow-up patch. */
+export const refreshPreparedAmendmentRecovery = async ({ manifest, releaseIdentity, prior, project,
+  extension, authorityStore, evidenceStore, commandId, readEffects }) => {
+  const capacity = prior.status === 'superseded' && capacityBlockedAmendmentDraft(prior);
+  const revision = prior.status === 'superseded' && interruptedLeasedAmendmentDraft(prior)?.priorReview;
+  if (!capacity && !revision) return null;
+  const previousId = prior.metadata.supersededByRunId;
+  if (await authorityStore.read(prior.projectId, previousId, { required: false })) return null;
+  const originDigest = prior.metadata.supersededReason.split(':').at(-1);
+  const root = resolve(manifest.dataRoot, 'development', 'patches');
+  const receipts = [];
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const receipt = await readJson(resolve(root, entry.name));
+    if (receipt?.kind === 'development-patch-receipt' && (receipt.receiptDigest === originDigest
+      || receipt.manifestDigest === manifest.manifestDigest)) receipts.push(receipt);
+  }
+  const fixes = receipts.filter(row => row.manifestDigest === manifest.manifestDigest && (capacity
+    ? row.level === 'H4' && row.idleRebind && row.changes?.some(change => change.path === 'src/kernel/intervention.mjs')
+    : row.level === 'H3' && row.changes?.some(change => change.path === 'src/application/harness.mjs')));
+  if (!fixes.length) return null;
+  const [patch] = fixes;
+  const origin = receipts.find(row => row.receiptDigest === originDigest);
+  assert(fixes.length === 1 && patch.receiptDigest === developmentPatchReceiptDigest(patch)
+    && patch.afterRuntimeDigest === releaseIdentity.artifactDigest
+    && (revision ? !patch.affectedRuns?.some(row => row.runId === prior.runId) : patch.affectedRuns?.length === 0)
+    && origin && ['H2', 'H3'].includes(origin.level) && origin.receiptDigest === developmentPatchReceiptDigest(origin)
+    && origin.changes?.some(change => change.path === (capacity ? 'src/flows/delivery-lifecycle/plan-amendment.mjs'
+      : 'src/application/development-amendment-review-recovery.mjs'))
+    && origin.afterRuntimeDigest === patch.beforeRuntimeDigest
+    && origin.affectedRuns?.some(row => row.projectId === prior.projectId && row.runId === prior.runId
+      && row.sourceDigest === prior.sourceDigest && (capacity ? row.activeLeaseIds.length === 0 && row.activeDispatchIds.length === 0
+        : row.activeLeaseIds.length === 1 && row.activeDispatchIds.length === 1
+          && prior.leases.some(lease => lease.leaseId === row.activeLeaseIds[0] && lease.status === 'superseded'
+            && lease.dispatchId === row.activeDispatchIds[0]))),
+  'DEVELOPMENT_AMENDMENT_REFRESH_INVALID', 'Amendment recovery requires matching original and follow-up patch Receipts.');
+  const refreshKey = capacity ? 'capacityAmendmentRefresh' : 'revisionAmendmentRefresh';
+  if (prior.metadata[refreshKey]?.patchReceiptDigest === patch.receiptDigest) return null;
+  const snapshot = await captureWorkspace(prior.metadata.workspace.root, { excluded: project.workspace.excluded ?? [] });
+  const plan = await createAmendmentReviewRecoveryPlan({ state: prior, project, snapshot, patchReceiptDigest: originDigest,
+    authorityStore, evidenceStore, extension, releaseIdentity, refreshingCapacityClaim: Boolean(capacity),
+    refreshingRevisionClaim: Boolean(revision),
+    executionConstraintDigest: prior.metadata.lifecycleExecution.executionConstraintDigest,
+    sourceToolBinding: prior.metadata.sourceToolBinding ?? null });
+  await planningRecoverySnapshots({ state: prior, plan, project, evidenceStore });
+  assertDevelopmentRunRecoveryEffects(prior, await readEffects());
+  if (capacity) {
+    const rehearsal = { features: validateWorkGraph(plan.run.features), submissions: [], attempts: {}, decisions: [], evidenceRefs: [],
+      sourceDigest: prior.sourceDigest, metadata: { continuousExecution: project.policy?.continuousExecution,
+        interruptionLedger: structuredClone(prior.metadata.interruptionLedger) } };
+    await carryInterventions({ state: rehearsal, prior, roots: new Set([capacity.planner.logicalRoot]), evidenceStore });
+  }
+  const output = { patchReceiptDigest: patch.receiptDigest, previousRunId: previousId,
+    previousPlanDigest: prior.metadata.supersedePlanDigest, runId: plan.run.runId, planDigest: plan.planDigest };
+  const source = await captureWorkspace(snapshot.root, { excluded: project.workspace.excluded ?? [] });
+  assert(source.digest === snapshot.digest && !await authorityStore.read(prior.projectId, previousId, { required: false })
+    && !await authorityStore.read(prior.projectId, plan.run.runId, { required: false }),
+  'DEVELOPMENT_AMENDMENT_REFRESH_INVALID', 'The source or pending replacement changed during recovery preparation.');
+  await authorityStore.transact(prior.projectId, prior.runId, { expectedRevision: prior.revision, commandId, payload: output }, state => {
+    assert(state.authorityDigest === prior.authorityDigest, 'AUTHORITY_HISTORY_CHANGED', 'The retired draft changed before refresh.');
+    state.metadata.supersededByRunId = plan.run.runId;
+    state.metadata.supersedePlanDigest = plan.planDigest;
+    state.metadata[refreshKey] = output;
+    state.events.push({ sequence: state.events.length + 1, type: 'run.replacement-prepared',
+      at: new Date().toISOString(), epoch: state.epoch, generation: state.generation, ...output });
+    return output;
+  });
+  return output;
 };
 
 /** Re-seal an unstarted replacement after a later source-link rebind. */

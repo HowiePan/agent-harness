@@ -1,5 +1,9 @@
 # 适中批次规划与原生执行
 
+架构先行任务可在正式批准的新计划中显式采用 [staged-delivery/1](staged-delivery.md)，
+按开发里程碑衔接跨提案工作，并将完整行为/兼容/性能证明留到后续阶段。
+它不会改变历史计划或把开发完成升级为原提案验收。
+
 `bounded-delivery/2` 是可复用的 Delivery Lifecycle 策略。项目通过 `policy.deliveryBatchPolicy` 启用新计划校验；Engine 新生成的 Descriptor 默认启用。已有不可变计划继续保持原策略，只有经过审查和人工批准的 Plan/Amend 才启用新语义。该策略不要求一次派发完成某个百分比。
 
 ## 规划合同

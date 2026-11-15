@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { digestJson } from '../common/canonical.mjs';
 import { assert } from '../common/errors.mjs';
 import { diffWorkspaceSnapshots } from '../common/workspace-snapshot.mjs';
-import { interruptedAmendmentTransportDraft } from './development-amendment-review-recovery.mjs';
+import { recoverableAmendmentPlanningDraft, interruptedAmendmentTransportDraft, interruptedLeasedAmendmentDraft } from './development-amendment-review-recovery.mjs';
 
 const within = (root, path) => path === root || path.startsWith(`${root.replace(/\/$/, '')}/`);
 export const isPlanningRecovery = state => ['plan', 'replan', 'amend'].includes(state.metadata?.commandIntent?.action);
@@ -48,7 +48,17 @@ export const assertPlanningReplacementScope = ({ retired, plan, project, before,
   const active = retired.features.filter(row => row.state === 'running');
   const paths = diffWorkspaceSnapshots(before, after);
   const reviewRecovery = plan.intent.planRevision?.recoveryDraft;
-  fail(interruptedAmendmentTransportDraft(retired) && paths.length === 0
+  const leased = interruptedLeasedAmendmentDraft(retired);
+  fail(leased && reviewRecovery?.kind === 'interrupted-leased-amendment-planning/1'
+    && reviewRecovery.retiredRunId === retired.runId && reviewRecovery.sourceDigest === after.digest
+    && reviewRecovery.inputSourceDigest === before.digest && reviewRecovery.dispatchId === leased.transport.dispatchId
+    && paths.length > 0 && digestJson([...paths].sort()) === digestJson(reviewRecovery.changedFiles)
+    && paths.every(path => within(retired.metadata.planRevision.amendmentScope.artifactRoot, path)
+      && leased.planner.allowedPaths.some(root => within(root, path)) && !leased.planner.forbiddenPaths.some(root => within(root, path)))
+    || !leased && (recoverableAmendmentPlanningDraft(retired) && paths.length === 0
+    && reviewRecovery?.kind === 'interrupted-amendment-planning/1'
+    && reviewRecovery.retiredRunId === retired.runId && reviewRecovery.sourceDigest === before.digest
+    || interruptedAmendmentTransportDraft(retired) && paths.length === 0
     && reviewRecovery?.retiredRunId === retired.runId && reviewRecovery.sourceDigest === before.digest
     || active.length === 1 && (active[0].metadata?.stage === 'version-planning'
     && paths.every(path => active[0].allowedPaths.some(root => within(root, path))
@@ -56,7 +66,7 @@ export const assertPlanningReplacementScope = ({ retired, plan, project, before,
     || active[0].metadata?.stage === 'plan-review' && active[0].allowedPaths.length === 0
       && paths.length === 0 && retired.metadata.commandIntent.action === 'amend'
       && reviewRecovery?.kind === 'interrupted-amendment-review/1'
-      && reviewRecovery.priorRunId === retired.runId && reviewRecovery.sourceDigest === before.digest));
+      && reviewRecovery.priorRunId === retired.runId && reviewRecovery.sourceDigest === before.digest)));
   return { fromSourceDigest: before.digest, observedSourceDigest: after.digest, changedPaths: paths,
     disposition: 'unaccepted-draft-requires-new-planning-and-review' };
 };

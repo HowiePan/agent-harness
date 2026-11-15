@@ -5,7 +5,9 @@ import {resolve} from 'node:path';
 import {makeFixture,startRun,feature,command} from './test-support.mjs';
 import {createActionRecovery,recoveryAwareApi,chooseActionRecovery,recoveryProgressDigest} from '../src/application/action-recovery.mjs';
 import {carryInterventions} from '../src/kernel/intervention.mjs';
-import {digestJson} from '../src/common/canonical.mjs';
+import {validateWorkGraph} from '../src/kernel/work-graph.mjs';
+import {digestJson,withoutKeys} from '../src/common/canonical.mjs';
+import {featureContractDigest} from '../src/common/interruption-contract.mjs';
 import {describeInterruptionError} from '../src/application/interruption-outcome.mjs';
 
 const setup=async t=>{
@@ -112,6 +114,43 @@ test('recovery history transfers with original evidence and no new attempts acro
   const tampered=structuredClone(prior);tampered.decisions[0].recovery.reason='invented';
   await assert.rejects(carryInterventions({state:{...next,decisions:[]},prior:tampered,roots:new Set(['owner']),evidenceStore:f.harness.evidenceStore}),
     {code:'ACTION_RECOVERY_CARRYOVER_INVALID'});
+});
+
+test('a completed unresolved diagnosis retains evidence across a changed parent contract', async () => {
+  const [parent] = validateWorkGraph([feature('owner')]);
+  const sourceDigest = 'a'.repeat(64), contractDigest = featureContractDigest(parent);
+  const binding = { identityVersion: 3, sourceDigest, contractDigest,
+    sourceFeatureId: parent.id, sourceSubmissionId: 'blocked' };
+  const probe = { id: 'diagnosis', kind: 'execution-diagnostic', logicalRoot: 'diagnostic:owner', allowedPaths: [],
+    metadata: { intervention: binding }, state: 'completed', submissionId: 'diagnosed' };
+  const result = { status: 'completed', outputs: { diagnosis: { value: { sourceSubmissionId: 'blocked',
+    contractDigest, conclusion: 'unresolved', repairPaths: [], resolutionActions: [{ kind: 'blocked' }] } } } };
+  const submission = { submissionId: 'diagnosed', dispatchId: 'probe-dispatch', changedFiles: [],
+    result, evidenceRefs: ['diagnosis-evidence'], inputSourceDigest: sourceDigest, outputSourceDigest: sourceDigest };
+  submission.submissionDigest = digestJson(submission);
+  const ledger = [{ id: probe.id, sourceSubmissionId: 'blocked' }];
+  const prior = { projectId: 'project', runId: 'prior', features: [parent, probe], decisions: [],
+    metadata: { continuousExecution: { version: 'continuous-execution/1' } }, submissions: [submission], attempts: {} };
+  const evidenceStore = { read: async () => ({ metadata: { projectId: prior.projectId, runId: prior.runId,
+    featureId: probe.id, dispatchId: submission.dispatchId, sourceDigest } }) };
+  const next = change => ({ sourceDigest, features: [change], submissions: [], decisions: [], attempts: {}, evidenceRefs: [],
+    metadata: { ...prior.metadata, interruptionLedger: structuredClone(ledger) } });
+  const roots = new Set([parent.logicalRoot]);
+  const revised = { ...parent, acceptance: [...parent.acceptance, 'verified file input'] };
+  const current = next(revised);
+  await carryInterventions({ state: current, prior, roots, evidenceStore });
+  assert.deepEqual(current.features, [revised]);
+  assert.deepEqual(current.submissions, []);
+  assert.deepEqual(current.evidenceRefs, submission.evidenceRefs);
+  assert.deepEqual(current.metadata.interruptionLedger, ledger);
+  const unchanged = next(parent);
+  await carryInterventions({ state: unchanged, prior, roots, evidenceStore });
+  assert.deepEqual(unchanged.features, [parent, probe]);
+  assert.deepEqual(unchanged.submissions, [submission]);
+  result.outputs.diagnosis.value.resolutionActions[0].kind = 'repair';
+  submission.submissionDigest = digestJson(withoutKeys(submission, ['submissionDigest']));
+  await assert.rejects(carryInterventions({ state: next(revised), prior, roots, evidenceStore }),
+    { code: 'INTERVENTION_CARRYOVER_INVALID' });
 });
 
 test('progress is independently bounded and new error labels do not identify new problems',()=>{

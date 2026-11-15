@@ -2,13 +2,30 @@ import { assert } from '../common/errors.mjs';
 import { digestJson, withoutKeys } from '../common/canonical.mjs';
 import { diffWorkspaceSnapshots } from '../common/workspace-snapshot.mjs';
 import { rebindAmendmentReferences } from '../flows/delivery-lifecycle/plan-amendment.mjs';
-import { matchesAmendmentRetry, rejectedAmendmentDraftEvidence, hasCompletedAmendmentWork } from './plan-amendment-retry.mjs';
-import { verifyBlockedDraftArtifacts } from './plan-amendment-draft-artifacts.mjs';
+import { matchesAmendmentRetry, rejectedAmendmentDraftEvidence, hasCompletedAmendmentWork, returnedAmendmentDraft } from './plan-amendment-retry.mjs';
+import { verifyBlockedDraftArtifacts, verifyReturnedAmendmentWorkspace } from './plan-amendment-draft-artifacts.mjs';
 import { verifyUnacceptedAmendmentBaseline } from './plan-amendment-unaccepted-baseline.mjs';
-import { interruptedAmendmentReviewDraft } from './development-amendment-review-recovery.mjs';
+import { interruptedAmendmentReviewDraft, interruptedLeasedAmendmentDraft } from './development-amendment-review-recovery.mjs';
+import { readInterruptedWorkspaceDraft } from './interrupted-workspace-recovery.mjs';
+
+export const verifyInterruptedBaseline = async (prior, baseline, evidenceStore, readHostEffect = null) => {
+  const claim = await readInterruptedWorkspaceDraft({ state: prior, evidenceStore, dataRoot: evidenceStore.root, readHostEffect });
+  assert(claim && claim.evidenceRef === baseline.snapshotEvidenceRef && claim.toSourceDigest === prior.sourceDigest,
+    'PLAN_AMENDMENT_BASELINE_EVIDENCE_INVALID', 'Interrupted baseline must bind its original Authority and native containment.');
+  const record = JSON.parse((await evidenceStore.read(claim.evidenceRef)).bytes.toString('utf8'));
+  assert(digestJson(record.snapshot) === digestJson(baseline.outputSnapshot),
+    'PLAN_AMENDMENT_BASELINE_EVIDENCE_INVALID', 'Interrupted snapshot changed.');
+  return record.snapshot;
+};
 
 const implementation = feature => feature.metadata?.stage === 'implementation';
 const convergence = feature => !feature.metadata?.deliveryBatch || feature.metadata.deliveryBatch.phase === 'convergence';
+
+export const inheritedOutputBaseline = baseline => ({
+  snapshotKind: baseline.snapshotKind,
+  ...(baseline.terminalSubmissionId === undefined ? {} : { terminalSubmissionId: baseline.terminalSubmissionId }),
+  outputSnapshot: structuredClone(baseline.outputSnapshot),
+});
 
 const verifyOutputBaseline = async (prior, baseline, evidenceStore) => {
   const submission = prior.submissions.find(item => item.submissionId === baseline.terminalSubmissionId && !item.supersededAt);
@@ -28,11 +45,18 @@ const verifyOutputBaseline = async (prior, baseline, evidenceStore) => {
 };
 
 /** Capture current Authority identities and snapshot evidence, never conversational completion claims. */
-export const captureAmendmentBaselines = async ({ states, revision, snapshot, evidenceStore, project }) => {
+export const captureAmendmentBaselines = async ({ states, revision, snapshot, evidenceStore, project, readHostEffect = null }) => {
   const baselines = [];
   const retry = revision.replacesAmendment && states.find(state => matchesAmendmentRetry(state, { intent: {
     ...state.metadata.commandIntent, planRevision: revision }, harness: project?.harness }));
   assert(!revision.replacesAmendment || retry, 'PLAN_AMENDMENT_RETRY_UNSAFE', 'Prior amendment Authority changed.');
+  const returned = retry && returnedAmendmentDraft(retry);
+  let returnedPaths = null;
+  if (returned) {
+    assert(snapshot.digest === returned.decision.workspaceDigest, 'PLAN_AMENDMENT_RETURN_SOURCE_CHANGED',
+      'A returned amendment requires its unchanged reviewed workspace.');
+    returnedPaths = await verifyReturnedAmendmentWorkspace({ draft: retry, review: returned.review, snapshot, evidenceStore, project });
+  }
   const inherited = retry?.metadata.planRevision.implementationBaselines ?? [];
   const transferred = inherited.map(item => {
     const prior = states.find(state => state.runId === item.runId);
@@ -48,7 +72,7 @@ export const captureAmendmentBaselines = async ({ states, revision, snapshot, ev
         && draft.metadata?.commandIntent?.action === 'amend'
         && draft.metadata.planRevision.parentPlanDigest === revision.parentPlanDigest
         && (!hasCompletedAmendmentWork(draft) || rejectedAmendmentDraftEvidence(draft)
-          || interruptedAmendmentReviewDraft(draft)),
+          || interruptedAmendmentReviewDraft(draft) || returnedAmendmentDraft(draft)),
       'PLAN_AMENDMENT_BASELINE_RUN_CHANGED', 'Retired implementation does not bind the preceding unaccepted amendment.');
       predecessor = draft;
     }
@@ -65,17 +89,23 @@ export const captureAmendmentBaselines = async ({ states, revision, snapshot, ev
       ?? prior.dispatches.findLast(dispatch => dispatch.sourceDigest === prior.sourceDigest && dispatch.sourceSnapshotRef)?.sourceSnapshotRef;
     let outputBaseline = null;
     let before;
-    if (!inheritedBaseline && prior.metadata?.unacceptedTerminalResult) {
+    if (!inheritedBaseline && prior.metadata?.interruptedWorkspaceDraft) {
+      ref = prior.metadata.interruptedWorkspaceDraft.evidenceRef;
+      const record = JSON.parse((await evidenceStore.read(ref)).bytes.toString('utf8'));
+      outputBaseline = { snapshotKind: 'interrupted-draft-output', outputSnapshot: record.snapshot };
+      before = await verifyInterruptedBaseline(prior, { ...outputBaseline, snapshotEvidenceRef: ref }, evidenceStore, readHostEffect);
+    } else if (!inheritedBaseline && prior.metadata?.unacceptedTerminalResult) {
       ref = prior.metadata.unacceptedTerminalResult.evidenceRef;
       const record = JSON.parse((await evidenceStore.read(ref)).bytes.toString('utf8'));
       outputBaseline = { snapshotKind: 'unaccepted-result-output', outputSnapshot: structuredClone(record.sourceDelta?.observedSnapshot) };
       before = await verifyUnacceptedAmendmentBaseline(prior, { ...outputBaseline, snapshotEvidenceRef: ref }, evidenceStore);
     } else if (inheritedBaseline?.snapshotKind) {
-      assert(['committed-result-output', 'unaccepted-result-output'].includes(inheritedBaseline.snapshotKind),
+      assert(['committed-result-output', 'unaccepted-result-output', 'interrupted-draft-output'].includes(inheritedBaseline.snapshotKind),
         'PLAN_AMENDMENT_BASELINE_EVIDENCE_INVALID', 'Unsupported inherited implementation snapshot.');
-      outputBaseline = { snapshotKind: inheritedBaseline.snapshotKind, terminalSubmissionId: inheritedBaseline.terminalSubmissionId,
-        outputSnapshot: structuredClone(inheritedBaseline.outputSnapshot) };
-      before = inheritedBaseline.snapshotKind === 'unaccepted-result-output'
+      outputBaseline = inheritedOutputBaseline(inheritedBaseline);
+      before = inheritedBaseline.snapshotKind === 'interrupted-draft-output'
+        ? await verifyInterruptedBaseline(prior, { ...outputBaseline, snapshotEvidenceRef: ref }, evidenceStore, readHostEffect)
+        : inheritedBaseline.snapshotKind === 'unaccepted-result-output'
         ? await verifyUnacceptedAmendmentBaseline(prior, { ...outputBaseline, snapshotEvidenceRef: ref }, evidenceStore)
         : await verifyOutputBaseline(prior, { ...outputBaseline, snapshotEvidenceRef: ref }, evidenceStore);
     } else if (!ref) {
@@ -107,11 +137,11 @@ export const captureAmendmentBaselines = async ({ states, revision, snapshot, ev
     const draftArtifacts = await verifyBlockedDraftArtifacts({
       drafts: (transferred.find(item => item.prior.runId === prior.runId)?.chain ?? [])
         .map(runId => states.find(state => state.runId === runId)),
-      snapshot, evidenceStore, artifactRoot: revision.amendmentScope.artifactRoot });
+      snapshot, evidenceStore, artifactRoot: revision.amendmentScope.artifactRoot, project });
     const planningPaths = project?.policy?.actionPaths?.plan ?? ['docs/versions'];
     assert(preparations.every(path => path === 'harness.json' || planningPaths.some(root => path === root || path.startsWith(`${root}/`))),
       'PLAN_AMENDMENT_BASELINE_SOURCE_CHANGED', 'Preparation exceptions must remain inside registered planning paths.');
-    assert(changed.every(path => preparations.includes(path) || draftArtifacts.has(path)),
+    assert(changed.every(path => preparations.includes(path) || draftArtifacts.has(path) || returnedPaths?.has(path)),
       'PLAN_AMENDMENT_BASELINE_SOURCE_CHANGED', 'Source changed outside exact registered amendment preparation paths.', { changedPaths: changed });
     baselines.push({ runId: prior.runId, sourceDigest: prior.sourceDigest, snapshotEvidenceRef: ref, ...outputBaseline,
       ...(transferred.find(item => item.prior.runId === prior.runId)?.chain ? {
@@ -147,7 +177,8 @@ export const verifyAmendmentBaselines = async ({ planRun, typedPlan, snapshot, a
         && retiredDraft.status === 'superseded' && retiredDraft.metadata?.commandIntent?.action === 'amend'
         && retiredDraft.metadata.planRevision.parentPlanDigest === revision.parentPlanDigest
         && (!hasCompletedAmendmentWork(retiredDraft) || rejectedAmendmentDraftEvidence(retiredDraft)
-          || interruptedAmendmentReviewDraft(retiredDraft)),
+          || interruptedAmendmentReviewDraft(retiredDraft) || interruptedLeasedAmendmentDraft(retiredDraft)?.priorReview
+          || returnedAmendmentDraft(retiredDraft)),
       'PLAN_AMENDMENT_BASELINE_RUN_CHANGED', 'Amendment retirement chain is not an unaccepted draft lineage.');
       predecessor = retiredDraft;
     }
@@ -156,7 +187,9 @@ export const verifyAmendmentBaselines = async ({ planRun, typedPlan, snapshot, a
       && predecessor.metadata.supersedePlanDigest === planRun.metadata.lifecyclePlanDigest)
       || ['failed', 'incomplete'].includes(prior.status),
     'PLAN_AMENDMENT_BASELINE_RUN_CHANGED', 'The baseline implementation must remain safely retired.');
-    const before = baseline.snapshotKind === 'unaccepted-result-output'
+    const before = baseline.snapshotKind === 'interrupted-draft-output'
+      ? await verifyInterruptedBaseline(prior, baseline, evidenceStore)
+      : baseline.snapshotKind === 'unaccepted-result-output'
       ? await verifyUnacceptedAmendmentBaseline(prior, baseline, evidenceStore)
       : baseline.snapshotKind === 'committed-result-output' ? await verifyOutputBaseline(prior, baseline, evidenceStore)
         : JSON.parse((await evidenceStore.read(baseline.snapshotEvidenceRef)).bytes.toString('utf8'));

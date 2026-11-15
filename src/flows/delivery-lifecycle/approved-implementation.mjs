@@ -7,6 +7,7 @@ import { digestJson } from '../../common/canonical.mjs';
 import { approvedImplementationValueSchema } from './contracts/index.mjs';
 import { compileDeliveryBatches } from './compile-delivery-batches.mjs';
 import { DELIVERY_BATCH_POLICY } from './delivery-batches.mjs';
+import { createDeliveryMilestoneGraph } from './staged-delivery.mjs';
 
 const packageId = (parent, proposal) => `${parent.id}/${proposal.id}`;
 
@@ -59,6 +60,8 @@ export const expandApprovedImplementation = ({ features, typedPlan, projectId, a
   const completed = new Set(baseline?.completedProposalIds ?? []);
   assert([...completed].every(id => byId.has(id)), 'PLAN_AMENDMENT_BASELINE_PROPOSAL_CHANGED', 'Inherited completion is absent from the approved plan.');
   const executable = ordered.filter(proposal => !completed.has(proposal.id));
+  const milestoneGraph = owned.some(item => item.executionStrategy || item.deliveryBatches?.some(batch => batch.dependencyMilestones))
+    ? createDeliveryMilestoneGraph(owned) : null;
   const packageFeatures = executable.map((proposal, index) => {
     const prior = executable[index - 1];
     const { taskDigest: _taskDigest, ...task } = parent.task;
@@ -126,5 +129,7 @@ export const expandApprovedImplementation = ({ features, typedPlan, projectId, a
     dependsOn: feature.dependsOn.flatMap(id => id === parent.id
       ? (executable.some(item => item.deliveryPolicy === DELIVERY_BATCH_POLICY) ? packageFeatures.map(item => item.id) : [lastId]) : [id]).filter(Boolean),
   }));
-  return validateWorkGraph([...packageFeatures.flatMap(compileDeliveryBatches), ...remaining]);
+  return validateWorkGraph([...packageFeatures.flatMap(feature => compileDeliveryBatches(feature, {
+    milestoneGraph, completedProposalIds: completed, packageId: proposal => packageId(parent, proposal),
+  })), ...remaining]);
 };

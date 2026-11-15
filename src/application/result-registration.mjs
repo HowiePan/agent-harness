@@ -5,6 +5,7 @@ import {safeSegment,assertNoLinkPath} from '../common/paths.mjs';
 import {atomicWriteJson,readJson,withDirectoryLock} from '../kernel/atomic-io.mjs';
 import {executionFault} from './execution-fault.mjs';
 import {coordinationStage} from '../common/coordination-stage.mjs';
+import {assertDeliverySealsMatch} from './delivery-sealed-inputs.mjs';
 
 const stages=['observed','prechecked','verified','submitted'];
 /** A progress journal, never an alternative Authority or an acceptance label. */
@@ -62,15 +63,15 @@ export class ResultRegistration {
  }
 }
 
-export const registrationBinding = ({state,dispatch,feature,result,commandId}) => ({
+export const registrationBinding = ({state,dispatch,feature,result,commandId,nativeResultDigest = digestJson(result)}) => ({
  projectId:state.projectId,runId:state.runId,dispatchId:dispatch.dispatchId,featureId:feature.id,
  epoch:dispatch.epoch,generation:dispatch.generation,packetDigest:dispatch.packetDigest,
- nativeResultDigest:digestJson(result),commandId,sourceDigest:dispatch.sourceDigest,
+ nativeResultDigest,commandId,sourceDigest:dispatch.sourceDigest,
  artifactDigest:state.artifactDigest??null,policyDigest:state.policyDigest??null,pluginSetDigest:state.pluginSetDigest??null,
  contractDigest:digestJson({task:feature.task,acceptance:feature.acceptance,metadata:feature.metadata}),
 });
 
-export const readVerifiedRegistration = async ({registration,resultingSourceDigest,evidenceStore}) => {
+export const readVerifiedRegistration = async ({registration,resultingSourceDigest,evidenceStore,workspaceRoot,onProgress}) => {
  const saved=await registration.value('verified');if(!saved)return null;
  assert(saved.resultingSourceDigest===resultingSourceDigest,'RESULT_REGISTRATION_SOURCE_DRIFT','Source changed after Host verification.');
  for(const receipt of saved.deliveryVerification.receipts){
@@ -83,6 +84,8 @@ export const readVerifiedRegistration = async ({registration,resultingSourceDige
      &&record.metadata.artifactDigest===registration.binding.artifactDigest&&record.metadata.policyDigest===registration.binding.policyDigest&&!body.sourceDrift
      &&body.sourceBefore===resultingSourceDigest&&body.sourceAfter===resultingSourceDigest,
    'RESULT_REGISTRATION_EVIDENCE_INVALID','Checkpoints require original Host receipts and unchanged inputs.');
+   if(body.status==='passed') await assertDeliverySealsMatch(workspaceRoot,
+     [...(body.sealedFiles??[]),...(body.verifiedSealedFiles??[])],onProgress);
  }
  return saved.deliveryVerification;
 };

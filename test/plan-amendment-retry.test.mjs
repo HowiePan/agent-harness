@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { digestJson } from '../src/common/canonical.mjs';
+import { featureContractDigest } from '../src/common/interruption-contract.mjs';
 import { selectAmendmentRetry, matchesAmendmentRetry } from '../src/application/plan-amendment-retry.mjs';
 import { amendmentFixture } from './fixtures/plan-amendment.mjs';
 
@@ -21,6 +22,46 @@ const fixture = () => {
     parentPlanDigest: revision.parentPlanDigest, request: nextRequest, scope };
   return { state, input };
 };
+
+test('runtime repair can prepare an idle incomplete planning draft without accepting it', () => {
+  const make = () => {
+    const { state, input } = fixture();
+    state.artifactDigest = '1'.repeat(64);
+    state.metadata.continuousExecution = { version: 'continuous-execution/1' };
+    const planner = state.features[0]; planner.id = 'planner';
+    planner.blocker = { kind: 'planning', summary: 'Whole graph unfinished' };
+    const submission = { submissionId: 'partial', featureId: 'planner', dispatchId: 'dispatch',
+      outputSourceDigest: state.sourceDigest, evidenceRefs: ['evidence:partial'],
+      result: { status: 'failed', failureClass: 'planning-incomplete', blocker: planner.blocker } };
+    submission.submissionDigest = digestJson(submission);
+    state.submissions = [submission];
+    state.dispatches = [{ dispatchId: 'dispatch', status: 'committed', submissionId: 'partial' }];
+    input.scope = structuredClone(state.metadata.planRevision.amendmentScope);
+    input.request = { target: input.intent.target, summary: 'Original scope', amendmentScope: input.scope };
+    input.artifactDigest = '2'.repeat(64);
+    return { state, input };
+  };
+  const { state, input } = make();
+  const before = digestJson(state);
+  const ref = selectAmendmentRetry(input);
+  assert.equal(ref.runId, state.runId);
+  assert.equal(ref.replacementArtifactDigest, input.artifactDigest);
+  assert.equal(digestJson(state), before);
+  const plan = { harness: { artifactDigest: input.artifactDigest }, intent: { ...input.intent,
+    planRevision: { ...state.metadata.planRevision, replacesAmendment: ref } } };
+  assert.equal(matchesAmendmentRetry(state, plan), true);
+  assert.equal(selectAmendmentRetry({ ...input, artifactDigest: state.artifactDigest }), null);
+  for (const mutate of [
+    row => { row.state.metadata.operatorStop = { requested: true }; },
+    row => { row.state.leases.push({ status: 'active' }); },
+    row => { row.state.submissions[0].submissionDigest = 'corrupt'; },
+    row => { row.state.features[0].blocker = { kind: 'scope' }; },
+    row => { row.input.scope.planPointers.push('/new-scope'); },
+  ]) {
+    const row = make(); mutate(row);
+    assert.throws(() => selectAmendmentRetry(row.input), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
+  }
+});
 
 test('a registered scope correction pins the exact unaccepted idle draft', () => {
   const { state, input } = fixture();
@@ -97,5 +138,57 @@ test('a repaired registered runtime replaces an idle unaccepted draft with the e
     else assert.throws(() => selectAmendmentRetry({ ...input, states: [changed] }), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
   }
   input.scope.planPointers.push('/proposedFeatures/2/dependsOn');
+  assert.throws(() => selectAmendmentRetry(input), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
+});
+
+test('external prerequisite diagnosis carries a rejected draft across one patched retry without approving it', () => {
+  const { state, input } = fixture();
+  const revision = state.metadata.planRevision;
+  state.artifactDigest = '1'.repeat(64);
+  state.metadata.continuousExecution = { version: 'continuous-execution/1' };
+  state.profile = { config: { planReviewLimit: 6 } };
+  revision.replacesAmendment = { preservedDraft: { reviewRoundsUsed: 6 } };
+  input.scope = structuredClone(revision.amendmentScope);
+  input.request = { target: input.intent.target, summary: 'Original scope', amendmentScope: input.scope };
+  input.artifactDigest = '2'.repeat(64);
+  const feature = { id: 'revision-2', logicalRoot: 'amend:revision-2', state: 'blocked', acceptance: [], forbiddenPaths: [],
+    allowedPaths: [revision.amendmentScope.artifactRoot],
+    metadata: { stage: 'version-planning', planReviewRound: 2 },
+    blocker: { kind: 'scope', code: 'ORIGINAL_INPUT_REQUIRED' } };
+  const intervention = { sourceFeatureId: feature.id, sourceSubmissionId: 'blocked', sourceDigest: state.sourceDigest,
+    contractDigest: featureContractDigest(feature) };
+  state.metadata.interruptionLedger = [{ id: 'diagnosis', sourceSubmissionId: 'blocked' }];
+  state.features = [{ id: 'planner', metadata: { stage: 'version-planning' } },
+    { id: 'review', metadata: { stage: 'plan-review' } }, feature,
+    { id: 'diagnosis', kind: 'execution-diagnostic', submissionId: 'diagnostic', state: 'completed', allowedPaths: [],
+      metadata: { intervention } }];
+  state.submissions = []; state.dispatches = [];
+  const commit = (submissionId, featureId, result) => {
+    const row = { submissionId, featureId, dispatchId: `dispatch-${submissionId}`, result, changedFiles: [],
+      evidenceRefs: [`evidence:${submissionId}`], inputSourceDigest: state.sourceDigest, outputSourceDigest: state.sourceDigest };
+    row.submissionDigest = digestJson(row);
+    state.submissions.push(row);
+    state.dispatches.push({ dispatchId: row.dispatchId, status: 'committed', submissionId });
+  };
+  const deltaRef = { path: `${revision.amendmentScope.artifactRoot}/candidate/amendment.json`, sha256: 'd'.repeat(64) };
+  commit('candidate', 'planner', { status: 'completed', outputs: { amendment: { value: { version: 'plan-amendment/1', deltaRef,
+    basePlanDigest: revision.parentPlanDigest, changeRequestDigest: revision.changeRequestDigest } } } });
+  commit('rejected', 'review', { status: 'completed', outputs: { 'plan-review': { value: { approved: false, findings: ['original-seal'],
+    reviewedFeatureIds: revision.amendmentScope.featureIds, basePlanDigest: revision.parentPlanDigest, deltaDigest: 'e'.repeat(64) } } } });
+  commit('blocked', feature.id, { status: 'blocked', failureClass: 'scope-blocker', blocker: feature.blocker });
+  commit('diagnostic', 'diagnosis', { status: 'completed', outputs: { diagnosis: { value: {
+    sourceSubmissionId: 'blocked', contractDigest: intervention.contractDigest, conclusion: 'external-prerequisite', repairPaths: [],
+    resolutionActions: [{ id: 'producer-seal', kind: 'blocked' }],
+    contractReview: { alternatives: [{ actionId: 'producer-seal', state: 'protected', attemptSubmissionIds: ['blocked'] }] },
+  } } } });
+  const ref = selectAmendmentRetry(input);
+  assert.deepEqual(ref.preservedDraft.deltaRef, deltaRef);
+  assert.equal(ref.preservedDraft.rejectedReview.value.approved, false);
+  assert.equal(ref.preservedDraft.reviewRoundsUsed, 7);
+  assert.equal(ref.preservedDraft.retriedPrerequisites.length, 1);
+  assert(matchesAmendmentRetry(state, { harness: { artifactDigest: input.artifactDigest },
+    intent: { ...input.intent, planRevision: { ...revision, replacesAmendment: ref } } }));
+  assert.equal(selectAmendmentRetry({ ...input, artifactDigest: state.artifactDigest }), null);
+  revision.replacesAmendment.preservedDraft.retriedPrerequisites = ref.preservedDraft.retriedPrerequisites;
   assert.throws(() => selectAmendmentRetry(input), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
 });

@@ -36,7 +36,7 @@ const explicitlyResolved = (submission, id) => reviewValue(submission)?.resolved
     && checkpoint.summary?.trim() && checkpoint.evidence?.length > 0);
 const reportedIds = submission => [...(submission.result.findings ?? []).map(finding => finding.id),
   ...(reviewValue(submission)?.findings ?? []).map(finding => typeof finding === 'string'
-    ? /^([A-Za-z0-9][A-Za-z0-9._/-]*)\s+\[P[0-3]\]/.exec(finding)?.[1] : finding.id)];
+    ? /^([A-Za-z0-9][A-Za-z0-9._/-]*)(?:$|\s+\[P[0-3]\])/.exec(finding)?.[1] : finding.id)];
 
 /** Derive only per-Finding, descendant-review resolutions; approval alone resolves nothing. */
 export const planReviewResolutionCandidates = (state, legacyAssessments = []) => {

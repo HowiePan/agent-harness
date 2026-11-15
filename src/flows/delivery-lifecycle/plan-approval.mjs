@@ -99,9 +99,13 @@ export const planApprovalSnapshot = (state, { legacyStructuredValues = false } =
   return { projectId: state.projectId, runId: state.runId, target, sourceDigest: state.sourceDigest, reviewApproved: review.approved === true, planDigest, artifactDigest: sha256(markdown), markdown };
 };
 
+export const AMENDMENT_RETURN_DECISION = 'implementation-plan-returned-for-revision';
+
 export const planApprovalSatisfied = state => {
   const snapshot = planApprovalSnapshot(state);
   if (!snapshot?.reviewApproved) return false;
+  if (state.decisions?.some(decision => decision.id === AMENDMENT_RETURN_DECISION
+    && decision.planDigest === snapshot.planDigest && decision.artifactDigest === snapshot.artifactDigest)) return false;
   return (state.decisions ?? []).some(decision => decision.id === 'implementation-plan-approved' && decision.decision === 'approved'
     && decision.actor && decision.projectId === snapshot.projectId && decision.runId === snapshot.runId
     && decision.planDigest === snapshot.planDigest && decision.artifactDigest === snapshot.artifactDigest);

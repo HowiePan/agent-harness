@@ -1,6 +1,6 @@
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { canonicalize } from '../common/canonical.mjs';
+import { canonicalChunks } from '../common/canonical.mjs';
 import { HarnessError } from '../common/errors.mjs';
 import { assertInside, assertNoLinkPath } from '../common/paths.mjs';
 
@@ -45,7 +45,10 @@ export const atomicWrite = async (file, bytes, { root } = {}) => {
   return target;
 };
 
-export const atomicWriteJson = (file, value, options = {}) => atomicWrite(file, `${canonicalize(value)}\n`, options);
+export const atomicWriteJson = (file, value, options = {}) => atomicWrite(file, (function* () {
+  yield* canonicalChunks(value);
+  yield '\n';
+})(), options);
 
 export const withDirectoryLock = async (lockPath, operation, { root, timeoutMs = 5000, pollMs = 20, staleMs = 30000 } = {}) => {
   if (root) assertNoLinkPath(root, lockPath, 'lock path');

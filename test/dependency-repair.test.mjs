@@ -97,13 +97,20 @@ for(const explicit of [false,true])test(`mixed blockers repair the existing depe
  const settled=await applyPendingInterruptionReviews(f.harness,completed,'skip-stale-diagnoses');
  assert.equal(settled.revision,completed.revision);
  assert.equal(reviewableInterruptions(settled)[0].feature.id,'consumer');
- const fresh=await f.harness.scheduleInterruptionReview(f.projectId,'run','consumer','after-source-repair');
+ // The lifecycle keeps the same command prefix and original blocked Submission
+ // after repairing its dependency. Only the current source observation changes.
+ const original=completed.submissions.findLast(s=>s.featureId==='consumer');
+ assert.equal(original.submissionId,before.submissions.findLast(s=>s.featureId==='consumer').submissionId);
+ assert.notEqual(completed.sourceDigest,before.sourceDigest);
+ const fresh=await f.harness.scheduleInterruptionReview(f.projectId,'run','consumer','review');
  assert.notEqual(fresh.result.featureId,reviewId,'Changed source must not collide with the old Submission diagnostic ID.');
  assert.equal(fresh.state.metadata.interruptionLedger.length,ledgerBefore+1);
  assert.equal(digestJson(fresh.state.attempts),attemptsAfter);
- const again=await f.harness.scheduleInterruptionReview(f.projectId,'run','consumer','same-source-observation');
+ const revision=fresh.state.revision;
+ const again=await f.harness.scheduleInterruptionReview(f.projectId,'run','consumer','review');
  assert(!again||again.state.features.filter(x=>x.id===fresh.result.featureId).length===1);
  assert.equal((await f.harness.authorityStore.read(f.projectId,'run')).metadata.interruptionLedger.length,ledgerBefore+1);
+ assert.equal((await f.harness.authorityStore.read(f.projectId,'run')).revision,revision,'A replay of the same observation must not transact again.');
 });
 
 test('dependency return invalidates exactly its completed consumers and preserves their full contracts and old evidence',async t=>{

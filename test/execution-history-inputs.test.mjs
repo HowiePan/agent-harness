@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readExecutionLineageHistory,readActiveLeaseHistory} from '../src/application/execution-history-inputs.mjs';
+import {readExecutionLineageHistory,readActiveLeaseHistory,readImplementationApprovalCandidates,readImplementationApprovalHistory} from '../src/application/execution-history-inputs.mjs';
 import {resolveRunLineage} from '../src/application/lineage.mjs';
 import {leaseHealth} from '../src/kernel/kernel.mjs';
 
@@ -41,4 +41,25 @@ test('execution indexes never retain embedded command revision plans',async()=>{
   const [projected]=await readExecutionLineageHistory({list:async()=>[original]},plan);
   assert.equal(projected.metadata.commandIntent.planRevision,undefined);
   assert.deepEqual(resolveRunLineage({plan,states:[projected],now:()=>now}),resolveRunLineage({plan,states:[original],now:()=>now}));
+});
+
+test('implementation approval selects compact candidates and keeps only its exact evidence lineage',async()=>{
+  const workflow={id:plan.intent.workflowId};
+  const intent=plan.intent;
+  const review=[{metadata:{stage:'plan-review'}}];
+  const approval=(runId,extra={})=>state({runId,status:'closed',features:review,
+    metadata:{workflow,logicalTaskKey:'approval-lineage',commandIntent:{target:intent.target},payload:'large'},...extra});
+  const approved=approval('approved');
+  const pending=approval('pending',{status:'closure-blocked',updatedAt:'2026-11-07T00:00:00.000Z'});
+  const binding={runId:approved.runId,planDigest:plan.planDigest,artifactDigest:'f'.repeat(64)};
+  const parent=state({runId:'parent',status:'superseded',metadata:{approvedPlan:binding},submissions:[{submissionId:'kept'}]});
+  const wrongArtifact=state({runId:'other',metadata:{approvedPlan:{...binding,artifactDigest:'e'.repeat(64)}}});
+  const wrongWorkflow=approval('wrong-workflow',{metadata:{workflow:{id:'another'},commandIntent:{target:intent.target}}});
+  const rows=[approved,parent,wrongArtifact,pending,wrongWorkflow];
+  const store={list:async()=>structuredClone(rows)};
+  const candidates=await readImplementationApprovalCandidates(store,plan.project.id,intent);
+  assert.deepEqual(candidates.map(row=>row.runId),['pending','approved']);
+  assert.equal(candidates[1].authorityDigest,approved.authorityDigest);
+  assert.equal(candidates[1].metadata,undefined);
+  assert.deepEqual(await readImplementationApprovalHistory(store,approved,binding),[parent]);
 });

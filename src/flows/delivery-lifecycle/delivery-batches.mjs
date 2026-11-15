@@ -1,5 +1,6 @@
 import { assert } from '../../common/errors.mjs';
 import { digestJson } from '../../common/canonical.mjs';
+import { validateStagedBatch, isDevelopmentCheck, stagedDeliveryInstructions } from './staged-delivery.mjs';
 
 export const DELIVERY_BATCH_POLICY = 'bounded-delivery/2';
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -69,6 +70,7 @@ export const validateDeliveryBatches = (proposal, { maxBatches = 20, obligations
     'DELIVERY_BATCH_CHECKS', 'Check coverage must remain in this delivery; final convergence always requires fresh checks.');
     assert(batch.obligationIds.every(id => batch.checks.some(check => check.covers.includes(id))),
       'DELIVERY_BATCH_CHECK_COVERAGE', 'Every assigned obligation needs a planned behavior/contract check.');
+    validateStagedBatch(proposal, batch);
   }
   const finals = batches.filter(item => item.phase === 'convergence');
   assert(finals.length === 1 && ancestors(finals[0].id).size === batches.length - 1,
@@ -79,12 +81,17 @@ export const validateDeliveryBatches = (proposal, { maxBatches = 20, obligations
     const expected = obligations.map(item => item.id);
     assert(expected.length === allIds.length && expected.every(id => allIds.includes(id)),
       'DELIVERY_BATCH_OBLIGATION_COVERAGE', 'The batches must cover the exact pinned contract, verification, certificate and source-exit obligations.');
+    for (const batch of batches) if (batch.phase === 'development' && proposal.executionStrategy) {
+      assert(batch.obligationIds.every(id => obligations.find(item => item.id === id)?.kind === 'contract'),
+        'DELIVERY_DEVELOPMENT_OBLIGATION_INVALID', 'Development cannot own certificate, full verification or retirement obligations.');
+    }
   }
   // Proof consumers run after all planned writes to their inputs. A shared file
   // is an ordering edge, never a reason to merge a whole connected component.
   for (const reader of batches) for (const writer of batches) {
     if (reader.id === writer.id) continue;
-    if (reader.checks.some(check => check.inputs.some(input => writer.writePaths.some(output => overlaps(input, output))))) {
+    if (reader.checks.some(check => !isDevelopmentCheck(proposal, check)
+      && check.inputs.some(input => writer.writePaths.some(output => overlaps(input, output))))) {
       assert(ancestors(reader.id).has(writer.id), 'DELIVERY_BATCH_PROOF_ORDER',
         `Proof delivery ${reader.id} must follow writer ${writer.id}; separate broad write authority from stable proof inputs.`);
     }
@@ -98,6 +105,7 @@ export const deliveryBatchProjection = (proposal, batch) => batch.phase === 'con
 
 export const deliveryPlanningInstructions = [
   `New implementation plans use deliveryPolicy ${DELIVERY_BATCH_POLICY} and deliveryBatches on every project-owned proposal.`,
+  ...stagedDeliveryInstructions,
   'Preplan moderate coherent deliveries, including real consumers, behavior proofs, source exits, cross-cutting contracts and final verification. Count planned deliveries plus deliveryBatchReserve (at least one) against 20 per Feature. If this does not fit, propose a bounded Feature split; never inflate a delivery to satisfy the count.',
   'Each delivery declares id, phase (development/acceptance/source-exit/verification/convergence), objective, dependsOn, allowedPaths, planned writePaths, exact pinned obligationIds, acceptance, verification, and sizing {basis,cohesion,estimatedUnits,capacityUnits,reserve,smallBatchReason?}. Justify an estimate below one quarter of capacity; never add make-work.',
   'Each delivery declares deterministic-process checks [{id,executionClass,command:[executable,...args],inputs,outputs,covers,environment,cacheable,toolchainFiles?}]. Checks run build/test/verification commands, never an Agent CLI. Inputs enumerate complete behavior/configuration inputs. Reuse additionally requires real resolved toolchain files, never just wrapper binaries or a claimed version. Harness executes checks and seals receipts. Place every planned writer before proofs that read its paths. Exactly one convergence depends on all others and uses cacheable:false. Every obligation has one owner; no arbitrary certificate quota.',

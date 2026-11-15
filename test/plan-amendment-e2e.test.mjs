@@ -12,6 +12,9 @@ import { digestJson, sha256 } from '../src/common/canonical.mjs';
 import { captureWorkspace, diffWorkspaceSnapshots } from '../src/common/workspace-snapshot.mjs';
 import { createTestExecutionAuthorizationAdapter, createMockVisibleHostAdapter } from './test-support.mjs';
 import { amendmentFixture } from './fixtures/plan-amendment.mjs';
+import { amendmentReturnDecision } from '../src/application/development-amendment-return.mjs';
+import { selectAmendmentContinuationRun } from '../src/application/lifecycle-resume.mjs';
+import { verifyBlockedDraftArtifacts, verifyReturnedAmendmentWorkspace } from '../src/application/plan-amendment-draft-artifacts.mjs';
 
 for (const visible of [false, true]) test(`amend command reaches reviewed approval, closed receipt and selective implementation continuation (${visible ? 'native-visible' : 'headless'})`, async t => {
   const controlRoot = resolve(process.cwd());
@@ -91,6 +94,8 @@ for (const visible of [false, true]) test(`amend command reaches reviewed approv
         value: [`runtime and consumer boundary for ${state.metadata.planRevision.parentPlanDigest}`] }];
       if (packet.feature.metadata.planReviewRound > 1) patch.changes = [{ ...patch.changes[0],
         value: ['runtime and prerequisite consumer conversion with explicit source lifetime'] }];
+      if (state.metadata.planRevision.replacesAmendment?.preservedDraft?.returnedReview)
+        patch.changes[0].value = ['runtime consumer conversion with read-only verification after source sealing'];
       if (visible) patch.changes[0].value = patch.changes[0].value.map(value => `${value} ${'large-plan-contract '.repeat(14000)}`);
       const before = await captureWorkspace(workspaceRoot);
       const materialized = await materializePlanAmendment({ revision: state.metadata.planRevision, patch, workspaceRoot });
@@ -109,6 +114,8 @@ for (const visible of [false, true]) test(`amend command reaches reviewed approv
         summary: 'A1 requires an explicit consumer source-lifetime contract.', affectedPaths: ['docs/amend'], evidence: ['source lifetime'] }] : [];
       value.checkpoints = amendmentReviews === 2 ? [{ id: 'PR-1', status: 'resolved',
         summary: 'Verified the corrected producer and consumer source lifetime.', evidence: ['exact corrected amendment'] }] : [];
+      if (state.metadata.planRevision.replacesAmendment?.preservedDraft?.returnedReview)
+        value.checkpoints.push({ id: 'USER-1', status: 'resolved', summary: 'Convergence reads the existing seal.', evidence: ['exact corrected delta'] });
       return value;
     }
     if (action === 'implement' && stage === 'implementation') {
@@ -254,9 +261,53 @@ for (const visible of [false, true]) test(`amend command reaches reviewed approv
   assert.equal(retired.status, 'superseded');
   assert.deepEqual(retired.attempts, oldAttempts);
   assert.equal(retired.features.find(item => item.metadata.approvedProposal?.id === 'A0').state, 'completed');
-  const closed = await approveAndClose(amended.state);
+  let candidate = amended.state;
+  if (!visible) {
+    const approval = planApprovalSnapshot(candidate);
+    const input = { state: candidate, expectedRevision: candidate.revision, commandId: 'return-amendment',
+      request: { projectId: candidate.projectId, runId: candidate.runId, planDigest: approval.planDigest,
+        artifactDigest: approval.artifactDigest, issues: [{ id: 'USER-1', featureId: 'A1', summary: 'Require read-only verification after source sealing.' }] } };
+    assert.throws(() => amendmentReturnDecision({ ...input, request: { ...input.request, artifactDigest: '0'.repeat(64) } }),
+      { code: 'DEVELOPMENT_AMENDMENT_RETURN_SCOPE_MISMATCH' });
+    const { decision, review } = amendmentReturnDecision(input);
+    const snapshot = await captureWorkspace(workspaceRoot);
+    const archive = { path: 'docs/versions/v1/v1.0.0-execution-plan-review.md', sha256: approval.artifactDigest,
+      size: Buffer.byteLength(approval.markdown) };
+    const projected = { ...snapshot, files: [...snapshot.files, archive].sort((a, b) => a.path.localeCompare(b.path)) };
+    projected.digest = digestJson(projected.files);
+    const verification = { draft: candidate, review, snapshot: projected, evidenceStore: harness.evidenceStore,
+      project: { policy: { planArchiveRoot: 'docs/versions' } } };
+    assert((await verifyReturnedAmendmentWorkspace(verification)).has(archive.path));
+    const withArchive = amendmentReturnDecision({ ...input, workspaceDigest: projected.digest }).decision;
+    const archivedReturn = { ...candidate, decisions: [...candidate.decisions,
+      { ...withArchive, digest: digestJson(withArchive) }] };
+    const unrelated = { path: 'docs/amend/unregistered.md', sha256: '1'.repeat(64), size: 5 };
+    const laterFiles = [...projected.files, unrelated].sort((a, b) => a.path.localeCompare(b.path));
+    const inheritedArchive = { drafts: [archivedReturn], snapshot: { ...projected, files: laterFiles, digest: digestJson(laterFiles) },
+      artifactRoot: candidate.metadata.planRevision.amendmentScope.artifactRoot,
+      project: verification.project, evidenceStore: harness.evidenceStore };
+    const verified = await verifyBlockedDraftArtifacts(inheritedArchive);
+    assert(verified.has(archive.path));
+    assert(!verified.has(unrelated.path));
+    archive.sha256 = '0'.repeat(64);
+    projected.digest = digestJson(projected.files);
+    await assert.rejects(verifyReturnedAmendmentWorkspace(verification), { code: 'PLAN_AMENDMENT_RETURN_SOURCE_CHANGED' });
+    assert(!(await verifyBlockedDraftArtifacts(inheritedArchive)).has(archive.path));
+    const returned = (await harness.kernel.recordDecision(candidate.projectId, candidate.runId, decision,
+      { expectedRevision: input.expectedRevision, commandId: input.commandId })).state;
+    assert.equal(amendmentReturnDecision({ ...input, state: returned }).recorded, true);
+    assert.equal(selectAmendmentContinuationRun([returned], returned.metadata.commandIntent), null);
+    const previous = candidate.runId;
+    const correction = await create('amend', ['change:boundary']);
+    assert.equal(correction.intent.planRevision.replacesAmendment.runId, previous);
+    assert.equal(correction.intent.planRevision.replacesAmendment.preservedDraft.reviewRoundsUsed, 2);
+    candidate = (await execute(correction, 'correct-returned-amendment')).state;
+    assert.notEqual(planApprovalSnapshot(candidate).planDigest, approval.planDigest);
+    assert.equal((await harness.authorityStore.read(candidate.projectId, previous)).status, 'superseded');
+  }
+  const closed = await approveAndClose(candidate);
   assert.equal(closed.state.status, 'closed');
-  assert.equal(closed.result.receipt.runId, reviewedAmendment.run.runId);
+  assert.equal(closed.result.receipt.runId, candidate.runId);
   const next = await create('implement');
   const ready = await harness.createExecutionReadinessReport(next);
   assert.equal(ready.executionReady, true, JSON.stringify(ready));

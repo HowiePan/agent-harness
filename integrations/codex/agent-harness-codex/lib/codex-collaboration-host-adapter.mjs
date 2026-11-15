@@ -323,7 +323,8 @@ export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dat
       const effectId = receipt?.effectId ?? input?.effectId;
       const effect = await journal.read(nonEmpty(effectId, 'CODEX_HOST_EFFECT_ID_REQUIRED', 'Visible Agent containment requires a Host Effect ID.'), { required: true });
       const reason = input?.reason ?? 'lifecycle-failed';
-      const contained = await containEffect(effect, { reason, fenceMissing: reason === 'development-run-recovery' });
+      const contained = await containEffect(effect, { reason, fenceMissing: reason === 'development-run-recovery'
+        || reason === 'development-run-recovery-unleased' && Boolean(effect.canonicalAgentName) });
       return { contained: true, effectId: contained.effectId, outcome: contained.outcome };
     },
     waitVisibleAgent: async input => {

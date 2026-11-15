@@ -1,7 +1,8 @@
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { createHarness } from '../../../../src/application/harness.mjs';
-import { recoverDevelopmentRun, retireUnacceptedDevelopmentRun, selectDevelopmentRecoveryExtension, planningRecoverySnapshots } from '../../../../src/application/development-run-recovery.mjs';
+import { recoverDevelopmentRun, refreshPreparedAmendmentRecovery, retireUnacceptedDevelopmentRun,
+  selectDevelopmentRecoveryExtension, planningRecoverySnapshots } from '../../../../src/application/development-run-recovery.mjs';
 import { developmentRecoveryArguments, isPlanningRecovery } from '../../../../src/application/development-planning-recovery.mjs';
 import { verifyDevelopmentSourceManifest } from '../../../../src/application/development-source.mjs';
 import { createLocalDevelopmentInvocation } from '../../../../src/application/local-development-invocation.mjs';
@@ -110,8 +111,20 @@ const main = async () => {
       if (!/^development-h[234]-recovery:[a-f0-9]{64}$/.test(old.metadata?.supersededReason ?? '')
         || !old.metadata?.supersededByRunId || !old.metadata?.supersedePlanDigest)
         fail('VISIBLE_DEVELOPMENT_RECOVERY_SCOPE_INVALID', 'The old Run was superseded by another operation.');
-      recovery = { projectId, priorRunId: runId, replacementRunId: old.metadata.supersededByRunId,
-        replacementPlanDigest: old.metadata.supersedePlanDigest, status: old.status, continuation: 'replacement-lifecycle-ready' };
+      let refresh = null;
+      if (prepareOnly && old.metadata.commandIntent.action === 'amend') {
+        const project = await harness.projectRegistry.get(projectId);
+        const extension = selectDevelopmentRecoveryExtension({ state: old, intent: old.metadata.commandIntent, project,
+          installedExtensions: extensions });
+        refresh = await refreshPreparedAmendmentRecovery({ manifest, releaseIdentity, prior: old, project, extension,
+          authorityStore: harness.authorityStore, evidenceStore: harness.evidenceStore, commandId: `${commandId}.amendment-refresh`,
+          readEffects: () => host.journal.list({ include: effect => effect.binding?.projectId === projectId
+            && effect.binding?.runId === runId }) });
+        if (refresh) emit({ kind: 'codex-visible-development-recovery', phase: 'replacement-refreshed', ...refresh });
+      }
+      recovery = { projectId, priorRunId: runId, replacementRunId: refresh?.runId ?? old.metadata.supersededByRunId,
+        replacementPlanDigest: refresh?.planDigest ?? old.metadata.supersedePlanDigest,
+        status: old.status, continuation: 'replacement-lifecycle-ready' };
     } else {
       // Earlier preflights could finish ordinary resume with only not-observed
       // containment. Supplement it through native tools before source recovery;

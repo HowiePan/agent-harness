@@ -60,6 +60,8 @@ test('explicit per-finding checkpoints resolve earlier issues even when the next
   second.result.outputs['plan-review'].value.resolvedFindings = ['PR-1'];
   second.result.checkpoints.push(checkpoint('PR-1'));
   assert.equal(planReviewResolutionCandidates(state)[0].resolution.reviewSubmissionId, 's1');
+  state.submissions[2].result.outputs['plan-review'].value.findings = ['PR-1'];
+  assert.deepEqual(planReviewResolutionCandidates(state), []);
   state.submissions[2].result.outputs['plan-review'].value.findings.push('PR-1 [P1] regressed');
   assert.deepEqual(planReviewResolutionCandidates(state), []);
 });

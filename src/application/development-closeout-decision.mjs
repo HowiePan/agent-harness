@@ -1,12 +1,13 @@
 import { assert } from '../common/errors.mjs';
 import { digestJson } from '../common/canonical.mjs';
-import { planApprovalSnapshot, planApprovalSatisfied } from '../flows/delivery-lifecycle/plan-approval.mjs';
+import { AMENDMENT_RETURN_DECISION, planApprovalSnapshot, planApprovalSatisfied } from '../flows/delivery-lifecycle/plan-approval.mjs';
 
 /** Source-linked approval of a reviewed Plan binds the exact Run and Markdown bytes. */
 export const assertDevelopmentPlanDecisionScope = ({ state, decision, projectId, expectedRevision, commandId, profile, workspaceMatch }) => {
   const snapshot = planApprovalSnapshot(state);
   const recorded = state.decisions?.find(item => item.id === 'implementation-plan-approved');
   const awaiting = state.status === 'closure-blocked' && !recorded
+    && !state.decisions?.some(item => item.id === AMENDMENT_RETURN_DECISION)
     && profile.canClose(state).reason === 'implementation-plan-user-approval-required';
   const continuing = ['closure-blocked', 'ready-to-close', 'closed'].includes(state.status)
     && state.features.every(feature => feature.state === 'completed')

@@ -1,12 +1,138 @@
 import { assert } from '../common/errors.mjs';
 import { digestJson, withoutKeys } from '../common/canonical.mjs';
-import { rejectedAmendmentDraftEvidence, diagnosedAmendmentScopeEvidence } from './plan-amendment-retry.mjs';
-import { interruptedAmendmentReviewDraft } from './development-amendment-review-recovery.mjs';
+import { rejectedAmendmentDraftEvidence, diagnosedAmendmentScopeEvidence, incompleteAmendmentDraft, returnedAmendmentDraft } from './plan-amendment-retry.mjs';
+import { capacityBlockedAmendmentDraft, interruptedAmendmentPlanningDraft, interruptedAmendmentReviewDraft,
+  interruptedLeasedAmendmentDraft } from './development-amendment-review-recovery.mjs';
+import { diffWorkspaceSnapshots } from '../common/workspace-snapshot.mjs';
+import { assessPlanArchiveSourceCompatibility, planArchivePath } from './plan-archive.mjs';
+
+const within = (root, path) => path === root || path.startsWith(`${root}/`);
+
+const invalidDraft = 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID';
+
+const verifySubmissionArtifacts = async ({ draft, submission, dispatch, snapshot, output, evidenceStore }) => {
+  const records = await Promise.all(submission.evidenceRefs.map(ref => evidenceStore.read(ref)));
+  assert(records.some(record => {
+    const payload = JSON.parse(record.bytes.toString('utf8'));
+    return record.metadata.projectId === draft.projectId && record.metadata.runId === draft.runId
+      && record.metadata.dispatchId === submission.dispatchId && record.metadata.featureId === submission.featureId
+      && record.metadata.sourceDigest === submission.inputSourceDigest
+      && payload.inputSourceDigest === submission.inputSourceDigest && payload.outputSourceDigest === submission.outputSourceDigest
+      && payload.sourceSnapshotRef === dispatch.sourceSnapshotRef && digestJson(payload.result) === digestJson(submission.result);
+  }), invalidDraft, 'Draft artifact requires the original Submission Evidence and source commitment.');
+  const source = await evidenceStore.read(dispatch.sourceSnapshotRef);
+  const before = JSON.parse(source.bytes.toString('utf8'));
+  assert(source.metadata.projectId === draft.projectId && source.metadata.runId === draft.runId
+    && source.metadata.sourceDigest === submission.inputSourceDigest
+    && before.root === snapshot.root && before.digest === submission.inputSourceDigest && digestJson(before.files) === before.digest,
+  invalidDraft, 'Draft input snapshot does not bind its immutable source.');
+  const reconstructed = new Map(before.files.map(file => [file.path, file]));
+  for (const path of submission.changedFiles) {
+    if (output.has(path)) reconstructed.set(path, output.get(path));
+    else reconstructed.delete(path);
+  }
+  const files = [...reconstructed.values()].sort((a, b) => a.path.localeCompare(b.path));
+  assert(digestJson(files) === submission.outputSourceDigest,
+    'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED', 'Draft artifact bytes differ from the committed output snapshot.',
+    { runId: draft.runId, submissionId: submission.submissionId });
+};
+
+const readHistoricalOutput = async ({ draft, submission, nextDispatch, snapshot, evidenceStore }) => {
+  const nextInput = await evidenceStore.read(nextDispatch.sourceSnapshotRef);
+  const next = JSON.parse(nextInput.bytes.toString('utf8'));
+  assert(nextInput.metadata.projectId === draft.projectId && nextInput.metadata.runId === draft.runId
+    && nextInput.metadata.sourceDigest === submission.outputSourceDigest && next.root === snapshot.root
+    && next.digest === submission.outputSourceDigest && digestJson(next.files) === next.digest,
+  invalidDraft, 'A historical output must bind the next planning Dispatch input.');
+  return new Map(next.files.map(file => [file.path, file]));
+};
+
+export const verifyLeasedPlanningHistory = async ({ state, history, snapshot, evidenceStore }) => {
+  const lastOutput = new Map(snapshot.files.map(file => [file.path, file]));
+  for (const [index, submission] of history.entries()) {
+    const dispatch = state.dispatches.find(item => item.dispatchId === submission.dispatchId);
+    const next = history[index + 1];
+    const output = next ? await readHistoricalOutput({ draft: state, submission,
+      nextDispatch: state.dispatches.find(item => item.dispatchId === next.dispatchId), snapshot, evidenceStore }) : lastOutput;
+    await verifySubmissionArtifacts({ draft: state, submission, dispatch, snapshot, output, evidenceStore });
+  }
+};
+
+const verifyReturnedAmendmentHistory = async ({ draft, review, snapshot, evidenceStore, artifactRoot }) => {
+  const carried = new Set(draft.metadata.attemptCarryover?.submissionIds ?? []);
+  const rows = draft.submissions.filter(row => !row.supersededAt && !carried.has(row.submissionId)
+    && (row.changedFiles?.length || row === review));
+  const verified = new Set();
+  assert(rows.at(-1) === review && review.inputSourceDigest === draft.sourceDigest
+    && review.outputSourceDigest === draft.sourceDigest && review.changedFiles.length === 0,
+  invalidDraft, 'Returned amendment must bind its last read-only review and reviewed source.');
+  for (const [index, submission] of rows.entries()) {
+    const dispatch = draft.dispatches.find(row => row.dispatchId === submission.dispatchId);
+    const feature = dispatch?.featureSnapshot;
+    const isReview = submission === review;
+    assert(dispatch?.status === 'committed' && dispatch.submissionId === submission.submissionId
+      && dispatch.sourceSnapshotRef && submission.evidenceRefs?.length
+      && submission.submissionDigest === digestJson(withoutKeys(submission, ['submissionDigest']))
+      && feature?.metadata?.stage === (isReview ? 'plan-review' : 'version-planning')
+      && (!isReview || feature.metadata.sourcePolicy === 'read-only' && feature.allowedPaths.length === 0)
+      && submission.changedFiles.every(path => path.startsWith(`${artifactRoot}/`)
+        && feature.allowedPaths.some(root => within(root, path)) && !feature.forbiddenPaths.some(root => within(root, path))),
+    invalidDraft, 'Returned amendment requires exact scoped planning and read-only review Evidence.');
+    const next = rows[index + 1];
+    const output = next ? await readHistoricalOutput({ draft, submission, snapshot, evidenceStore,
+      nextDispatch: draft.dispatches.find(row => row.dispatchId === next.dispatchId) }) : new Map();
+    await verifySubmissionArtifacts({ draft, submission, dispatch, snapshot, output, evidenceStore });
+    for (const path of submission.changedFiles) verified.add(path);
+  }
+  const reviewDispatch = draft.dispatches.find(row => row.dispatchId === review.dispatchId);
+  const reviewed = await readHistoricalOutput({ draft, submission: review, nextDispatch: reviewDispatch, snapshot, evidenceStore });
+  const current = new Map(snapshot.files.map(row => [row.path, row]));
+  assert([...verified].every(path => digestJson(current.get(path) ?? null) === digestJson(reviewed.get(path) ?? null)),
+    'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED', 'Returned amendment artifacts differ from the reviewed snapshot.');
+  return { paths: verified, reviewed };
+};
+
+export const verifyReturnedAmendmentWorkspace = async ({ draft, review, snapshot, evidenceStore, project }) => {
+  const { paths, reviewed } = await verifyReturnedAmendmentHistory({ draft, review, snapshot, evidenceStore,
+    artifactRoot: draft.metadata.planRevision.amendmentScope.artifactRoot });
+  const changedFiles = diffWorkspaceSnapshots({ files: [...reviewed.values()] }, snapshot);
+  if (!changedFiles.length) return paths;
+  const archive = assessPlanArchiveSourceCompatibility({ project, planRun: draft, currentSnapshot: snapshot,
+    assessment: { changedFiles, fromSourceDigest: draft.sourceDigest, toSourceDigest: snapshot.digest,
+      changedFilesDigest: digestJson(changedFiles) } });
+  assert(archive, 'PLAN_AMENDMENT_RETURN_SOURCE_CHANGED',
+    'A returned amendment may carry only the exact generated review archive beyond the reviewed source.', { changedFiles });
+  paths.add(archive.path);
+  return paths;
+};
+
+const inheritedReturnArchive = ({ draft, decision, reviewed, snapshot, current, project }) => {
+  const path = project && planArchivePath(project, draft.metadata.commandIntent.target);
+  const archive = current.get(path);
+  if (!archive || archive.sha256 !== decision.artifactDigest) return null;
+  const files = [...reviewed.values()].filter(file => file.path !== path).concat(archive)
+    .sort((a, b) => a.path.localeCompare(b.path));
+  const digest = digestJson(files);
+  if (digest !== decision.workspaceDigest) return null;
+  return assessPlanArchiveSourceCompatibility({ project, planRun: draft, currentSnapshot: { ...snapshot, files, digest },
+    assessment: { changedFiles: [path], fromSourceDigest: draft.sourceDigest, toSourceDigest: digest,
+      changedFilesDigest: digestJson([path]) } });
+};
 
 /** Recover only exact planning bytes already committed by a blocked draft, never an artifact-root wildcard. */
-export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceStore, artifactRoot }) => {
+export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceStore, artifactRoot, project }) => {
   const current = new Map(snapshot.files.map(file => [file.path, file]));
   const verified = new Set();
+  const returnedDrafts = new Set();
+  for (const draft of drafts) {
+    const returned = returnedAmendmentDraft(draft);
+    if (!returned) continue;
+    const history = await verifyReturnedAmendmentHistory({ draft, review: returned.review, snapshot, evidenceStore, artifactRoot });
+    for (const path of history.paths) verified.add(path);
+    const archive = inheritedReturnArchive({ draft, decision: returned.decision, reviewed: history.reviewed, snapshot, current, project });
+    if (archive) verified.add(archive.path);
+    returnedDrafts.add(draft);
+  }
   for (const draft of drafts) {
     const correction = diagnosedAmendmentScopeEvidence(draft);
     if (!correction) continue;
@@ -24,19 +150,20 @@ export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceSt
   for (const draft of drafts) {
     const rejected = rejectedAmendmentDraftEvidence(draft);
     if (!rejected) continue;
-    const review = rejected.review;
-    const dispatch = draft.dispatches.find(row => row.dispatchId === review.dispatchId);
-    const records = await Promise.all(review.evidenceRefs.map(ref => evidenceStore.read(ref)));
-    assert(review.changedFiles?.length === 0 && review.inputSourceDigest === review.outputSourceDigest
-      && dispatch.featureSnapshot.metadata?.stage === 'plan-review'
-      && records.some(record => {
-        const value = JSON.parse(record.bytes.toString('utf8'));
-        return record.metadata.projectId === draft.projectId && record.metadata.runId === draft.runId
-          && record.metadata.featureId === review.featureId && record.metadata.dispatchId === review.dispatchId
-          && value.sourceSnapshotRef === dispatch.sourceSnapshotRef
-          && value.inputSourceDigest === review.inputSourceDigest && value.outputSourceDigest === review.outputSourceDigest
-          && digestJson(value.result) === digestJson(review.result);
-      }), 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID', 'Rejected review requires its exact committed read-only Evidence.');
+    for (const submission of [rejected.review, rejected.externalDiagnosis].filter(Boolean)) {
+      const dispatch = draft.dispatches.find(row => row.dispatchId === submission.dispatchId);
+      const records = await Promise.all(submission.evidenceRefs.map(ref => evidenceStore.read(ref)));
+      assert(submission.changedFiles?.length === 0 && submission.inputSourceDigest === submission.outputSourceDigest
+        && (submission !== rejected.review || dispatch.featureSnapshot.metadata?.stage === 'plan-review')
+        && records.some(record => {
+          const value = JSON.parse(record.bytes.toString('utf8'));
+          return record.metadata.projectId === draft.projectId && record.metadata.runId === draft.runId
+            && record.metadata.featureId === submission.featureId && record.metadata.dispatchId === submission.dispatchId
+            && value.sourceSnapshotRef === dispatch.sourceSnapshotRef
+            && value.inputSourceDigest === submission.inputSourceDigest && value.outputSourceDigest === submission.outputSourceDigest
+            && digestJson(value.result) === digestJson(submission.result);
+        }), 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID', 'Rejected review and prerequisite diagnosis require their exact committed read-only Evidence.');
+    }
   }
   for (const draft of drafts.filter(item => item.metadata?.unacceptedPlanningResult)) {
     const saved = draft.metadata.unacceptedPlanningResult;
@@ -73,41 +200,108 @@ export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceSt
       'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED', 'Preserved native draft bytes changed after retirement.');
     for (const path of record.changedFiles) verified.add(path);
   }
-  for (const draft of drafts) for (const submission of draft.submissions.filter(row => !row.supersededAt && row.changedFiles?.length)) {
+  const leasedDrafts = new Map();
+  for (const draft of drafts) {
+    const leased = interruptedLeasedAmendmentDraft(draft);
+    if (!leased || draft.status !== 'superseded') continue;
+    const successor = drafts.find(row => row.runId === draft.metadata.supersededByRunId);
+    const claim = successor?.metadata.planRevision?.recoveryDraft;
+    const { planner, transport } = leased;
+    const invalid = 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID';
+    assert(successor?.metadata.lifecyclePlanDigest === draft.metadata.supersedePlanDigest
+      && claim?.kind === 'interrupted-leased-amendment-planning/1'
+      && claim.acceptance === 'unaccepted-requires-planning-and-review'
+      && claim.priorRunId === draft.runId && claim.retiredRunId === draft.runId
+      && draft.metadata.supersededReason.split(':').at(-1) === claim.patchReceiptDigest
+      && claim.dispatchId === transport.dispatchId && claim.sourceSnapshotRef === transport.sourceSnapshotRef
+      && claim.inputSourceDigest === draft.sourceDigest
+      && Array.isArray(claim.changedFiles) && claim.changedFiles.length && new Set(claim.changedFiles).size === claim.changedFiles.length
+      && claim.changedFiles.every(path => path.startsWith(`${artifactRoot}/`)
+        && planner.allowedPaths.some(root => within(root, path)) && !planner.forbiddenPaths.some(root => within(root, path))),
+    invalid, 'A retired leased draft must bind its sealed successor and original write scope.', { runId: draft.runId });
+    const { assertDispatchSourceSnapshotEvidence } = await import('./development-run-recovery.mjs');
+    const before = assertDispatchSourceSnapshotEvidence({ evidence: await evidenceStore.read(transport.sourceSnapshotRef),
+      state: draft, dispatch: transport });
+    await verifyLeasedPlanningHistory({ state: draft, history: leased.history, snapshot: before, evidenceStore });
+    const files = new Map(before.files.map(file => [file.path, file]));
+    const changed = new Set(claim.changedFiles);
+    for (const submission of leased.history) for (const path of submission.changedFiles) {
+      assert(changed.has(path) || digestJson(current.get(path) ?? null) === digestJson(files.get(path) ?? null),
+        'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED', 'A committed planning artifact changed outside the sealed leased draft.', { path });
+      verified.add(path);
+    }
+    for (const path of claim.changedFiles) {
+      if (current.has(path)) files.set(path, current.get(path));
+      else files.delete(path);
+    }
+    assert(before.root === snapshot.root
+      && digestJson([...files.values()].sort((a, b) => a.path.localeCompare(b.path))) === claim.sourceDigest,
+    'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED', 'Retired leased draft bytes differ from the sealed successor source.', { runId: draft.runId });
+    leasedDrafts.set(draft, new Set(leased.history));
+    for (const path of claim.changedFiles) verified.add(path);
+  }
+  const partialDrafts = new Set(drafts.filter(draft => incompleteAmendmentDraft(draft) || interruptedAmendmentPlanningDraft(draft)));
+  const reviewDrafts = new Map(drafts.map(draft => [draft, interruptedAmendmentReviewDraft(draft)])
+    .filter(([, review]) => review));
+  const historicalOutputs = new Map();
+  for (const draft of new Set([...partialDrafts, ...reviewDrafts.keys()])) {
+    const review = reviewDrafts.get(draft);
+    const plannerId = review?.planner.featureId ?? draft.features.find(row => row.metadata?.stage === 'version-planning').id;
+    const carried = new Set(draft.metadata.attemptCarryover?.submissionIds ?? []);
+    // Attempt carry-over retains history without copying the original Dispatch.
+    // Only local submissions can supply draft paths; the ancestry verifies its
+    // own paths against its own Dispatch and Evidence.
+    const history = draft.submissions.filter(row => row.featureId === plannerId
+      && !row.supersededAt && !carried.has(row.submissionId));
+    assert(!review || history.at(-1) === review.planner, 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID',
+      'Interrupted review must bind the final local planning Submission.', { runId: draft.runId });
+    for (let index = 1; index < history.length; index++) {
+      const before = history[index - 1], after = history[index];
+      assert(before.outputSourceDigest === after.inputSourceDigest, 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID',
+        'Partial planning submissions do not form a continuous source history.', { runId: draft.runId, submissionId: after.submissionId });
+      historicalOutputs.set(before, after);
+    }
+  }
+  const capacityDrafts = new Map();
+  for (const draft of drafts) {
+    const capacity = capacityBlockedAmendmentDraft(draft);
+    if (!capacity) continue;
+    const { diagnostic, transport } = capacity;
+    const records = await Promise.all(diagnostic.evidenceRefs.map(ref => evidenceStore.read(ref)));
+    assert(records.some(record => {
+      const value = JSON.parse(record.bytes.toString('utf8'));
+      return record.metadata.projectId === draft.projectId && record.metadata.runId === draft.runId
+        && record.metadata.featureId === diagnostic.featureId && record.metadata.dispatchId === diagnostic.dispatchId
+        && record.metadata.sourceDigest === draft.sourceDigest && value.sourceSnapshotRef === transport.sourceSnapshotRef
+        && value.inputSourceDigest === draft.sourceDigest && value.outputSourceDigest === draft.sourceDigest
+        && digestJson(value.result) === digestJson(diagnostic.result);
+    }), 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID', 'Capacity recovery requires its exact committed read-only diagnosis.');
+    capacityDrafts.set(draft, capacity.latest);
+  }
+  for (const draft of drafts.filter(row => !returnedDrafts.has(row))) for (const submission of draft.submissions.filter(row => !row.supersededAt && row.changedFiles?.length
+    && !leasedDrafts.get(draft)?.has(row)
+    && !((partialDrafts.has(draft) || reviewDrafts.has(draft) || capacityDrafts.has(draft) || leasedDrafts.has(draft))
+      && draft.metadata.attemptCarryover?.submissionIds?.includes(row.submissionId)))) {
     const dispatch = draft.dispatches.find(row => row.dispatchId === submission.dispatchId);
     const invalid = 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID';
     const rejected = rejectedAmendmentDraftEvidence(draft);
     const rejectedResult = rejected && [rejected.planner.submissionId, rejected.blocked.submissionId].includes(submission.submissionId);
-    const interrupted = interruptedAmendmentReviewDraft(draft)?.planner.submissionId === submission.submissionId;
-    assert((submission.result?.status === 'blocked' && submission.result.failureClass === 'scope-blocker' || rejectedResult || interrupted)
+    const interrupted = reviewDrafts.get(draft)?.planner === submission;
+    const incomplete = (partialDrafts.has(draft) || reviewDrafts.has(draft) && historicalOutputs.has(submission))
+      && ['planning-incomplete', 'incomplete-planning'].includes(submission.result?.failureClass)
+      && ['failed', 'blocked'].includes(submission.result.status);
+    assert((submission.result?.status === 'blocked' && submission.result.failureClass === 'scope-blocker'
+      || rejectedResult || interrupted || incomplete || capacityDrafts.get(draft) === submission)
       && submission.submissionDigest === digestJson(withoutKeys(submission, ['submissionDigest']))
       && dispatch?.status === 'committed' && dispatch.submissionId === submission.submissionId
       && dispatch.featureSnapshot.metadata?.stage === 'version-planning'
       && submission.changedFiles.every(path => path.startsWith(`${artifactRoot}/`)),
-    invalid, 'Draft artifact must belong to a committed unapproved blocked planning chain.');
-    const records = await Promise.all(submission.evidenceRefs.map(ref => evidenceStore.read(ref)));
-    assert(records.some(record => {
-      const payload = JSON.parse(record.bytes.toString('utf8'));
-      return record.metadata.projectId === draft.projectId && record.metadata.runId === draft.runId
-        && record.metadata.dispatchId === submission.dispatchId && record.metadata.featureId === submission.featureId
-        && record.metadata.sourceDigest === submission.inputSourceDigest
-        && payload.inputSourceDigest === submission.inputSourceDigest && payload.outputSourceDigest === submission.outputSourceDigest
-        && payload.sourceSnapshotRef === dispatch.sourceSnapshotRef && digestJson(payload.result) === digestJson(submission.result);
-    }), invalid, 'Draft artifact requires the original Submission Evidence and source commitment.');
-    const source = await evidenceStore.read(dispatch.sourceSnapshotRef);
-    const before = JSON.parse(source.bytes.toString('utf8'));
-    assert(source.metadata.projectId === draft.projectId && source.metadata.runId === draft.runId
-      && source.metadata.sourceDigest === submission.inputSourceDigest
-      && before.digest === submission.inputSourceDigest && digestJson(before.files) === before.digest,
-    invalid, 'Draft input snapshot does not bind its immutable source.');
-    const reconstructed = new Map(before.files.map(file => [file.path, file]));
-    for (const path of submission.changedFiles) {
-      if (current.has(path)) reconstructed.set(path, current.get(path));
-      else reconstructed.delete(path);
-    }
-    const files = [...reconstructed.values()].sort((a, b) => a.path.localeCompare(b.path));
-    assert(digestJson(files) === submission.outputSourceDigest,
-      'PLAN_AMENDMENT_DRAFT_ARTIFACT_CHANGED', 'Draft artifact bytes differ from the committed output snapshot.');
+    invalid, 'Draft artifact must belong to a committed unapproved blocked planning chain.',
+    { runId: draft.runId, submissionId: submission.submissionId });
+    const historical = historicalOutputs.get(submission);
+    const output = historical ? await readHistoricalOutput({ draft, submission,
+      nextDispatch: draft.dispatches.find(row => row.dispatchId === historical.dispatchId), snapshot, evidenceStore }) : current;
+    await verifySubmissionArtifacts({ draft, submission, dispatch, snapshot, output, evidenceStore });
     for (const path of submission.changedFiles) verified.add(path);
   }
   return verified;

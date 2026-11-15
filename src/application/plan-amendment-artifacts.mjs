@@ -8,7 +8,8 @@ import { assertNoLinkPath } from '../common/paths.mjs';
 import { parseAmendmentJson, stringifyAmendmentJson } from '../flows/delivery-lifecycle/amendment-json.mjs';
 import { assertAmendmentMembership } from '../flows/delivery-lifecycle/amendment-feature-splits.mjs';
 import { compactAmendmentChanges } from '../flows/delivery-lifecycle/amendment-compaction.mjs';
-import { amendmentArtifactScope, applyAmendmentChanges, applyPlanAmendment, readAmendmentPointer,
+import { readAmendmentReference } from '../flows/delivery-lifecycle/amendment-reference.mjs';
+import { amendmentArtifactScope, applyAmendmentChanges, applyPlanAmendment, assertAmendmentSize, readAmendmentPointer,
   rebindAmendmentReferences, renderPlanAmendmentDelta, validateAmendmentGraph, validateAmendmentScope } from '../flows/delivery-lifecycle/plan-amendment.mjs';
 
 const jsonBytes = value => Buffer.from(`${stringifyAmendmentJson(value)}\n`);
@@ -57,13 +58,15 @@ export const compactPlanAmendmentDelta = async ({ revision, patch, workspaceRoot
   assertAmendmentDocumentPins(revision);
   assert(Array.isArray(patch?.documents) && patch.documents.length === scope.documents.length,
     'PLAN_AMENDMENT_DOCUMENT_INVALID', 'Compaction requires every registered pinned document.');
+  const options = { fileBacked: true };
+  assertAmendmentSize(patch, options);
   const compact = structuredClone(patch);
-  compact.changes = compactAmendmentChanges(revision.parentPlan, patch.changes, scope.planPointers);
+  compact.changes = compactAmendmentChanges(revision.parentPlan, patch.changes, scope.planPointers, options);
   for (const spec of scope.documents) {
     const entries = compact.documents.filter(row => row.id === spec.id);
     assert(entries.length === 1, 'PLAN_AMENDMENT_DOCUMENT_INVALID', 'Missing or duplicated document delta.');
     const base = await readPinned(workspaceRoot, spec.source);
-    entries[0].changes = compactAmendmentChanges(base, entries[0].changes, spec.allowedPointers);
+    entries[0].changes = compactAmendmentChanges(base, entries[0].changes, spec.allowedPointers, options);
   }
   return compact;
 };
@@ -72,12 +75,8 @@ export const planAmendmentReference = built => ({ version: 'plan-amendment/1',
   basePlanDigest: built.plan.amendment.basePlanDigest,
   changeRequestDigest: built.plan.amendment.changeRequestDigest, deltaRef: built.plan.amendment.deltaRef });
 
-const readDelta = async (value, revision, workspaceRoot) => {
-  if (!value?.deltaRef) return value;
-  assert(value.deltaRef.path.startsWith(`${revision.amendmentScope.artifactRoot}/`),
-    'PLAN_AMENDMENT_SCOPE_VIOLATION', 'Delta reference is outside the registered artifact root.');
-  return readPinned(workspaceRoot, value.deltaRef);
-};
+const readDelta = (value, revision, workspaceRoot) => value?.deltaRef
+  ? readAmendmentReference(revision, value, workspaceRoot) : value;
 
 /** Preserve the exact native compact result and derive only digest-checked typed data. */
 export const resolvePlanAmendmentResult = async ({ state, feature, result, workspaceRoot }) => {
@@ -86,8 +85,8 @@ export const resolvePlanAmendmentResult = async ({ state, feature, result, works
   const value = result.outputs?.amendment?.value;
   assert(!value?.plan, 'PLAN_AMENDMENT_FULL_REWRITE_DENIED', 'An Agent cannot provide the machine-derived plan.');
   const revision = state.metadata.planRevision;
-  const patch = await readDelta(value, revision, workspaceRoot);
-  const built = await buildPlanAmendmentArtifacts({ revision, patch, workspaceRoot });
+  const patch = readDelta(value, revision, workspaceRoot);
+  const built = await buildPlanAmendmentArtifacts({ revision, patch, workspaceRoot, fileBacked: Boolean(value?.deltaRef) });
   const reference = planAmendmentReference(built);
   if (value.deltaRef) assert(digestJson(reference) === digestJson(value),
     'PLAN_AMENDMENT_BINDING_MISMATCH', 'Compact result does not bind the exact materialized delta.');
@@ -100,13 +99,15 @@ export const resolvePlanAmendmentResult = async ({ state, feature, result, works
 };
 
 /** Compute all artifacts before writing; output bytes are deterministic and never replace a base file. */
-export const buildPlanAmendmentArtifacts = async ({ revision, patch, workspaceRoot }) => {
+export const buildPlanAmendmentArtifacts = async ({ revision, patch, workspaceRoot, fileBacked = true }) => {
   const scope = validateAmendmentScope(revision.amendmentScope);
   const sourceExitOptions = { requireDeclarations: proposal => scope.featureIds.includes(proposal.id)
     || scope.featureIds.includes(proposal.splitFrom) };
   assertAmendmentDocumentPins(revision);
   assert(Array.isArray(patch?.documents) && patch.documents.length === scope.documents.length,
     'PLAN_AMENDMENT_DOCUMENT_INVALID', 'The delta must account for every registered document.');
+  const options = { fileBacked };
+  assertAmendmentSize(patch, options);
   const outputs = [];
   const rebindings = [];
   const completedPatch = structuredClone(patch);
@@ -116,7 +117,7 @@ export const buildPlanAmendmentArtifacts = async ({ revision, patch, workspaceRo
     assert(entries.length === 1, 'PLAN_AMENDMENT_DOCUMENT_INVALID', `Missing/duplicate document: ${spec.id}`);
     const entry = entries[0];
     const base = await readPinned(workspaceRoot, spec.source);
-    let value = applyAmendmentChanges(base, entry.changes, spec.allowedPointers);
+    let value = applyAmendmentChanges(base, entry.changes, spec.allowedPointers, options);
     assertFrozenSources(base, value);
     for (const key of ['target', 'targetLayout', 'protectedOperations']) {
       assert(digestJson(base[key] ?? null) === digestJson(value[key] ?? null),
@@ -134,7 +135,7 @@ export const buildPlanAmendmentArtifacts = async ({ revision, patch, workspaceRo
   }
   assert(completedPatch.changes.length + completedPatch.documents.reduce((n, item) => n + item.changes.length, 0) > 0,
     'PLAN_AMENDMENT_EMPTY', 'An empty delta is not a plan amendment.');
-  const plan = validateAmendmentGraph(applyPlanAmendment(revision, completedPatch), sourceExitOptions);
+  const plan = validateAmendmentGraph(applyPlanAmendment(revision, completedPatch, options), sourceExitOptions);
   const referenced = new Map(outputs.map(output => [output.path, output.value]));
   const checkReferences = value => {
     if (typeof value === 'string') {
@@ -192,9 +193,14 @@ export const materializePlanAmendment = async input => {
 export const verifyPlanAmendmentArtifacts = async ({ state, feature, result, workspaceRoot }) => {
   if (state.metadata?.commandIntent?.action !== 'amend' || feature.metadata?.stage !== 'version-planning'
     || result.status !== 'completed') return;
-  const value = result.outputs?.amendment?.value;
-  const patch = await readDelta(value, state.metadata.planRevision, workspaceRoot);
-  const built = await buildPlanAmendmentArtifacts({ revision: state.metadata.planRevision, patch, workspaceRoot });
+  await verifyMaterializedAmendment({ revision: state.metadata.planRevision, feature,
+    value: result.outputs?.amendment?.value, workspaceRoot });
+};
+
+export const verifyMaterializedAmendment = async ({ revision, feature, value, workspaceRoot }) => {
+  const patch = readDelta(value, revision, workspaceRoot);
+  const built = await buildPlanAmendmentArtifacts({ revision, patch, workspaceRoot,
+    fileBacked: Boolean(value?.deltaRef) });
   assert(digestJson(patch) === digestJson(built.patch), 'PLAN_AMENDMENT_REFERENCE_STALE', 'Reported delta differs from deterministic materialization.');
   if (value.plan) assert(digestJson(value.plan) === digestJson(built.plan),
     'PLAN_AMENDMENT_ARTIFACT_MISMATCH', 'Stored materialized plan differs from its immutable delta.');
@@ -209,4 +215,5 @@ export const verifyPlanAmendmentArtifacts = async ({ state, feature, result, wor
     assert(sha256(await readFile(path)) === sha256(artifact.bytes),
       'PLAN_AMENDMENT_ARTIFACT_MISMATCH', `Generated artifact differs from the delta: ${artifact.path}`);
   }
+  return planAmendmentReference(built);
 };

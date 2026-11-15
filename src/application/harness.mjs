@@ -31,6 +31,7 @@ import { reviewableInterruptions, hasPendingIntervention, scheduleInterruptionRe
 import { verifyInterruptedImplementationResume, isInterruptedImplementationSubmission } from './lifecycle-interruption.mjs';
 import { buildImplementationContinuation } from './implementation-continuation.mjs';
 import { prepareImplementationEvidenceInputs } from './implementation-evidence-inputs.mjs';
+import {prepareDiagnosticContext} from './diagnostic-context.mjs';
 import { verifyDeliveryBatchResult } from './delivery-verification.mjs';
 import { withVerificationLease } from './delivery-verification-lease.mjs';
 import {ResultRegistration,registrationBinding,readVerifiedRegistration} from './result-registration.mjs';
@@ -68,15 +69,18 @@ import { sealExecutionReadinessReport, verifyExecutionReadinessReport } from './
 import { readActiveRelease, resolveActiveRuntimeRoot } from '../platform/registry/active-generation.mjs';
 import { RunLineageStore, resolveRunLineage, verifyRunLineageResolution } from './lineage.mjs';
 import { ensurePlanApprovalArtifact, planApprovalSatisfied, planApprovalSnapshot, reviewedPlanProposal } from '../flows/delivery-lifecycle/plan-approval.mjs';
+import { boundPlanReviewFollowUps } from '../flows/delivery-lifecycle/plan-review-loop.mjs';
 import { expandApprovedImplementation } from '../flows/delivery-lifecycle/approved-implementation.mjs';
 import { assessAutomaticPlanSourceCompatibility, assessPlanSourceCompatibility, assessRecoveredImplementationContinuation, assessVerifiedImplementationContinuation, matchingPlanSourceCompatibilityDecision } from './plan-source-compatibility.mjs';
 import { preparePlanRevisionIntent, selectPlanRevisionParent } from './plan-revision.mjs';
 import { readVerifiedRunHistory,readVerifiedRunRecord } from './authority-history-reader.mjs';
 import { readPlanRevisionHistory } from './plan-revision-history.mjs';
 import { readImplementationPlanningHistory, readQualityPlanningHistory } from './planning-history-inputs.mjs';
+import { readExecutionLineageHistory, readImplementationApprovalCandidates, readImplementationApprovalHistory } from './execution-history-inputs.mjs';
 import { readPlanAmendmentScope, resolvePlanAmendmentResult, verifyPlanAmendmentArtifacts } from './plan-amendment-artifacts.mjs';
 import { carryAmendmentReviewFindings } from './plan-amendment-finding-carryover.mjs';
-import { createAmendmentReviewRecoveryPlan, interruptedAmendmentReviewDraft, interruptedAmendmentTransportDraft } from './development-amendment-review-recovery.mjs';
+import { createAmendmentReviewRecoveryPlan, recoverableAmendmentPlanningDraft,
+  interruptedAmendmentReviewDraft, interruptedAmendmentTransportDraft, interruptedLeasedAmendmentDraft } from './development-amendment-review-recovery.mjs';
 import { captureAmendmentBaselines, verifyAmendmentBaselines } from './plan-amendment-baseline.mjs';
 import {
   buildExecutionGrantContext,
@@ -434,8 +438,10 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         assert(released?.state?.status !== 'released', 'REPLAN_VERSION_RELEASED', 'A released version requires a new target or a separately authorized patch release.');
         const states = await readPlanRevisionHistory(authorityStore, project.id, intent);
         if (intent.action === 'amend') {
-          const pending = states.filter(state => (interruptedAmendmentReviewDraft(state) || interruptedAmendmentTransportDraft(state))
-            && state.status === 'superseded' && state.metadata.commandIntent.target === intent.target
+          const pending = states.filter(state => state.status === 'superseded'
+            && (interruptedLeasedAmendmentDraft(state) || recoverableAmendmentPlanningDraft(state)
+              || interruptedAmendmentReviewDraft(state) || interruptedAmendmentTransportDraft(state))
+            && state.metadata.commandIntent.target === intent.target
             && state.metadata.commandIntent.workflowId === intent.workflowId
             && state.metadata.commandIntent.selector === intent.selector
             && !states.some(row => row.runId === state.metadata.supersededByRunId));
@@ -603,12 +609,13 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       const plannedFeatures = metadata.approvedPlan?.typedPlan
         ? expandApprovedImplementation({ features: plan.run.features, typedPlan: metadata.approvedPlan.typedPlan, projectId, approvalBinding: metadata.approvedPlan })
         : plan.run.features;
+      const reviewFollowUps = boundPlanReviewFollowUps(state, plannedFeatures);
       assert(state.features.every(feature => plannedFeatures.some(planned => planned.id === feature.id
         && planned.logicalRoot === feature.logicalRoot && (digestJson(planned.allowedPaths) === digestJson(feature.allowedPaths)
           || (feature.metadata?.stage === 'quality-repair' && feature.metadata.scopeExtensions?.length > 0
             && digestJson(planned.allowedPaths) === digestJson(feature.metadata.scopeExtensions[0].before)
             && digestJson(feature.allowedPaths) === digestJson(feature.metadata.scopeExtensions.at(-1).after))))
-        || feature.metadata?.stage === 'gate-diagnostic' || isBoundIntervention(state, feature)), 'LIFECYCLE_RESUME_FEATURE_MISMATCH', 'Run has Features outside the original lifecycle plan.');
+        || reviewFollowUps.has(feature.id) || feature.metadata?.stage === 'gate-diagnostic' || isBoundIntervention(state, feature)), 'LIFECYCLE_RESUME_FEATURE_MISMATCH', 'Run has Features outside the original lifecycle plan.');
       const inputBindingRepairs = await inspectVerificationInputRepairs(state, workspace.root, project.workspace.excluded ?? []);
       const hostCheckReviews = await inspectDevelopmentHostCheckReview(state, authorityStore, evidenceStore);
       if(state.metadata?.operatorStop?.requested)await commandBoundary.userRestartProof(plan,state);
@@ -671,7 +678,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         assert(state.metadata?.lifecyclePlanDigest === plan.planDigest, 'LIFECYCLE_COMMAND_RECEIPT_INVALID', 'The lifecycle command receipt points to a Run bound to another Command Plan.');
         state = await commitCommandDecisions(state);
         if (state.status !== 'closed') {
-          const current = resolveRunLineage({ plan, states: await readVerifiedRunHistory(authorityStore, plan.project.id), currentLineage: observedLineage, policy: project.policy?.recovery ?? {}, now: kernel.now });
+          const current = resolveRunLineage({ plan, states: await readExecutionLineageHistory(authorityStore, plan), currentLineage: observedLineage, policy: project.policy?.recovery ?? {}, now: kernel.now });
           if (current.action === 'ordinary-resume' && current.selectedRunId === state.runId) {
             const resumed = await kernel.recover(plan.project.id, state.runId, { mode: 'ordinary-resume' }, { expectedRevision: state.revision, commandId: `${commandId}.lineage.resume.${current.resolutionDigest}` });
             state = resumed.state;
@@ -682,7 +689,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         return { status: state.status === 'closed' ? 'closed' : 'started', planDigest: plan.planDigest, plan, runtimePolicy, state, reused: true };
       }
       verifyExecutionReadinessReport(preflightReport, { plan, now: kernel.now });
-      const states = await readVerifiedRunHistory(authorityStore, plan.project.id);
+      const states = await readExecutionLineageHistory(authorityStore, plan);
       const replacedQualityRuns = plan.intent.action === 'quality'
         ? states.filter(candidate => !['closed', 'incomplete', 'failed', 'superseded'].includes(candidate.status)
           && candidate.metadata?.commandIntent?.action === 'quality'
@@ -898,16 +905,15 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       if (input.metadata?.commandIntent?.action === 'implement' && input.features.some(feature => feature.metadata?.stage === 'implementation') && !input.features.some(feature => feature.metadata?.stage === 'plan-review')) {
         const target = input.metadata?.commandIntent?.target;
         const workflowId = input.metadata?.workflow?.id;
-        const projectRuns = await readVerifiedRunHistory(authorityStore, project.id);
-        const candidates = projectRuns.filter(run => run.status !== 'superseded'
-          && run.metadata?.commandIntent?.target === target && run.metadata?.workflow?.id === workflowId
-          && run.features.some(feature => feature.metadata?.stage === 'plan-review'));
-        const planKey = candidates.find(run => run.metadata?.logicalTaskKey)?.metadata.logicalTaskKey;
+        const candidates = await readImplementationApprovalCandidates(authorityStore, project.id, { target, workflowId });
+        const planKey = candidates.find(run => run.logicalTaskKey)?.logicalTaskKey;
         const activePlanLineage = planKey ? await lineageStore.read(project.id, planKey) : null;
-        const latest = activePlanLineage ? candidates.find(run => run.runId === activePlanLineage.activeRunId)
-          : candidates.find(run => !run.metadata?.logicalTaskKey && run.status === 'closed');
-        assert(latest?.status === 'closed', 'IMPLEMENTATION_PLAN_CURRENT_REVISION_REQUIRED', 'Implementation requires the active plan revision to be closed and approved.');
-        assert(latest && planApprovalSatisfied(latest), 'IMPLEMENTATION_PLAN_USER_APPROVAL_REQUIRED', 'Implementation requires a current, user-approved Markdown plan for this project, target, workflow, and source.');
+        const selected = activePlanLineage ? candidates.find(run => run.runId === activePlanLineage.activeRunId)
+          : candidates.find(run => !run.logicalTaskKey && run.status === 'closed');
+        assert(selected?.status === 'closed', 'IMPLEMENTATION_PLAN_CURRENT_REVISION_REQUIRED', 'Implementation requires the active plan revision to be closed and approved.');
+        const latest = await readVerifiedRunRecord(authorityStore, project.id, selected.runId);
+        assert(latest.authorityDigest === selected.authorityDigest, 'AUTHORITY_HISTORY_CHANGED', 'The approved plan changed while loading its Authority.');
+        assert(planApprovalSatisfied(latest), 'IMPLEMENTATION_PLAN_USER_APPROVAL_REQUIRED', 'Implementation requires a current, user-approved Markdown plan for this project, target, workflow, and source.');
         const artifact = await ensurePlanApprovalArtifact(authorityStore.root, latest);
         let sourceCompatibility = null;
         if (latest.sourceDigest !== runSourceDigest) {
@@ -922,17 +928,19 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
           if (reviewedDecision) {
             sourceCompatibility = { mode: 'reviewed-decision', decisionId: reviewedDecision.id, changedFilesDigest: assessment.changedFilesDigest };
           } else {
-            sourceCompatibility = assessPlanArchiveSourceCompatibility({ project, planRun: latest, assessment, currentSnapshot: current })
-              ?? assessVerifiedImplementationContinuation({ planRun: latest, planArtifact: artifact,
-              priorRuns: projectRuns, currentSourceDigest: runSourceDigest, workspaceRoot: workspace.root,
-              implementationFeatures: input.features, projectFilePolicy: project.policy?.projectFilePolicy })
-              ?? await assessRecoveredImplementationContinuation({ planRun: latest, planArtifact: artifact,
-                priorRuns: projectRuns, currentSnapshot: current, workspaceRoot: workspace.root,
-                implementationFeatures: input.features,
-                projectFilePolicy: project.policy?.projectFilePolicy,
-                evidenceStore, controlRoot, dataRoot: globalDataRoot })
-              ?? assessAutomaticPlanSourceCompatibility({ planRun: latest, assessment,
-                implementationFeatures: input.features, policyPaths: project.policy?.planSourceAutoCompatiblePaths ?? [] });
+            sourceCompatibility = assessPlanArchiveSourceCompatibility({ project, planRun: latest, assessment, currentSnapshot: current });
+            if (!sourceCompatibility) {
+              const priorRuns = await readImplementationApprovalHistory(authorityStore, latest, artifact);
+              sourceCompatibility = assessVerifiedImplementationContinuation({ planRun: latest, planArtifact: artifact,
+                priorRuns, currentSourceDigest: runSourceDigest, workspaceRoot: workspace.root,
+                implementationFeatures: input.features, projectFilePolicy: project.policy?.projectFilePolicy })
+                ?? await assessRecoveredImplementationContinuation({ planRun: latest, planArtifact: artifact,
+                  priorRuns, currentSnapshot: current, workspaceRoot: workspace.root,
+                  implementationFeatures: input.features, projectFilePolicy: project.policy?.projectFilePolicy,
+                  evidenceStore, controlRoot, dataRoot: globalDataRoot })
+                ?? assessAutomaticPlanSourceCompatibility({ planRun: latest, assessment,
+                  implementationFeatures: input.features, policyPaths: project.policy?.planSourceAutoCompatiblePaths ?? [] });
+            }
             assert(sourceCompatibility, 'IMPLEMENTATION_PLAN_SOURCE_MISMATCH', 'Approved plan source changed outside the configured automatic compatibility paths or approved implementation scope.', { changedFiles: assessment.changedFiles });
           }
         }
@@ -985,7 +993,27 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
             metadata: { ...feature.metadata, approvedDeliveryPlan: structuredClone(approvedPlan.typedPlan), implementationProgressRetries: 20 } }
           : feature) : input.features;
       let attemptCarryover = null;
-      if (approvedPlan?.amendmentBaseline && !input.completionCarryover) {
+      const recovery = input.metadata?.commandIntent?.planRevision?.recoveryDraft;
+      if (['interrupted-amendment-planning/1', 'interrupted-leased-amendment-planning/1'].includes(recovery?.kind)) {
+        const prior = await authorityStore.read(project.id, recovery.retiredRunId);
+        const leased = recovery.kind === 'interrupted-leased-amendment-planning/1';
+        const draft = leased ? interruptedLeasedAmendmentDraft(prior) : recoverableAmendmentPlanningDraft(prior);
+        assert(draft && prior.status === 'superseded' && prior.metadata.supersededByRunId === input.runId
+          && prior.metadata.supersedePlanDigest === input.metadata.lifecyclePlanDigest
+          && prior.metadata.supersededReason.endsWith(`:${recovery.patchReceiptDigest}`)
+          && recovery.sourceDigest === runSourceDigest && (leased
+            ? prior.sourceDigest === recovery.inputSourceDigest && draft.transport.dispatchId === recovery.dispatchId
+              && draft.transport.sourceSnapshotRef === recovery.sourceSnapshotRef
+            : prior.sourceDigest === runSourceDigest && draft.latest.submissionId === recovery.submissionId
+              && draft.latest.submissionDigest === recovery.submissionDigest
+              && draft.diagnostic?.submissionId === recovery.diagnosticSubmissionId
+              && draft.diagnostic?.submissionDigest === recovery.diagnosticSubmissionDigest),
+        'DEVELOPMENT_AMENDMENT_PLANNING_HISTORY_STALE', 'Partial planning history must come from the exact retired Run and sealed replacement.');
+        // A settled review revision has no local attempts or interventions.
+        // Its generated round root is not part of the replacement's base graph.
+        if (!draft.priorReview) attemptCarryover = { logicalRoots: [draft.planner.logicalRoot],
+          sources: [{ runId: prior.runId, authorityDigest: prior.authorityDigest }] };
+      } else if (approvedPlan?.amendmentBaseline && !input.completionCarryover) {
         const inherited = features.filter(feature => Object.keys(feature.metadata?.amendmentProgressBaseline?.attempts ?? {}).length);
         const sourceIds = [...new Set(inherited.map(feature => feature.metadata.amendmentProgressBaseline.runId))];
         if (sourceIds.length) attemptCarryover = { logicalRoots: [...new Set(inherited.map(feature => feature.logicalRoot))],
@@ -1083,9 +1111,10 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         const executionByFeatureId = Object.fromEntries(await Promise.all(input.candidateFeatureIds.map(async featureId => {
           const feature = state.features.find(item => item.id === featureId);
           assert(feature, 'FEATURE_NOT_FOUND', `Unknown candidate Feature: ${featureId}`);
-          const requiredEvidenceInputs = await prepareImplementationEvidenceInputs({ state, feature, authorityStore, evidenceStore });
+          const requiredEvidenceInputs = await prepareImplementationEvidenceInputs({ state, feature, authorityStore, evidenceStore, sourceSnapshot: snapshot });
           const continuation = await buildImplementationContinuation(state, feature, workspaceRoot, { excluded: project.workspace.excluded ?? [], requiredEvidenceInputs });
-          return [featureId, { ...(continuation ? { implementationContinuation: continuation } : {}), prompt: structuredClone(promptBinding), result: createDispatchResultContract(feature, { conversationVisible: runtimePolicy.mode === 'conversation-visible' }), runtime: { mode: runtimePolicy.mode, userVisible: runtimePolicy.userVisible, hostOrchestrated: runtimePolicy.hostOrchestrated, ...(runtimeManifest.capabilities.includes('typed-output-envelope-v1') ? { resultDialect: 'typed-output-envelope-v1' } : {}) } }];
+          const diagnosticContext=await prepareDiagnosticContext({state,feature,snapshot,evidenceStore});
+          return [featureId, { ...(continuation ? { implementationContinuation: continuation } : {}),...(diagnosticContext?{diagnosticContext}:{}), prompt: structuredClone(promptBinding), result: createDispatchResultContract(feature, { conversationVisible: runtimePolicy.mode === 'conversation-visible' }), runtime: { mode: runtimePolicy.mode, userVisible: runtimePolicy.userVisible, hostOrchestrated: runtimePolicy.hostOrchestrated, ...(runtimeManifest.capabilities.includes('typed-output-envelope-v1') ? { resultDialect: 'typed-output-envelope-v1' } : {}) } }];
         })));
         return kernel.schedule(projectId, runId, { ...scheduledInput, executionByFeatureId }, command);
       }
@@ -1103,9 +1132,11 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       for (const featureId of strategy.payload.featureIds) {
         const feature = state.features.find(item => item.id === featureId);
         const execution = { prompt: structuredClone(promptBinding), result: createDispatchResultContract(feature, { conversationVisible: runtimePolicy.mode === 'conversation-visible' }), ...(runtimePolicy ? { runtime: { mode: runtimePolicy.mode, userVisible: runtimePolicy.userVisible, hostOrchestrated: runtimePolicy.hostOrchestrated, ...(runtimeManifest.capabilities.includes('typed-output-envelope-v1') ? { resultDialect: 'typed-output-envelope-v1' } : {}) } } : {}) };
-        const requiredEvidenceInputs = await prepareImplementationEvidenceInputs({ state, feature, authorityStore, evidenceStore });
+        const requiredEvidenceInputs = await prepareImplementationEvidenceInputs({ state, feature, authorityStore, evidenceStore, sourceSnapshot: snapshot });
         const continuation = await buildImplementationContinuation(state, feature, workspaceRoot, { excluded: project.workspace.excluded ?? [], requiredEvidenceInputs });
         if (continuation) execution.implementationContinuation = continuation;
+        const diagnosticContext=await prepareDiagnosticContext({state,feature,snapshot,evidenceStore});
+        if(diagnosticContext)execution.diagnosticContext=diagnosticContext;
         if (modelRouterPluginId) {
           const request = { featureId, role: feature.ownerRole, capabilities: feature.metadata.requiredCapabilities ?? [], risk: Number(feature.metadata.risk ?? 0) };
           const route = await pluginHost.invoke(modelRouterPluginId, 'route', { ...request, requestDigest: digestJson(request) });
@@ -1213,6 +1244,10 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         assert(observation?.verified === true, 'VISIBLE_AGENT_HOST_HEARTBEAT_REJECTED', 'The interactive host did not verify the visible Agent heartbeat.');
         assert(observation.agentId === input.agentId && observation.dispatchId === dispatch.dispatchId && observation.packetDigest === dispatch.packetDigest && observation.promptDigest === prompt.promptDigest, 'VISIBLE_AGENT_HOST_HEARTBEAT_MISMATCH', 'Visible Agent heartbeat is not bound to this Agent, Dispatch, packet, and Prompt.');
         assertFreshVisibleObservation(observation, { now: kernel.now, timeoutMs: Number(project.policy?.visibleHeartbeatTimeoutMs ?? 120000) });
+        if (input.requireTerminal) {
+          assert(['completed', 'failed', 'blocked'].includes(observation.status), 'VISIBLE_AGENT_TERMINAL_OBSERVATION_REQUIRED',
+            'Renewing a result registration Lease requires a fresh terminal Host observation.');
+        }
       }
       return kernel.heartbeat(projectId, runId, { leaseId: input.leaseId, agentId: input.agentId, progress: input.progress ?? null }, command);
     },
@@ -1248,6 +1283,27 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       assert(dispatch && lease, 'ACTIVE_LEASE_REQUIRED', `Dispatch does not have an active Lease: ${dispatchId}`);
       assert(!state.metadata?.operatorStop?.requested,'OPERATOR_EXECUTION_STOPPED','Preserve the observed result without continuing a stopped execution.');
       const conversationVisible = dispatch.execution?.runtime?.mode === 'conversation-visible';
+      const ensureFreshResultLease = async () => {
+        if (!conversationVisible) return;
+        const current = state.leases.find(item => item.leaseId === lease.leaseId && item.status === 'active');
+        assert(current, 'ACTIVE_LEASE_REQUIRED', 'Result registration requires the original active Lease.');
+        assert(Number(current.heartbeatCount ?? 0) > 0, 'VISIBLE_AGENT_HEARTBEAT_REQUIRED', 'Conversation-visible Agent result requires at least one recorded host heartbeat.');
+        if (Date.parse(kernel.now()) - Date.parse(current.lastHeartbeatAt) < Number(current.heartbeatTimeoutMs ?? 120000)) return;
+        assert(!state.metadata?.operatorStop?.requested, 'OPERATOR_EXECUTION_STOPPED', 'Preserve the observed result without continuing a stopped execution.');
+        const receipt = runtimeEvidence?.hostResultReceipt;
+        const spawn = current.runtimeReceipt?.hostSpawnReceipt;
+        assert(spawn?.effectId && receipt?.effectId === spawn.effectId && receipt.provider === spawn.provider
+          && receipt.operation === 'result' && receipt.agentId === current.agentId && receipt.dispatchId === dispatchId
+          && receipt.resultDigest === registration.binding.nativeResultDigest
+          && /^[a-f0-9]{64}$/.test(receipt.observationRequestDigest ?? ''),
+        'VISIBLE_AGENT_HEARTBEAT_EXPIRED', 'Result registration cannot renew an expired Lease without its bound Host result Receipt.');
+        // The terminal task no longer emits progress. Re-observe it through
+        // the trusted adapter at registration boundaries, without dispatching again.
+        const renewed = await api.recordHeartbeat(projectId, runId, {
+          leaseId: current.leaseId, dispatchId, agentId: current.agentId, progress: 'result-registration', requireTerminal: true,
+        }, { expectedRevision: state.revision, commandId: `${commandId}.registration-heartbeat.${state.revision}` });
+        state = renewed.state;
+      };
       await registration.advance('observed',{result,runtimeEvidence});
       onVerificationProgress({phase:'result-registration',stage:'observed',dispatchId});
       if (dispatch.execution?.result) assertDispatchResultContract(dispatch.execution.result, feature, { conversationVisible });
@@ -1263,11 +1319,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       if (feature?.metadata?.repairFindingId && validatedResult.status === 'completed') {
         assert(Array.isArray(runtimeEvidence?.verificationReceipts) && runtimeEvidence.verificationReceipts.length > 0, 'REPAIR_VERIFICATION_RECEIPT_REQUIRED', 'A completed repair requires at least one host-preserved verification Receipt.');
       }
-      if (conversationVisible) {
-        assert(Number(lease.heartbeatCount ?? 0) > 0, 'VISIBLE_AGENT_HEARTBEAT_REQUIRED', 'Conversation-visible Agent result requires at least one recorded host heartbeat.');
-        const timeoutMs = Number(lease.heartbeatTimeoutMs ?? 120000);
-        assert(Date.parse(kernel.now()) - Date.parse(lease.lastHeartbeatAt) < timeoutMs, 'VISIBLE_AGENT_HEARTBEAT_EXPIRED', 'Conversation-visible Agent heartbeat expired before result recording.');
-      }
+      await ensureFreshResultLease();
       const sourceSnapshotEvidence = await evidenceStore.read(dispatch.sourceSnapshotRef);
       const sourceSnapshot = JSON.parse(sourceSnapshotEvidence.bytes.toString('utf8'));
       const resultingSnapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded ?? [] });
@@ -1323,7 +1375,8 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       const verifyDelivery = () => verifyDeliveryBatchResult({ state, feature, dispatch,
         result: { ...validatedResult, changedFiles: actualChangedFiles }, workspaceRoot, project, evidenceStore,
         dataRoot: authorityStore.root, controlRoot, onProgress: onVerificationProgress });
-      const retainedVerification=await readVerifiedRegistration({registration,resultingSourceDigest:resultingSnapshot.digest,evidenceStore});
+      const retainedVerification=await readVerifiedRegistration({registration,resultingSourceDigest:resultingSnapshot.digest,evidenceStore,
+        workspaceRoot,onProgress:onVerificationProgress});
       const deliveryVerification = retainedVerification??(feature.metadata?.deliveryBatch && ['completed', 'verification-ready'].includes(validatedResult.status)
         ? await withVerificationLease({ kernel, authorityStore, state, lease, commandId }, verifyDelivery)
         : await verifyDelivery());
@@ -1352,6 +1405,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         ...(materialization.receipt ? { nativeResult: result, outputMaterialization: materialization.receipt } : {}),
         ...(deliveryVerification.nativeResult ? { nativeResult: result } : {}),
         inputSourceDigest: dispatch.sourceDigest, outputSourceDigest: resultingSnapshot.digest, sourceSnapshotRef: dispatch.sourceSnapshotRef }, { ...evidenceMetadata, mediaType: 'application/json', projectId, ...(state.metadata?.workspaceRef ? { workspaceRef: state.metadata.workspaceRef } : {}), runId, epoch: state.epoch, generation: state.generation, featureId: dispatch.featureId, dispatchId, sourceDigest: dispatch.sourceDigest, artifactDigest: state.artifactDigest, policyDigest: state.policyDigest, pluginSetDigest: state.pluginSetDigest, labels: ['agent-result'] });
+      await ensureFreshResultLease();
       let submitted = await kernel.submit(projectId, runId, { dispatchId, outputRef: dispatch.outputRef, agentId: lease.agentId, packetDigest: dispatch.packetDigest, epoch: state.epoch, generation: state.generation, result: verifiedResult, resultingSourceDigest: resultingSnapshot.digest, evidenceRefs: [evidence.ref] }, { expectedRevision: state.revision, commandId });
       onVerificationProgress({phase:'result-registration',stage:'authority-committed',dispatchId});
       if (feature?.metadata?.stage === 'plan-review' && verifiedResult.status === 'completed') {

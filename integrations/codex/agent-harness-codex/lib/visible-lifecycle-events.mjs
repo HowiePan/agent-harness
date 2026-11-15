@@ -80,3 +80,9 @@ export const preRunProcessGateRetry = ({ error, phase, runCreationAttempted = fa
     && phase === 'planned' && !runCreationAttempted
     ? { mode: 'same-intent-once', reason: 'captured-child-process-permission', runCreated: false, hostEffectStarted: false }
     : null;
+
+export const canRefreshReadinessLineage = report => {
+  const blockers = report.checks.filter(check => !check.ready);
+  return !report.executionReady && blockers.length === 1 && blockers[0].id === 'run-lineage'
+    && blockers[0].issues.length === 1 && blockers[0].issues[0].code === 'EXECUTION_READINESS_AUTHORITY_CHANGED';
+};

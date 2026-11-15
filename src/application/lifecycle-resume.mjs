@@ -5,6 +5,7 @@ import { ACCEPTANCE_CONTINUATION_POLICY, hasNewAcceptanceCheckpoint } from './im
 import { hasTargetImplementationProgress, isIncompleteImplementationResult } from './implementation-handoff.mjs';
 import { digestJson } from '../common/canonical.mjs';
 import {executionBudgetBlocked} from '../common/continuous-execution.mjs';
+import { AMENDMENT_RETURN_DECISION } from '../flows/delivery-lifecycle/plan-approval.mjs';
 
 // A capacity handoff may preserve local progress while a later protected action
 // still awaits an external receipt. Reuse the committed Dispatch's proof scope;
@@ -57,6 +58,18 @@ export const selectQualityContinuationRun = (states, intent) => {
       && prior.workflowId === intent.workflowId && prior.profileId === intent.profileId;
   });
   assert(candidates.length <= 1, 'LIFECYCLE_QUALITY_RUN_AMBIGUOUS', 'More than one unfinished quality Run matches this command.');
+  return candidates[0] ?? null;
+};
+
+export const selectAmendmentContinuationRun = (states, intent) => {
+  assert(intent?.action === 'amend' && intent.selector, 'LIFECYCLE_AMEND_INTENT_REQUIRED', 'Amendment continuation requires an exact change selector.');
+  const candidates = states.filter(state => {
+    const prior = state.metadata?.commandIntent;
+    return !['closed', 'incomplete', 'failed', 'superseded'].includes(state.status) && prior?.action === 'amend'
+      && !state.decisions?.some(item => item.id === AMENDMENT_RETURN_DECISION)
+      && ['target', 'preset', 'selector', 'workflowId', 'profileId'].every(key => prior[key] === intent[key]);
+  });
+  assert(candidates.length <= 1, 'LIFECYCLE_AMEND_RUN_AMBIGUOUS', 'More than one unfinished amendment matches this exact change.');
   return candidates[0] ?? null;
 };
 

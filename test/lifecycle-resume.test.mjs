@@ -6,7 +6,18 @@ import { createTestHarness as createHarness } from './lifecycle-command-support.
 import { loadExtensionPack } from '../src/platform/extensions/contract.mjs';
 import { createCardWorldProjectDescriptor } from '../integrations/legacy-consumers/cardworld/index.mjs';
 import { harnessTemporaryRoot } from '../src/common/write-boundary.mjs';
-import { selectBlockedResumeFeature, selectImplementationContinuationRun, selectQualityContinuationRun } from '../src/application/lifecycle-resume.mjs';
+import { selectAmendmentContinuationRun, selectBlockedResumeFeature, selectImplementationContinuationRun, selectQualityContinuationRun } from '../src/application/lifecycle-resume.mjs';
+
+test('Amend resumes only the exact unfinished selector and refuses ambiguity', () => {
+  const intent = { action: 'amend', selector: 'architecture', target: 'V1', preset: 'change', workflowId: 'delivery', profileId: 'delivery' };
+  const run = (runId, commandIntent, status = 'running') => ({ runId, status, metadata: { commandIntent } });
+  const exact = run('exact', intent);
+  const unrelated = run('other', { ...intent, selector: 'another-change' });
+  const retired = run('retired', intent, 'superseded');
+  assert.equal(selectAmendmentContinuationRun([unrelated, retired, exact], intent), exact);
+  assert.equal(selectAmendmentContinuationRun([unrelated, retired], intent), null);
+  assert.throws(() => selectAmendmentContinuationRun([exact, run('duplicate', intent)], intent), { code: 'LIFECYCLE_AMEND_RUN_AMBIGUOUS' });
+});
 import { createDeliveryCommandManifest } from '../src/flows/delivery-lifecycle/commands.mjs';
 import { batchProductionCommandManifest } from '../src/flows/batch-production/commands.mjs';
 

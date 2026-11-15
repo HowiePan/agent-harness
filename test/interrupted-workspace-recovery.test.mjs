@@ -7,6 +7,7 @@ import { captureWorkspace } from '../src/common/workspace-snapshot.mjs';
 import { assessInterruptedWorkspace, recoverInterruptedWorkspace, readInterruptedWorkspaceDraft } from '../src/application/interrupted-workspace-recovery.mjs';
 import { assessRecoveredImplementationContinuation } from '../src/application/plan-source-compatibility.mjs';
 import { makeFixture } from './test-support.mjs';
+import { verifyInterruptedBaseline, captureAmendmentBaselines } from '../src/application/plan-amendment-baseline.mjs';
 
 const H = 'a'.repeat(64);
 const fixture = async () => {
@@ -118,6 +119,47 @@ test('source recovery rejects ambiguous transport, wrong scope, changed binding 
       mutate(input);
       assert.throws(() => assessInterruptedWorkspace(input), error => error.code === 'INTERRUPTED_SOURCE_RECOVERY_UNVERIFIED');
     }
+  } finally { await f.cleanup(); }
+});
+
+test('stopped maintenance containment preserves exact preparations and maintenance without completion credit', async () => {
+  const f = await fixture();
+  try {
+    f.state.metadata.operatorStop = { requested: true };
+    f.effect.outcome.reason = 'development-run-recovery';
+    await writeFile(resolve(f.workspace, 'harness.json'), '{}');
+    f.after = await captureWorkspace(f.workspace);
+    const paths = ['harness.json'];
+    assert.throws(() => assessInterruptedWorkspace(f));
+    assert.equal(assessInterruptedWorkspace({ ...f, preparationPaths: paths }).changedFiles.length, 2);
+    assert.throws(() => assessInterruptedWorkspace({ ...f, preparationPaths: ['src/runtime.txt'] }));
+    assert.throws(() => assessInterruptedWorkspace({ ...f, state: { ...f.state, metadata: { ...f.state.metadata, operatorStop: null } }, preparationPaths: paths }));
+    f.project.policy = { planChangeRequests: { adjust: { amendmentScope: { version: 'plan-amendment/1',
+      artifactRoot: 'docs/versions/adjust', featureIds: ['second'], planPointers: ['/proposedFeatures/0/deliveryBatches'],
+      documents: [], baselineCompatibilityPaths: paths } } } };
+    const maintenanceFiles = [{ path: 'src/runtime.txt', beforeSha256: f.before.files.find(x => x.path === 'src/runtime.txt').sha256,
+      afterSha256: f.after.files.find(x => x.path === 'src/runtime.txt').sha256 }];
+    const authorityStore = { async transact(p, r, c, update) { const state = structuredClone(f.state); update(state); return { state }; } };
+    const options = { ...f, authorityStore, evidenceStore: f.harness.evidenceStore, commandId: 'prepare',
+      patchReceiptDigest: H, readHostEffect: async () => f.effect, amendmentPreparation: 'adjust', maintenanceFiles };
+    await assert.rejects(recoverInterruptedWorkspace({ ...options, maintenanceFiles: [{ ...maintenanceFiles[0], beforeSha256: 'b'.repeat(64) }] }));
+    const recovered = await recoverInterruptedWorkspace(options);
+    const ref = recovered.metadata.interruptedWorkspaceDraft.evidenceRef;
+    const record = JSON.parse((await f.harness.evidenceStore.read(ref)).bytes.toString());
+    const baseline = { snapshotEvidenceRef: ref, outputSnapshot: record.snapshot };
+    const verified = await verifyInterruptedBaseline(recovered, baseline, f.harness.evidenceStore, async () => f.effect);
+    assert.equal(verified.digest, f.after.digest);
+    await assert.rejects(verifyInterruptedBaseline(recovered, { ...baseline, outputSnapshot: f.before }, f.harness.evidenceStore, async () => f.effect));
+    assert.equal(recovered.metadata.operatorStop.requested, true);
+    assert.deepEqual(recovered.features, f.state.features);
+    assert.deepEqual(recovered.submissions, []);
+    assert.deepEqual(record.maintenanceFiles, maintenanceFiles);
+    recovered.features[0].metadata.approvedProposal = { id: 'first' };
+    const captured = await captureAmendmentBaselines({ states: [recovered],
+      revision: { affectedImplementationRuns: [{ runId: recovered.runId }], amendmentScope: { baselineCompatibilityPaths: paths } },
+      snapshot: f.after, evidenceStore: f.harness.evidenceStore, project: f.project, readHostEffect: async () => f.effect });
+    assert.equal(captured[0].snapshotKind, 'interrupted-draft-output');
+    assert.equal(captured[0].sourceDigest, f.after.digest);
   } finally { await f.cleanup(); }
 });
 

@@ -4,16 +4,43 @@ import { validateFinding } from '../kernel/quality.mjs';
 import { isBoundIntervention } from './interruption-review.mjs';
 import { featureContractDigest } from '../common/interruption-contract.mjs';
 import {continuousPolicy} from '../common/continuous-execution.mjs';
+import { AMENDMENT_RETURN_DECISION } from '../flows/delivery-lifecycle/plan-approval.mjs';
 
 const idle = state => !state.leases.some(row => row.status === 'active')
   && !state.dispatches.some(row => ['requested', 'assigned'].includes(row.status));
 
+const diagnosedExternalPrerequisite = (value, blocked) => value?.conclusion === 'external-prerequisite'
+  && value.repairPaths?.length === 0 && value.resolutionActions?.some(action => action.kind === 'blocked'
+    && value.contractReview?.alternatives?.some(alternative => alternative.actionId === action.id
+      && alternative.state === 'protected' && alternative.attemptSubmissionIds?.includes(blocked.submissionId)));
+
 export const hasCompletedAmendmentWork = state => state.submissions.some(row => row.result?.status === 'completed'
   && !state.features.some(feature => feature.id === row.featureId && isBoundIntervention(state, feature)));
+
+export const returnedAmendmentDraft = state => {
+  const decision = state.decisions?.find(row => row.id === AMENDMENT_RETURN_DECISION);
+  if (!decision || decision.actor !== 'operator' || decision.decision !== 'returned'
+    || decision.projectId !== state.projectId || decision.runId !== state.runId || decision.sourceDigest !== state.sourceDigest
+    || !['closure-blocked', 'superseded'].includes(state.status) || !idle(state)
+    || state.metadata?.commandIntent?.action !== 'amend' || state.metadata.operatorStop?.requested
+    || state.decisions.some(row => row.id === 'implementation-plan-approved')
+    || state.findings.some(row => row.status !== 'resolved')) return null;
+  const review = state.submissions.findLast(row => !row.supersededAt && row.result?.status === 'completed'
+    && row.result.outputs?.['plan-review']);
+  const planner = state.submissions.findLast(row => !row.supersededAt && row.result?.status === 'completed'
+    && row.result.outputs?.amendment);
+  const deltaRef = planner?.result.outputs.amendment.value.deltaRef;
+  if (!deltaRef || digestJson(deltaRef) !== digestJson(decision.deltaRef ?? null)
+    || review?.result.outputs['plan-review'].value.approved !== true
+    || planner.submissionDigest !== decision.plannerSubmissionDigest || review.submissionDigest !== decision.reviewSubmissionDigest
+    || decision.digest !== digestJson(withoutKeys(decision, ['recordedAt', 'digest']))) return null;
+  return { planner, review, decision };
+};
 
 /** A rejected candidate remains unapproved input after a bounded planning failure. */
 export const rejectedAmendmentDraftEvidence = state => {
   if (state.metadata?.commandIntent?.action !== 'amend'
+    || state.metadata.operatorStop?.requested
     || state.decisions?.some(row => row.id === 'implementation-plan-approved' && row.decision === 'approved')
     || state.features.some(row => !isBoundIntervention(state, row) && !['version-planning', 'plan-review'].includes(row.metadata?.stage))) return null;
   const auxiliary = new Set(state.features.filter(row => isBoundIntervention(state, row)).map(row => row.id));
@@ -26,28 +53,36 @@ export const rejectedAmendmentDraftEvidence = state => {
   const blocked = submitted.at(-1), failure = blocked?.result;
   const feature = state.features.find(row => row.id === blocked?.featureId);
   const revision = state.metadata.planRevision, candidate = planner?.result.outputs?.amendment?.value;
+  const priorDraft = revision?.replacesAmendment?.preservedDraft;
+  const rounds = (feature?.metadata?.planReviewRound ?? 1) - 1 + (priorDraft?.reviewRoundsUsed ?? 0);
+  const priorPrerequisites = priorDraft?.retriedPrerequisites ?? [];
+  const prerequisiteKey = failure?.blocker?.code && decision?.findings?.length
+    ? digestJson({ code: failure.blocker.code, findings: [...decision.findings].sort() }) : null;
+  let externalDiagnosis = null;
   const formatBlocked = failure?.failureClass === 'protected-plan-blocker'
     && failure.blocker?.kind === 'protected' && failure.blocker.code === 'PLAN_AMENDMENT_TOO_LARGE';
   const reconciliationBlocked = failure?.failureClass === 'scope-blocker' && failure.blocker?.kind === 'scope'
     && Number.isInteger(feature?.metadata?.planReviewRound) && feature.metadata.planReviewRound >= 2
-    && Number.isInteger(state.profile?.config?.planReviewLimit)
-    && (feature.metadata.planReviewRound - 1
-      + (revision?.replacesAmendment?.preservedDraft?.reviewRoundsUsed ?? 0)) < state.profile.config.planReviewLimit
+    && (continuousPolicy(state) || Number.isInteger(state.profile?.config?.planReviewLimit) && rounds < state.profile.config.planReviewLimit)
     && (feature.allowedPaths ?? []).length > 0
     && feature.allowedPaths.every(path => path === revision?.amendmentScope?.artifactRoot)
     && state.features.filter(row => auxiliary.has(row.id)).some(row => {
       const spec = row.metadata.intervention;
       const diagnostic = state.submissions.find(item => item.submissionId === row.submissionId);
       const value = diagnostic?.result?.outputs?.diagnosis?.value;
-      return spec.sourceFeatureId === feature.id && spec.sourceSubmissionId === blocked.submissionId
+      const external = prerequisiteKey && !priorPrerequisites.includes(prerequisiteKey)
+        && diagnosedExternalPrerequisite(value, blocked);
+      const valid = spec.sourceFeatureId === feature.id && spec.sourceSubmissionId === blocked.submissionId
         && spec.sourceDigest === state.sourceDigest && spec.contractDigest === featureContractDigest(feature)
         && value?.sourceSubmissionId === spec.sourceSubmissionId && value.contractDigest === spec.contractDigest
-        && value.conclusion === 'unresolved'
+        && (value.conclusion === 'unresolved' || external)
         && diagnostic.changedFiles?.length === 0 && diagnostic.inputSourceDigest === state.sourceDigest
         && diagnostic.outputSourceDigest === state.sourceDigest && diagnostic.evidenceRefs?.length
         && diagnostic.submissionDigest === digestJson(withoutKeys(diagnostic, ['submissionDigest']))
         && state.dispatches.some(dispatch => dispatch.dispatchId === diagnostic.dispatchId
           && dispatch.status === 'committed' && dispatch.submissionId === diagnostic.submissionId);
+      if (valid && external) externalDiagnosis = diagnostic;
+      return valid;
     });
   const expectedFeatures = [...revision?.amendmentScope?.featureIds ?? [],
     ...Object.values(revision?.amendmentScope?.featureSplits ?? []).flatMap(split => {
@@ -83,8 +118,11 @@ export const rejectedAmendmentDraftEvidence = state => {
       status: 'open', openedAt: row.openedAt,
     }))))) return null;
   return { planner, review, blocked, openFindings,
-    ...(reconciliationBlocked ? { reviewRoundsUsed: feature.metadata.planReviewRound - 1
-      + (revision?.replacesAmendment?.preservedDraft?.reviewRoundsUsed ?? 0) } : {}) };
+    ...(reconciliationBlocked ? { reviewRoundsUsed: rounds } : {}),
+    ...(externalDiagnosis ? { externalDiagnosis } : {}),
+    ...(externalDiagnosis || priorPrerequisites.length ? { retriedPrerequisites: [
+      ...priorPrerequisites, ...(externalDiagnosis ? [prerequisiteKey] : []),
+    ] } : {}) };
 };
 
 /** A fresh, source-bound diagnostic may justify registering a bounded batch correction.
@@ -152,9 +190,20 @@ const preservedDraft = state => state.metadata?.unacceptedPlanningResult ? {
   observedSourceDigest: state.metadata.unacceptedPlanningResult.observedSourceDigest,
   acceptance: 'unaccepted-requires-planning-and-review',
 } : (() => {
+  const returned = returnedAmendmentDraft(state);
+  if (returned) {
+    const { decision } = returned;
+    const reviewRoundsUsed = (state.metadata.planRevision.replacesAmendment?.preservedDraft?.reviewRoundsUsed ?? 0)
+      + state.submissions.filter(row => !row.supersededAt && row.result?.status === 'completed'
+        && row.result.outputs?.['plan-review']).length;
+    return { acceptance: 'unaccepted-requires-planning-and-review', deltaRef: decision.deltaRef,
+      reviewRoundsUsed, returnedReview: { decisionDigest: decision.digest, planDigest: decision.planDigest,
+        artifactDigest: decision.artifactDigest, deltaDigest: decision.deltaDigest, issues: decision.issues } };
+  }
   const evidence = rejectedAmendmentDraftEvidence(state);
   return evidence ? { acceptance: 'unaccepted-requires-planning-and-review',
     ...(evidence.reviewRoundsUsed ? { reviewRoundsUsed: evidence.reviewRoundsUsed } : {}),
+    ...(evidence.retriedPrerequisites ? { retriedPrerequisites: evidence.retriedPrerequisites } : {}),
     deltaRef: structuredClone(evidence.planner.result.outputs.amendment.value.deltaRef),
     rejectedReview: { submissionId: evidence.review.submissionId, evidenceRefs: evidence.review.evidenceRefs,
       value: structuredClone(evidence.review.result.outputs['plan-review'].value),
@@ -165,8 +214,27 @@ const preservedDraft = state => state.metadata?.unacceptedPlanningResult ? {
     : diagnosedAmendmentScopeEvidence(state)?.preservedDraft ?? null;
 })();
 
+export const incompleteAmendmentDraft = state => {
+  if (state.metadata?.commandIntent?.action !== 'amend' || !continuousPolicy(state)
+    || !['ready', 'superseded'].includes(state.status) || !idle(state)
+    || state.metadata?.operatorStop?.requested || state.findings?.some(row => row.status !== 'resolved')
+    || hasCompletedAmendmentWork(state)
+    || state.decisions?.some(row => row.id === 'implementation-plan-approved' && row.decision === 'approved')) return false;
+  const planners = state.features.filter(row => row.metadata?.stage === 'version-planning');
+  if (planners.length !== 1 || planners[0].state !== 'blocked'
+    || state.features.some(row => !isBoundIntervention(state, row)
+      && row !== planners[0] && !(row.metadata?.stage === 'plan-review' && row.state === 'pending'))) return false;
+  const last = state.submissions.findLast(row => row.featureId === planners[0].id && !row.supersededAt);
+  return Boolean(last && last.result?.failureClass === 'planning-incomplete'
+    && ['failed', 'blocked'].includes(last.result.status) && last.outputSourceDigest === state.sourceDigest
+    && digestJson(last.result.blocker) === digestJson(planners[0].blocker)
+    && last.evidenceRefs?.length && last.submissionDigest === digestJson(withoutKeys(last, ['submissionDigest']))
+    && state.dispatches.some(row => row.dispatchId === last.dispatchId && row.status === 'committed'
+      && row.submissionId === last.submissionId));
+};
+
 const repairableRejectedDraft = state => state.status === 'ready' && idle(state)
-  && Boolean(rejectedAmendmentDraftEvidence(state));
+  && Boolean(rejectedAmendmentDraftEvidence(state) || incompleteAmendmentDraft(state));
 
 export const isBlockedAmendmentDraft = state => state.metadata?.commandIntent?.action === 'amend'
   && state.status === 'ready' && idle(state)
@@ -226,7 +294,7 @@ const extendsScope = (state, after) => {
     });
 };
 
-/** A new human command may replace only an idle, unaccepted scope-blocked draft. */
+/** A new human command may replace only a verified, idle and unaccepted draft. */
 export const selectAmendmentRetry = ({ states, intent, parentRunId, parentPlanDigest, request, scope, artifactDigest = null }) => {
   const candidates = states.filter(state => !['closed', 'failed', 'incomplete', 'superseded'].includes(state.status)
     && state.metadata?.commandIntent?.action === 'amend'
@@ -237,12 +305,13 @@ export const selectAmendmentRetry = ({ states, intent, parentRunId, parentPlanDi
   const prior = candidates[0];
   const revision = prior.metadata.planRevision;
   const sameRequest = revision?.changeRequestDigest === digestJson(request);
+  const returned = returnedAmendmentDraft(prior);
   const runtimeChanged = /^[a-f0-9]{64}$/.test(artifactDigest ?? '')
     && /^[a-f0-9]{64}$/.test(prior.artifactDigest ?? '') && artifactDigest !== prior.artifactDigest;
   // Support-only changes keep the old immutable Plan. A verified runtime repair
   // requires a new Run, without inventing a scope edit just to unblock retry.
-  if (sameRequest && !runtimeChanged) return null;
-  assert((isBlockedAmendmentDraft(prior) || sameRequest && runtimeChanged && repairableRejectedDraft(prior)
+  if (sameRequest && !runtimeChanged && !returned) return null;
+  assert((isBlockedAmendmentDraft(prior) || sameRequest && returned || sameRequest && runtimeChanged && repairableRejectedDraft(prior)
     || !sameRequest && idle(prior) && prior.status === 'ready' && diagnosedAmendmentScopeEvidence(prior))
     && prior.metadata.commandIntent.selector === intent.selector
     && revision.parentRunId === parentRunId && revision.parentPlanDigest === parentPlanDigest
@@ -261,17 +330,19 @@ export const matchesAmendmentRetry = (state, plan) => {
     && /^[a-f0-9]{64}$/.test(state.artifactDigest ?? '')
     && ref.replacementArtifactDigest !== state.artifactDigest
     && ref.replacementArtifactDigest === plan.harness?.artifactDigest);
+  const returned = returnedAmendmentDraft(state);
   return Boolean(ref && ref.runId === state.runId && ref.revision === state.revision
     && ref.authorityDigest === state.authorityDigest && ref.lifecyclePlanDigest === state.metadata.lifecyclePlanDigest
     && ref.sourceDigest === state.sourceDigest && (isBlockedAmendmentDraft(state)
       || idle(state) && ['ready', 'superseded'].includes(state.status) && diagnosedAmendmentScopeEvidence(state)
-      || runtimeRepair && repairableRejectedDraft(state))
+      || runtimeRepair && repairableRejectedDraft(state) || returned)
     && digestJson(ref.preservedDraft ?? null) === digestJson(preservedDraft(state))
     && state.metadata.commandIntent.selector === plan.intent.selector
     && state.metadata.planRevision.parentRunId === plan.intent.planRevision.parentRunId
     && state.metadata.planRevision.parentPlanDigest === plan.intent.planRevision.parentPlanDigest
+    && (!returned || state.metadata.planRevision.changeRequestDigest === plan.intent.planRevision.changeRequestDigest)
     && (!ref.replacementArtifactDigest || runtimeRepair)
     && (state.metadata.planRevision.changeRequestDigest !== plan.intent.planRevision.changeRequestDigest
-      || runtimeRepair && digestJson(state.metadata.planRevision.amendmentScope) === digestJson(plan.intent.planRevision.amendmentScope))
+      || (runtimeRepair || returned) && digestJson(state.metadata.planRevision.amendmentScope) === digestJson(plan.intent.planRevision.amendmentScope))
     && extendsScope(state, plan.intent.planRevision.amendmentScope));
 };

@@ -11,7 +11,8 @@ import { executableAvailable, toolchainInputs } from '../platform/workflow/gates
 import { classifyFragmentedDeliveryHandoff } from '../flows/delivery-lifecycle/delivery-feedback.mjs';
 import { assertVerificationReady, completeVerifiedDelivery } from '../platform/execution/delivery-verification-ready.mjs';
 import { envelope } from '../platform/plugins/contracts.mjs';
-import { fingerprintDeliveryPaths, inspectDeliveryPaths } from './delivery-paths.mjs';
+import { fingerprintDeliveryPaths, fingerprintSealedFiles, inspectDeliveryPaths } from './delivery-paths.mjs';
+import { assertDeliverySealsMatch, bindDeliverySeals, isDeliverySealFailure } from './delivery-sealed-inputs.mjs';
 import { resolveVerificationInputs, assertVerificationBindingStable } from './verification-input-bindings.mjs';
 import {processFailureRecovery} from './execution-fault.mjs';
 export { fingerprintDeliveryPaths } from './delivery-paths.mjs';
@@ -26,7 +27,8 @@ const checkRecipe = check => ({ id: `delivery-check-${digestJson(check)}`, comma
 /** Deterministic checks only. This runner cannot dispatch an Agent or implement code. */
 export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot, excluded = [], dataRoot, controlRoot,
   evidenceStore, sourceContext = {}, forceFresh = false, onProgress = () => {},
-  inputScope = null, pinnedInputBinding = null, executionPolicy = null }) => {
+  inputScope = null, pinnedInputBinding = null, executionPolicy = null,
+  expectedSealedFiles = [], sealingPlanDigest = null, sealError = null }) => {
   const inputBinding = await resolveVerificationInputs({ check: approvedCheck, workspaceRoot,
     allowedPaths: inputScope?.allowedPaths ?? [], forbiddenPaths: inputScope?.forbiddenPaths ?? [], excluded,
     projectFilePolicy:inputScope?.projectFilePolicy,continuousExecution:executionPolicy });
@@ -40,9 +42,7 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
   const recipe = checkRecipe(check);
   await inspectDeliveryPaths(workspaceRoot, check.outputs, onProgress);
   const before = await captureWorkspace(workspaceRoot, { excluded });
-  if (bindingError || inputBinding.missingInputs.length) {
-    const error = bindingError ?? { code: 'DELIVERY_VERIFICATION_INPUT_MISSING',
-      message: `Required verification inputs are missing: ${inputBinding.missingInputs.join(', ')}` };
+  const rejectInput = async error => {
     const body = { kind: 'delivery-verification-receipt', version: '1.0', check: structuredClone(check),
       approvedCheck: structuredClone(approvedCheck), inputBinding, status: 'environment-failed', sourceDrift: false,
       sourceBefore: before.digest, sourceAfter: before.digest, cacheHit: false,
@@ -52,8 +52,30 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
     const evidence = await evidenceStore.put(body, { ...sourceContext, sourceDigest: before.digest,
       mediaType: 'application/json', labels: ['delivery-verification'] });
     return { ...body, evidenceRef: evidence.ref };
+  };
+  if (sealError || bindingError || inputBinding.missingInputs.length) {
+    return rejectInput(sealError ?? bindingError ?? { code: 'DELIVERY_VERIFICATION_INPUT_MISSING',
+      message: `Required verification inputs are missing: ${inputBinding.missingInputs.join(', ')}` });
   }
-  const inputDigest = await fingerprintDeliveryPaths(workspaceRoot, check.inputs, onProgress);
+  const newSealPaths = /^[a-f0-9]{64}$/.test(sealingPlanDigest ?? '') ? check.sealInputs ?? [] : [];
+  const pinnedPaths = [...new Set([...newSealPaths, ...expectedSealedFiles.map(file => file.path)])];
+  if (![...(approvedCheck.sealedInputs ?? []).flatMap(ref => ref.paths), ...(approvedCheck.sealInputs ?? [])]
+    .every(path => check.inputs.includes(path) && pinnedPaths.includes(path))) {
+    return rejectInput({ code: 'DELIVERY_SEALED_INPUT_UNAVAILABLE', message: 'A sealed verification input lacks its exact Host binding.' });
+  }
+  const inputPins = new Map(pinnedPaths.map(path => [path, null]));
+  let inputDigest;
+  try { inputDigest = await fingerprintDeliveryPaths(workspaceRoot, check.inputs, onProgress, inputPins); }
+  catch (error) {
+    if (!isDeliverySealFailure(error)) throw error;
+    return rejectInput({ code: error.code, message: error.message });
+  }
+  if (pinnedPaths.some(path => !inputPins.get(path))) return rejectInput({ code: 'DELIVERY_SEALED_INPUT_UNAVAILABLE',
+    message: 'Every sealed verification input must be an existing regular file.' });
+  const substituted = expectedSealedFiles.find(file => inputPins.get(file.path) !== file.sha256);
+  if (substituted) return rejectInput({ code: 'DELIVERY_SEALED_INPUT_MISMATCH',
+    message: `Verification input differs from its accepted original seal: ${substituted.path}.` });
+  const sealedFiles = newSealPaths.map(path => ({ path, sha256: inputPins.get(path) }));
   const outputDigest = await fingerprintDeliveryPaths(workspaceRoot, check.outputs, onProgress);
   const commandRoot = assertNoLinkPath(workspaceRoot, resolve(workspaceRoot, recipe.cwd), 'delivery check cwd');
   const executable = await executableAvailable(check.command[0], commandRoot);
@@ -72,7 +94,8 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
     policyDigest: digestJson({ projectId: sourceContext.projectId, workspaceRoot, declared: sourceContext.policyDigest ?? null }),
     toolchainDigest, environmentDigest, pluginDigest: digestJson(manifest) };
   const cache = new GateCache({ root: dataRoot, controlRoot });
-  const candidate = await cache.get(key, { forceFresh: forceFresh || !check.cacheable || Boolean(toolError) });
+  const reuse = check.cacheable && !sealedFiles.length && !expectedSealedFiles.length;
+  const candidate = await cache.get(key, { forceFresh: forceFresh || !reuse || Boolean(toolError) });
   let receipt = null;
   let cacheOriginRef = null;
   if (candidate.hit) {
@@ -85,6 +108,11 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
   if (toolError) receipt = envelope(manifest, 'receipt', { operation: 'gate', gateId: recipe.id,
     status: 'environment-failed', exitCode: null, stdout: '', stderr: toolError.message, environmentError: toolError });
   if (!receipt) {
+    try { await assertDeliverySealsMatch(workspaceRoot, [...sealedFiles, ...expectedSealedFiles], onProgress); }
+    catch (error) {
+      if (!isDeliverySealFailure(error)) throw error;
+      return rejectInput({ code: error.code, message: error.message });
+    }
     const executor = createProcessGateExecutor({ manifest, workspaceRoot, temporaryRoot: `${dataRoot}/tmp/delivery-checks`, controlRoot, executionPolicy,
       allowlist: [{ ...recipe, executable: recipe.command[0], args: recipe.command.slice(1) }], onProgress });
     receipt = await executor.execute({ id: recipe.id, commandId: recipe.id, args: [], recipe, ...sourceContext });
@@ -95,12 +123,14 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
     approvedCheck: structuredClone(approvedCheck), inputBinding, key,
     status: stable ? receipt.payload.status : 'failed', sourceDrift: !stable,
     inputDigest, outputDigest: await fingerprintDeliveryPaths(workspaceRoot, check.outputs, onProgress),
+    ...(sealedFiles.length ? { sealedFiles, sealingPlanDigest } : {}),
+    ...(expectedSealedFiles.length ? { verifiedSealedFiles: expectedSealedFiles } : {}),
     executorReceipt: receipt, cacheHit: Boolean(cacheOriginRef), cacheOriginRef,
     sourceBefore: before.digest, sourceAfter: after.digest };
   if(body.status!=='passed')body.recovery={version:'verification-recovery/1',operation:processFailureRecovery(body)};
   const evidence = await evidenceStore.put(body, { ...sourceContext, sourceDigest: before.digest,
     mediaType: 'application/json', labels: ['delivery-verification'] });
-  if (body.status === 'passed' && !body.cacheHit && check.cacheable) await cache.put(key, { status: 'passed', evidenceRefs: [evidence.ref] });
+  if (body.status === 'passed' && !body.cacheHit && reuse) await cache.put(key, { status: 'passed', evidenceRefs: [evidence.ref] });
   return { ...body, evidenceRef: evidence.ref };
 };
 
@@ -121,6 +151,7 @@ export const verifyDeliveryBatchResult = async ({ state, feature, dispatch, resu
   assert(batch.obligationIds.every(id => claims.get(id)?.status === (ready ? 'implemented' : 'completed') && claims.get(id).evidence?.length),
     'DELIVERY_BATCH_ACCEPTANCE_INCOMPLETE', 'A completed batch requires evidence checkpoints for every assigned obligation.');
   const checks = [...batch.checks];
+  const sealOwners = new Map();
   if (batch.phase === 'convergence') {
     const owner = feature.metadata.deliveryOwnerProposal;
     const scopeIds = new Set(context.originalObligationIds);
@@ -128,7 +159,14 @@ export const verifyDeliveryBatchResult = async ({ state, feature, dispatch, resu
     // inputs can reuse Host receipts; an actual repair invalidates dependents.
     const producers = state.features.filter(item => item.logicalRoot === feature.logicalRoot
       && item.metadata?.deliveryBatch && item.id !== feature.id && item.state === 'completed');
-    for (const producer of producers) checks.unshift(...producer.metadata.deliveryBatch.checks);
+    for (const producer of producers) {
+      for (const check of producer.metadata.deliveryBatch.checks.filter(check => check.sealInputs?.length)) {
+        const digest = digestJson(check);
+        assert(!sealOwners.has(digest), 'DELIVERY_SEALED_INPUT_UNAVAILABLE', 'An inherited sealing check must have one original producer.');
+        sealOwners.set(digest, producer);
+      }
+      checks.unshift(...producer.metadata.deliveryBatch.checks);
+    }
     const covered = new Set(checks.flatMap(check => check.covers));
     assert([...scopeIds].every(id => covered.has(id)), 'DELIVERY_BATCH_CONVERGENCE_COVERAGE',
       `Original proposal ${owner.id} still has obligations without current verification.`);
@@ -140,7 +178,16 @@ export const verifyDeliveryBatchResult = async ({ state, feature, dispatch, resu
     const outputs = [...feature.allowedPaths, ...(feature.metadata.verificationOutputPaths ?? []), ...(project.policy?.qualityVerificationOutputs ?? [])];
     assert(check.outputs.every(path => outputs.some(root => path === root || path.startsWith(`${root}/`))),
       'DELIVERY_CHECK_OUTPUT_SCOPE', 'Verification outputs require the current Feature or declared transient-output authority.');
+    const inheritedFrom = sealOwners.get(digestJson(check));
+    let expectedSealedFiles = [], sealError = null;
+    try { expectedSealedFiles = await bindDeliverySeals({ state, feature, check, inheritedFrom, evidenceStore }); }
+    catch (error) {
+      if (!isDeliverySealFailure(error)) throw error;
+      sealError = { code: error.code, message: error.message };
+    }
     const receipt = await executeCheck({ check, workspaceRoot, excluded: project.workspace.excluded,
+      expectedSealedFiles, sealError,
+      sealingPlanDigest: check.sealInputs?.length && !inheritedFrom ? feature.metadata.deliveryPlanBinding?.planDigest : null,
       inputScope: { allowedPaths: feature.allowedPaths, forbiddenPaths: feature.forbiddenPaths,projectFilePolicy:state.metadata?.projectFilePolicy },
       pinnedInputBinding: context.workBatch?.verificationInputBindings?.find(item => item.approvedCheckDigest === digestJson(check)),
       evidenceStore, dataRoot, controlRoot, executionPolicy:state.metadata?.continuousExecution, forceFresh: batch.checks.includes(check) && batch.phase === 'convergence'

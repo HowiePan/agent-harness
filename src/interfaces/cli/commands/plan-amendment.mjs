@@ -14,7 +14,8 @@ import { loadProjectHarnessConfig } from '../../../application/project-initializ
 import { selectPlanRevisionParent, preparePlanRevisionIntent } from '../../../application/plan-revision.mjs';
 import { assertAmendmentDocumentPins, compactPlanAmendmentDelta, materializePlanAmendment, planAmendmentReference, readPlanAmendmentScope } from '../../../application/plan-amendment-artifacts.mjs';
 import { captureAmendmentBaselines } from '../../../application/plan-amendment-baseline.mjs';
-import { digestAmendmentJson, parseAmendmentJson } from '../../../flows/delivery-lifecycle/amendment-json.mjs';
+import { digestAmendmentJson, stringifyAmendmentJson } from '../../../flows/delivery-lifecycle/amendment-json.mjs';
+import { readAmendmentDeltaFile } from '../../../flows/delivery-lifecycle/amendment-reference.mjs';
 import { inspectPlanAmendment } from '../../../application/plan-amendment-inspection.mjs';
 
 export const resolveAmendmentWorkflow = ({ project, boundExtension, profileId, workflowId }) => {
@@ -73,14 +74,15 @@ export const materializeDevelopmentAmendment = async ({ manifestFile, runId, pat
   const scope = state.metadata.planRevision.amendmentScope;
   assert(path.startsWith(`${resolve(manifest.projectRoot, scope.artifactRoot)}${process.platform === 'win32' ? '\\' : '/'}`),
     'PLAN_AMENDMENT_SCOPE_VIOLATION', 'Draft delta must be inside the registered amendment artifact root.');
-  const original = parseAmendmentJson(await readFile(path, 'utf8'));
+  const original = readAmendmentDeltaFile(path);
   const patch = compact ? await compactPlanAmendmentDelta({ revision: state.metadata.planRevision,
     patch: original, workspaceRoot: manifest.projectRoot }) : original;
   const materialized = await materializePlanAmendment({ revision: state.metadata.planRevision, patch, workspaceRoot: manifest.projectRoot });
   const impact = materialized.plan.amendment;
   return { ok: true, outputValue: planAmendmentReference(materialized), artifacts: materialized.artifacts,
     ...(compact ? { compaction: { sourceDeltaDigest: digestAmendmentJson(original),
-      sourceBytes: Buffer.byteLength(JSON.stringify(original)), deltaBytes: Buffer.byteLength(JSON.stringify(materialized.patch)),
+      sourceBytes: Buffer.byteLength(stringifyAmendmentJson(original, 0)),
+      deltaBytes: Buffer.byteLength(stringifyAmendmentJson(materialized.patch, 0)),
       equivalence: 'same-result-as-input-delta' } } : {}),
     impact: { affectedFeatureIds: impact.affectedFeatureIds, modifiedFeatureIds: impact.modifiedFeatureIds,
       downstreamFeatureIds: impact.downstreamFeatureIds, deltaDigest: impact.deltaDigest },

@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { assert } from '../common/errors.mjs';
-import { digestJson, sha256 } from '../common/canonical.mjs';
+import { canonicalChunks, digestJson, sha256 } from '../common/canonical.mjs';
 import { assertNoLinkPath } from '../common/paths.mjs';
 import { captureWorkspace } from '../common/workspace-snapshot.mjs';
 import { selectPlanRevisionParent, preparePlanRevisionIntent } from './plan-revision.mjs';
@@ -27,6 +27,9 @@ export const inspectPlanAmendment = async ({ project, selector, workflowId, work
   const snapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded ?? [] });
   const baselines = await captureAmendmentBaselines({ states, revision: context.planRevision,
     snapshot, evidenceStore, project });
+  // JSON.stringify silently drops undefined fields; command planning uses strict
+  // canonical JSON. Readiness must exercise that same serialization boundary.
+  for (const chunk of canonicalChunks(baselines)) { void chunk; }
   return { kind: 'plan-amendment-inspection', projectId: project.id, projectRevision: project.revision ?? null,
     workflowId, selector, changeRequestDigest: digestJson(request), workspaceSourceDigest: snapshot.digest,
     baseRunId: parent.runId, basePlanDigest: context.planRevision.parentPlanDigest,

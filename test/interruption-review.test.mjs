@@ -10,10 +10,11 @@ import { decideInterruption } from '../src/application/interruption-policy.mjs';
 import { resolveAttemptCarryover } from '../src/kernel/attempt-carryover.mjs';
 import { validateContinuousExecution } from '../src/common/continuous-execution.mjs';
 import {prepareImplementationEvidenceInputs} from '../src/application/implementation-evidence-inputs.mjs';
+import {captureWorkspace} from '../src/common/workspace-snapshot.mjs';
 
 const blocked = { status: 'blocked', summary: 'Worker estimates too much remaining work.', changedFiles: [],
   failureClass: 'capacity-mismatch', blocker: { kind: 'capacity', summary: '44 estimated versus 36 capacity.' } };
-const fixture = async (t, { reserve = null, continuous = false, projectOwned=false,inputCatalog=false } = {}) => {
+const fixture = async (t, { reserve = null, continuous = false, projectOwned=false,inputCatalog=false, planning=false } = {}) => {
   const f = await makeFixture(continuous ? {policy:{continuousExecution:validateContinuousExecution({version:'continuous-execution/1',recovery:{cyclesPerProblem:4,stagnantCycles:4}}),
     ...(projectOwned?{projectFilePolicy:{version:'project-files/1',mode:'project-owned',roots:['src'],protectedPaths:['.git']}}:{})}} : {}); t.after(f.cleanup);
   await mkdir(resolve(f.workspace, 'src'));
@@ -23,22 +24,128 @@ const fixture = async (t, { reserve = null, continuous = false, projectOwned=fal
     await writeFile(resolve(f.workspace,input.path),'independent historical input');
     await writeFile(resolve(f.workspace,'src/catalog.json'),JSON.stringify({version:'verification-input-catalog/1',inputs:[{...input,version:'prior',purpose:'historical-replay'}]}));
   }
-  await startRun(f, { features: [feature('owner', { stage: 'implementation', ...(reserve === null ? {} : { deliveryOwnerProposal: { id: 'owner', contracts: [], deliveryBatchReserve: reserve } }) }, { logicalRoot: 'owner', allowedPaths: ['src'] })] });
+  await startRun(f, { features: [feature('owner', { stage: planning ? 'version-planning' : 'implementation', ...(reserve === null ? {} : { deliveryOwnerProposal: { id: 'owner', contracts: [], deliveryBatchReserve: reserve } }) }, { logicalRoot: 'owner', allowedPaths: ['src'] })] });
   const dispatched = await dispatchAndBind(f, 'run');
-  const state = (await recordResult(f, 'run', dispatched.dispatch, blocked)).state;
+  const originalResult = planning ? { ...blocked, failureClass: 'planning-incomplete',
+    blocker: { kind: 'verification', summary: 'The draft has an unresolved check order.' } } : blocked;
+  const state = (await recordResult(f, 'run', dispatched.dispatch, originalResult)).state;
   return { ...f, state };
 };
 const schedule = f => f.harness.scheduleInterruptionReview(f.projectId, 'run', 'owner', 'diagnose');
 const reviewResult = async (f, dispatched, overrides = {}) => {
   const spec = dispatched.dispatch.featureSnapshot.metadata.intervention;
-  return { status: 'completed', summary: 'Independent read-only diagnosis.', changedFiles: [], outputs: {
+  const result={ status: 'completed', summary: 'Independent read-only diagnosis.', changedFiles: [], outputs: {
     diagnosis: { schemaId: 'execution-diagnosis-v1', evidenceRefs: ['src/owner.mjs'], value: {
       sourceSubmissionId: spec.sourceSubmissionId, contractDigest: spec.contractDigest, conclusion: 'in-scope',
       reason: 'Existing source eliminates rewriting; retain all original checks.',
       evidence: [{ path: 'src/owner.mjs', sha256: sha256(await readFile(resolve(f.workspace, 'src/owner.mjs'))) }],
       repairPaths: ['src/owner.mjs'], remainingWork: [{ work: 'Finish behavior', existingImplementation: 'Owner already exists.',
         remainingDevelopment: 'Wire one consumer.', verification: 'Run all approved checks.', unknowns: [], units: 4 }], ...overrides } } } };
+  const value=result.outputs.diagnosis.value;
+  value.contractReview={version:'contract-applicability/1',criteria:spec.subject.acceptance.map((criterion,index)=>({index,criterion,
+    interpretation:'Preserve the original behavior and check; source establishes the present capability.',applicability:'applicable',evidencePaths:['src/owner.mjs']})),
+    alternatives:(value.resolutionActions??[]).map(a=>({actionId:a.id,state:a.discovery?.status==='pending'?'remaining':'unavailable',
+      reason:'Existing source and actual original attempt establish the recorded boundary.',attemptSubmissionIds:[spec.sourceSubmissionId]})),
+    escalation:{requiredDecision:'Resolve the exact original input boundary.',missingInputs:['Independent original input.'],nextAction:'Supply and verify the exact input; preserve original acceptance.'}};
+  return result;
 };
+
+test('continuous prerequisite without applicability analysis is clarified in the same Run before stopping',async t=>{
+ const f=await fixture(t,{continuous:true,projectOwned:true});await schedule(f);
+ const before=digestJson(f.state.attempts),contract=featureContractDigest(f.state.features[0]);
+ let d=await dispatchAndBind(f,'run');const bad=await reviewResult(f,d,{conclusion:'external-prerequisite',repairPaths:[]});
+ delete bad.outputs.diagnosis.value.contractReview;
+ await recordResult(f,'run',d.dispatch,bad);
+ let s=(await f.harness.applyInterruptionReview(f.projectId,'run',d.dispatch.featureId,'missing-contract-analysis')).state;
+ assert.equal(s.features.find(f=>f.id==='owner').state,'blocked');assert(hasPendingIntervention(s));
+ assert(s.decisions.at(-1).assessment.issues.some(i=>i.code==='CONTRACT_APPLICABILITY_REVIEW_REQUIRED'));
+ d=await dispatchAndBind(f,'run');await recordResult(f,'run',d.dispatch,await reviewResult(f,d));
+ s=(await f.harness.applyInterruptionReview(f.projectId,'run',d.dispatch.featureId,'interpreted-original-contract')).state;
+ assert.equal(s.features.find(f=>f.id==='owner').state,'pending');
+ assert.equal(featureContractDigest(s.features.find(f=>f.id==='owner')),contract);assert.equal(digestJson(s.attempts),before);
+});
+
+test('identical missing applicability corrections stop that failed strategy without creating an endless diagnostic loop',async t=>{
+ const f=await fixture(t,{continuous:true,projectOwned:true});await schedule(f);let s;
+ for(let i=0;i<2;i++){
+   const d=await dispatchAndBind(f,'run'),bad=await reviewResult(f,d,{conclusion:'external-prerequisite',repairPaths:[]});
+   delete bad.outputs.diagnosis.value.contractReview;await recordResult(f,'run',d.dispatch,bad);
+   s=(await f.harness.applyInterruptionReview(f.projectId,'run',d.dispatch.featureId,`unchanged-missing-review-${i}`)).state;
+ }
+ assert.equal(hasPendingIntervention(s),false);assert.equal(s.features.find(f=>f.id==='owner').state,'blocked');
+ assert.equal(s.features.filter(f=>f.kind==='execution-diagnostic').length,2);
+});
+
+test('supplemental strategy review reopens the same task without granting extra actions or resetting history',async t=>{
+ const f=await fixture(t,{continuous:true,projectOwned:true});await schedule(f);
+ const attempts=digestJson(f.state.attempts),contract=featureContractDigest(f.state.features[0]);
+ const d=await dispatchAndBind(f,'run'),result=await reviewResult(f,d);
+ const value=result.outputs.diagnosis.value;
+ value.contractReview.alternatives=[
+   {actionId:'previous-strategy',state:'attempted',reason:'Original failed task establishes the actual attempt.',attemptSubmissionIds:[value.sourceSubmissionId]},
+   {actionId:'new-local-strategy',state:'remaining',reason:'Complete the original work with all checks retained.',attemptSubmissionIds:[]},
+   {actionId:'change-acceptance',state:'protected',reason:'No acceptance waiver is authorized.',attemptSubmissionIds:[]}];
+ await recordResult(f,'run',d.dispatch,result);
+ const s=(await f.harness.applyInterruptionReview(f.projectId,'run',d.dispatch.featureId,'supplemental-strategy-review')).state;
+ const owner=s.features.find(x=>x.id==='owner');
+ assert.equal(owner.state,'pending');assert.equal(featureContractDigest(owner),contract);
+ assert.equal(digestJson(s.attempts),attempts);assert.equal(s.submissions.filter(x=>x.featureId==='owner').length,1);
+ assert.equal(s.features.length,2);assert.equal(hasPendingIntervention(s),false);
+ const assessment=s.decisions.findLast(x=>x.kind==='execution-intervention-assessment').assessment;
+ assert.equal(assessment.disposition,'accepted');assert.equal(assessment.contractReviewVerified,true);
+ assert.deepEqual(assessment.inputAdmissions??[],[]);
+ const next=await dispatchAndBind(f,'run');assert.equal(next.dispatch.featureId,'owner');
+});
+
+test('a future delivery prerequisite does not block in-scope planning with an executable next strategy', async t => {
+  const cases = [
+    { name: 'future delivery input', planning: true, marked: true, conclusion: 'in-scope', reopens: true },
+    { name: 'current planning input', planning: true, marked: true, conclusion: 'external-prerequisite', reopens: false },
+    { name: 'unclassified input', planning: true, marked: false, conclusion: 'in-scope', reopens: false },
+    { name: 'unbound evidence', planning: true, marked: true, bound: false, conclusion: 'in-scope', reopens: false },
+    { name: 'implementation input', planning: false, marked: true, conclusion: 'in-scope', reopens: false },
+  ];
+  for (const { name, planning, marked, conclusion, reopens, bound = true } of cases) await t.test(name, async t => {
+    const f = await fixture(t, { continuous: true, projectOwned: true, planning });
+    await schedule(f);
+    const d = await dispatchAndBind(f, 'run');
+    const path = 'src/owner.mjs';
+    const ref = { path, sha256: sha256(await readFile(resolve(f.workspace, path))) };
+    const result = await reviewResult(f, d, { conclusion, repairPaths: [],
+      resolutionActions: [{ id: 'historic', kind: 'input-discovery', summary: 'Locate original receiver.', paths: [],
+        discovery: { status: 'unavailable', catalogs: [ref], inputs: [] } }],
+      remainingWork: [{ work: 'Reconcile dependency order', existingImplementation: 'A partial draft exists.',
+        remainingDevelopment: 'Order the local producers and retain the original checks.',
+        verification: 'Materialize and verify the draft against the original plan.', units: 4,
+        unknowns: [{ question: 'When can the historical check run?', classification: 'external-prerequisite',
+          action: 'Obtain the original receiver.', verification: 'Verify the original receiver identity.',
+          unitsIncluded: false, actionId: 'historic' }] }] });
+    const value = result.outputs.diagnosis.value;
+    value.contractReview.alternatives.push({ actionId: 'local-order', state: 'remaining',
+      reason: 'The draft can be reconciled with current project inputs.', attemptSubmissionIds: [] });
+    if (marked) result.deliveryPrerequisites = [{ id: 'historic', classification: 'delivery-prerequisite',
+      summary: 'Exact old receiver is unavailable.', reason: 'Required at the later delivery check.',
+      evidence: [bound ? path : 'src/unbound.json'], affectedPaths: [path] }];
+    await recordResult(f, 'run', d.dispatch, result);
+    const s = (await f.harness.applyInterruptionReview(f.projectId, 'run', d.dispatch.featureId, 'future-delivery')).state;
+    const owner = s.features.find(item => item.id === 'owner');
+    const assessment = s.decisions.findLast(item => item.kind === 'execution-intervention-assessment').assessment;
+    assert.equal(owner.state, reopens ? 'pending' : 'blocked');
+    assert.equal(assessment.disposition, reopens ? 'accepted' : 'correction-required');
+    assert.equal(assessment.inputDiscoveries[0].status, 'unavailable');
+    assert.equal(featureContractDigest(owner), featureContractDigest(f.state.features[0]));
+    assert.equal(digestJson(s.attempts), digestJson(f.state.attempts));
+    if (reopens) {
+      assert.deepEqual(assessment.deliveryPrerequisites, [{ ...result.deliveryPrerequisites[0], completionCredit: false }]);
+      assert.match(owner.reopenReason, /Record the unavailable delivery inputs .*\(historic\)/);
+      assert.equal(s.features.filter(item => item.kind === 'execution-diagnostic').length, 1);
+      assert.equal((await dispatchAndBind(f, 'run')).dispatch.featureId, 'owner');
+    } else {
+      assert.equal(assessment.deliveryPrerequisites, undefined);
+      assert(assessment.boundaries.some(item => item.actionId === 'historic'));
+    }
+  });
+});
 
 test('more than six different diagnostic corrections do not exhaust business repair or alter its contract',async t=>{
  const f=await fixture(t,{continuous:true,projectOwned:true});await schedule(f);
@@ -54,7 +161,7 @@ test('more than six different diagnostic corrections do not exhaust business rep
  assert.equal(Object.values(s.attempts).find(a=>a.logicalRoot==='owner').failures,1);
 });
 
-test('input preparation reopens the original moderate batch without certifying candidates, and drift is rejected',async t=>{
+for(const explicit of [false,true])test(`input preparation retains verified inventory and rejects drift; explicit selection=${explicit}`,async t=>{
  const f=await fixture(t,{continuous:true,projectOwned:true});await schedule(f);const d=await dispatchAndBind(f,'run');
  const candidate={path:'src/owner.mjs',sha256:sha256(await readFile(resolve(f.workspace,'src/owner.mjs')))};
  const original=f.state.features.find(x=>x.id==='owner');
@@ -69,12 +176,20 @@ test('input preparation reopens the original moderate batch without certifying c
  assert.equal(featureContractDigest(owner),featureContractDigest(original));
  const assessment=s.decisions.findLast(x=>x.kind==='execution-intervention-assessment').assessment;
  assert.equal(assessment.acceptanceCredit,false);assert.equal(assessment.inputAdmissions[0].status,'preparation-required');
- const args={state:s,feature:owner,authorityStore:f.harness.authorityStore,evidenceStore:f.harness.evidenceStore};
+ const sourceSnapshot=await captureWorkspace(f.workspace);
+ const args={state:s,feature:owner,authorityStore:f.harness.authorityStore,evidenceStore:f.harness.evidenceStore,sourceSnapshot};
+ for(const invalid of [undefined,{...sourceSnapshot,root:resolve(f.workspace,'foreign')},
+   {...sourceSnapshot,digest:'0'.repeat(64)},{...sourceSnapshot,files:[]}]){
+   await assert.rejects(prepareImplementationEvidenceInputs({...args,sourceSnapshot:invalid}),{code:'INPUT_ADMISSION_SOURCE_DRIFT'});
+ }
  const refs=await prepareImplementationEvidenceInputs(args);assert.equal(refs[0].kind,'input-admission-work');
  const context=JSON.parse(await readFile(refs[0].path,'utf8'));assert.equal(context.completionCredit,false);
  assert.match(context.instructions,/Never manufacture history/);
+ // Both scheduler entry points must hand off the already verified source inventory.
+ const scheduled=await f.harness.dispatch(f.projectId,'run',{...(explicit?{candidateFeatureIds:['owner']}:{}),maxConcurrency:1,runtimePluginId:'test-runtime'},command(s));
+ assert.equal(scheduled.result.dispatches[0].featureId,'owner');
  await writeFile(resolve(f.workspace,candidate.path),'changed');
- await assert.rejects(prepareImplementationEvidenceInputs(args),{code:'INPUT_ADMISSION_SOURCE_DRIFT'});
+ await assert.rejects(prepareImplementationEvidenceInputs({...args,sourceSnapshot:await captureWorkspace(f.workspace)}),{code:'INPUT_ADMISSION_SOURCE_DRIFT'});
 });
 
 test('pending input discovery receives a read-only, accounted investigation; unavailable results do not reopen execution',async t=>{

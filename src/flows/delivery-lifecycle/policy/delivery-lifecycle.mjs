@@ -12,6 +12,7 @@ import { implementationAttemptBudget } from './implementation-progress.mjs';
 import { validateDeliveryBatches, DELIVERY_BATCH_POLICY } from '../delivery-batches.mjs';
 import { assertInheritedBudgetAvailable } from '../compile-delivery-batches.mjs';
 import {executionBudgetBlocked} from '../../../common/continuous-execution.mjs';
+import { deliveryPhaseProgress } from '../staged-delivery.mjs';
 
 export const DELIVERY_STAGES = Object.freeze([
   'requirement-intake', 'requirement-expansion', 'canonical-requirement', 'version-planning', 'plan-review', 'implementation',
@@ -66,9 +67,12 @@ export const createDeliveryLifecycleProfile = (id = 'delivery-lifecycle') => Obj
   validateResult({ state, feature, result }) {
     if (state.metadata?.commandIntent?.action === 'amend' && result.status === 'completed') {
       try {
+        const returned = state.metadata.planRevision?.replacesAmendment?.preservedDraft?.returnedReview;
         if (feature.metadata?.stage === 'version-planning') {
           assert(!result.outputs?.plan, 'PLAN_AMENDMENT_FULL_REWRITE_DENIED', 'Amend accepts a delta, not an Agent-authored full plan.');
-          resolvedPlanAmendment(state.metadata.planRevision, result.outputs?.amendment?.value, { workspaceRoot: state.metadata.workspace?.root });
+          const plan = resolvedPlanAmendment(state.metadata.planRevision, result.outputs?.amendment?.value, { workspaceRoot: state.metadata.workspace?.root });
+          assert(!returned || plan.amendment.deltaDigest !== returned.deltaDigest,
+            'PLAN_AMENDMENT_RETURN_UNCHANGED', 'A returned amendment must materialize a changed delta.');
         } else if (feature.metadata?.stage === 'plan-review') {
           const plan = reviewedPlanProposal(state);
           const review = result.outputs?.['plan-review']?.value;
@@ -77,6 +81,9 @@ export const createDeliveryLifecycleProfile = (id = 'delivery-lifecycle') => Obj
             && Array.isArray(review.reviewedFeatureIds)
             && plan.amendment.affectedFeatureIds.every(id => review.reviewedFeatureIds.includes(id)),
           'PLAN_AMENDMENT_REVIEW_BINDING_MISMATCH', 'Independent review must bind the base, exact delta and full affected Feature set.');
+          assert(!returned || !review.approved || returned.issues.every(issue => result.checkpoints?.some(checkpoint =>
+            checkpoint.id === issue.id && checkpoint.status === 'resolved' && checkpoint.summary?.trim() && checkpoint.evidence?.length)),
+          'PLAN_AMENDMENT_RETURN_ISSUE_UNVERIFIED', 'Independent approval requires an evidence-backed resolution for each returned issue.');
         }
       } catch (error) { return { ok: false, reason: `${error.code}: ${error.message}` }; }
     }
@@ -258,7 +265,9 @@ export const createDeliveryLifecycleProfile = (id = 'delivery-lifecycle') => Obj
 
   project(state) {
     const byStage = Object.fromEntries(DELIVERY_STAGES.map(stage => [stage, state.features.filter(feature => feature.metadata.stage === stage).map(feature => ({ id: feature.id, state: feature.state }))]));
-    return { profile: this.id, status: state.status, epoch: state.epoch, generation: state.generation, stages: byStage, openFindings: state.findings.filter(finding => finding.status !== 'resolved') };
+    const deliveries = deliveryPhaseProgress(state.features);
+    return { profile: this.id, status: state.status, epoch: state.epoch, generation: state.generation, stages: byStage,
+      ...(deliveries.length ? { deliveries } : {}), openFindings: state.findings.filter(finding => finding.status !== 'resolved') };
   },
 });
 

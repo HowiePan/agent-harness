@@ -122,6 +122,7 @@ const externalDiagnostic = { id: 'full-check-other', summary: 'Full check fails 
 
 const createHost = ({ workspace, failFirstWait = false, runningWaitCount = 0, failFirstInspect = false, failFirstConfirm = false, failFirstResult = false, repeatFindingOnce = false, repeatFindingCount = null, rejectRepairResultWithEdit = false, invalidRepairCheckpointOnce = false, externalDiagnosticOnce = false, overlappingFindings = false, missingDiagnosticDispositionOnce = false, cleanInitialReview = false, cleanAfterKnownRepair = false, includeForbiddenFinding = false, scopeBlockOnce = false, rejectProfileResultOnce = false, invalidTypedOutputOnce = null, advanceClockOnResult = null, now = () => new Date().toISOString() }) => {
   const agents = new Map();
+  const terminalAgents = new Set();
   const stats = { spawnCount: 0, containCount: 0, terminalCount: 0, maxActive: 0, reconcileCount: 0 };
   let sequence = 0;
   let shouldFailWait = failFirstWait;
@@ -162,7 +163,7 @@ const createHost = ({ workspace, failFirstWait = false, runningWaitCount = 0, fa
       }
       return {
         verified: true,
-        status: 'running',
+        status: terminalAgents.has(expected.agentId) ? 'completed' : 'running',
         assertionId: `assertion:${expected.agentId}`,
         observedAt: now(),
         agentId: expected.agentId,
@@ -178,7 +179,8 @@ const createHost = ({ workspace, failFirstWait = false, runningWaitCount = 0, fa
       const visibility = { mode: 'user-visible', surface: 'codex-task', inspectRef: `task:${agentId}` };
       agents.set(agentId, { ...structuredClone(input), visibility, repaired: false });
       stats.maxActive = Math.max(stats.maxActive, agents.size);
-      return { agentId, visibility, receipt: { operation: 'spawn', agentId } };
+      return { agentId, visibility, receipt: { operation: 'spawn', agentId,
+        ...(advanceClockOnResult ? { provider: 'quality-e2e-host', effectId: `effect:${agentId}` } : {}) } };
     },
     confirmVisibleLease: async input => {
       if (shouldFailConfirm) {
@@ -214,7 +216,11 @@ const createHost = ({ workspace, failFirstWait = false, runningWaitCount = 0, fa
       const finish = output => {
         agents.delete(input.agentId);
         stats.terminalCount += 1;
-        return output;
+        if (!advanceClockOnResult) return output;
+        terminalAgents.add(input.agentId);
+        return { ...output, receipt: { ...output.receipt, provider: 'quality-e2e-host', operation: 'result',
+          agentId: input.agentId, dispatchId: input.dispatchId, effectId: `effect:${input.agentId}`,
+          resultDigest: digestJson(output.result), observationRequestDigest: output.receipt?.observationRequestDigest ?? 'd'.repeat(64) } };
       };
       const stage = task.packet.feature.metadata.stage;
       if (stage === 'quality') {

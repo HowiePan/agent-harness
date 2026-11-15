@@ -6,6 +6,11 @@ import { readAmendmentReference } from './amendment-reference.mjs';
 import { validatePlanSourceExits } from './plan-source-exits.mjs';
 
 export const AMENDMENT_VERSION = 'plan-amendment/1';
+export const assertAmendmentSize = (delta, { fileBacked = false } = {}) => {
+  const limitMiB = fileBacked ? 16 : 2;
+  assert(Buffer.byteLength(stringifyAmendmentJson(delta, 0)) <= limitMiB * 1024 * 1024,
+    'PLAN_AMENDMENT_TOO_LARGE', `Amendment delta exceeds the ${limitMiB} MiB ${fileBacked ? 'artifact' : 'inline'} limit.`);
+};
 const hash = value => /^[a-f0-9]{64}$/.test(value ?? '');
 const safePath = value => typeof value === 'string' && !/[:\\\u0000-\u001f*?]/.test(value)
   && value.split('/').every(part => part && !['.', '..'].includes(part));
@@ -23,11 +28,10 @@ export const readAmendmentPointer = (object, pointer) => tokens(pointer).reduce(
   return value[key];
 }, object);
 
-export const applyAmendmentChanges = (base, changes, allowedPointers) => {
+export const applyAmendmentChanges = (base, changes, allowedPointers, options) => {
   assert(Array.isArray(changes) && changes.length <= 1000 && Array.isArray(allowedPointers),
     'PLAN_AMENDMENT_CHANGES_INVALID', 'Amendment changes and registered pointer bounds are required.');
-  assert(Buffer.byteLength(JSON.stringify(changes)) <= 2 * 1024 * 1024,
-    'PLAN_AMENDMENT_TOO_LARGE', 'A delta exceeding 2 MiB requires Replan.');
+  assertAmendmentSize(changes, options);
   const output = structuredClone(base);
   const seen = [];
   for (const change of changes) {
@@ -156,13 +160,14 @@ export const amendmentArtifactScope = (scope, patch) => {
     outputPath: `${artifactRoot}/${doc.outputPath.slice(scope.artifactRoot.length + 1)}` })) };
 };
 
-export const applyPlanAmendment = (revision, patch) => {
+export const applyPlanAmendment = (revision, patch, options) => {
   const scope = validateAmendmentScope(revision.amendmentScope);
   assert(patch?.version === AMENDMENT_VERSION && patch.basePlanDigest === revision.parentPlanDigest
     && patch.changeRequestDigest === revision.changeRequestDigest
     && Array.isArray(patch.documents) && patch.documents.length === scope.documents.length
     && Object.keys(patch).every(key => ['version', 'basePlanDigest', 'changeRequestDigest', 'changes', 'documents'].includes(key)),
   'PLAN_AMENDMENT_BINDING_MISMATCH', 'Delta must bind the exact approved base and registered change request.');
+  assertAmendmentSize(patch, options);
   const artifacts = amendmentArtifactScope(scope, patch);
   const documents = artifacts.documents.map(doc => {
     const matches = patch.documents.filter(item => item.id === doc.id);
@@ -175,9 +180,7 @@ export const applyPlanAmendment = (revision, patch) => {
   const base = revision.parentPlan;
   assert(scope.featureIds.every(id => base.proposedFeatures.some(item => item.id === id)),
     'PLAN_AMENDMENT_SCOPE_VIOLATION', 'An affected Feature is absent from the approved base.');
-  assert(Buffer.byteLength(JSON.stringify(patch)) <= 2 * 1024 * 1024,
-    'PLAN_AMENDMENT_TOO_LARGE', 'The complete delta exceeds 2 MiB and requires Replan.');
-  let next = applyAmendmentChanges(base, patch.changes, scope.planPointers);
+  let next = applyAmendmentChanges(base, patch.changes, scope.planPointers, options);
   assert(digestJson(base.features) === digestJson(next.features),
   'PLAN_AMENDMENT_IDENTITY_CHANGED', 'Adding, removing or reassigning a proposal requires Replan.');
   const modified = assertAmendmentMembership(base, next, scope);
@@ -201,7 +204,7 @@ export const applyPlanAmendment = (revision, patch) => {
 
 export const resolvedPlanAmendment = (revision, value, { workspaceRoot } = {}) => {
   if (value?.deltaRef && !value.plan) {
-    const plan = applyPlanAmendment(revision, readAmendmentReference(revision, value, workspaceRoot));
+    const plan = applyPlanAmendment(revision, readAmendmentReference(revision, value, workspaceRoot), { fileBacked: true });
     assert(value.version === AMENDMENT_VERSION && value.basePlanDigest === plan.amendment.basePlanDigest
       && value.changeRequestDigest === plan.amendment.changeRequestDigest
       && digestJson(value.deltaRef) === digestJson(plan.amendment.deltaRef),
