@@ -16,8 +16,16 @@ import { validateBusinessResult } from '../platform/execution/result-contract.mj
 import { prepareDevelopmentCoordinationReview,reviewDevelopmentCoordination,rebindDevelopmentCoordinationReview } from './development-coordination-review.mjs';
 import { expandApprovedImplementation } from '../flows/delivery-lifecycle/approved-implementation.mjs';
 import { createCompletionCarryoverPlan, verifyCompletionCarryover } from '../kernel/completion-carryover.mjs';
+
+/** Core distinguishes committed work from inherited audit context. Absence of
+ * transferable work needs no completion claim; every integrity error still fails. */
+export const optionalImplementationCarryoverPlan = input => {
+  try { return createCompletionCarryoverPlan(input); }
+  catch(error){if(error.code==='CARRYOVER_NO_COMPLETIONS')return null;throw error;}
+};
 import { assertPlanningReplacementScope, developmentRecoveryArguments, isPlanningRecovery } from './development-planning-recovery.mjs';
-import { recoverInterruptedWorkspace, readInterruptedWorkspaceDraft } from './interrupted-workspace-recovery.mjs';
+import { hasUnleasedNativeFence, recoverInterruptedWorkspace, readInterruptedWorkspaceDraft,
+  requestedUnleasedImplementation } from './interrupted-workspace-recovery.mjs';
 import { approvedBudgetExtensionProgress, approvedPostPatchBudgetProgress } from './development-budget-migration.mjs';
 import { environmentBlockedFeatures, reviewDevelopmentEnvironment } from './development-environment-review.mjs';
 import { reviewDevelopmentHostCheck } from './development-host-check-review.mjs';
@@ -29,6 +37,8 @@ import { validateLifecycleCommandPlan } from './lifecycle-command-plan.mjs';
 import {inspectPendingConfigurationRebase} from './development-configuration-rebase.mjs';
 import { carryInterventions } from '../kernel/intervention.mjs';
 import { validateWorkGraph } from '../kernel/work-graph.mjs';
+import { prepareVerificationOutputSourceRecovery, readVerificationOutputSourceRecovery,
+  recordVerificationOutputSourceRecovery } from './verification-output-source-recovery.mjs';
 
 const activeLeaseIds = state => state.leases.filter(lease => lease.status === 'active').map(lease => lease.leaseId).sort();
 const activeDispatchIds = state => state.dispatches.filter(dispatch => ['requested', 'assigned'].includes(dispatch.status)).map(dispatch => dispatch.dispatchId).sort();
@@ -74,9 +84,10 @@ export const assertDevelopmentRunRecoveryEffects = (state, effects) => {
     const terminalResult = effect.state === 'settled' && ['result-observed', 'result-rejected'].includes(effect.outcome?.disposition);
     const hasDigests = (...values) => values.every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value));
     const resumedContainment = effect.outcome?.reason === 'preflight-reconciliation'
-      && lease.status === 'superseded' && lease.generation === state.generation - 1
+      && lease.status === 'superseded'
       && state.events.some(event => event.type === 'run.recovered' && event.mode === 'ordinary-resume'
-        && event.epoch === state.epoch && event.generation === state.generation);
+        && event.epoch === lease.epoch && event.generation === lease.generation + 1
+        && event.previous?.epoch === lease.epoch && event.previous?.generation === lease.generation);
     const fenced = effect.state === 'contained' && (effect.outcome?.reason === 'development-run-recovery' || resumedContainment) && (
       (effect.outcome.disposition === 'absent-after-interrupt' && effect.outcome.target === lease.agentId
         && hasDigests(effect.outcome.observationRequestDigest, effect.outcome.interruptRequestDigest,
@@ -93,23 +104,20 @@ export const assertDevelopmentRunRecoveryEffects = (state, effects) => {
       && effect.sessionId === spawn.sessionId && effect.requestDigest === spawn.requestDigest,
     'DEVELOPMENT_RUN_HOST_EFFECT_UNSETTLED', 'The active Lease has no terminal result or identity-bound native absence fence.', { leaseId: lease.leaseId, effectId: effect.effectId });
   }
-  const partial = interruptedAmendmentPlanningDraft(state);
-  if (partial) {
-    const transport = partial.transport;
+  const planningDispatch = interruptedAmendmentPlanningDraft(state)?.transport;
+  const unleasedDispatches = (state.dispatches ?? []).filter(dispatch => dispatch.status === 'requested'
+    && !state.leases.some(lease => lease.dispatchId === dispatch.dispatchId));
+  if (planningDispatch && !unleasedDispatches.some(dispatch => dispatch.dispatchId === planningDispatch.dispatchId))
+    unleasedDispatches.push(planningDispatch);
+  for (const transport of unleasedDispatches) {
     const bound = effects.filter(effect => effect.binding?.projectId === state.projectId
       && effect.binding?.runId === state.runId && effect.binding?.dispatchId === transport.dispatchId);
-    const effect = bound[0], outcome = effect?.outcome;
-    const hasDigests = (...values) => values.every(value => /^[a-f0-9]{64}$/.test(value ?? ''));
-    assert(bound.length === 1 && effect.binding.packetDigest === transport.packetDigest
-      && effect.canonicalAgentName && effect.nativeTaskName === effect.canonicalAgentName,
-    'DEVELOPMENT_RUN_HOST_EFFECT_REQUIRED', 'Interrupted planning requires the original native identity and Dispatch.');
-    assert(effect.state === 'contained' && ['development-run-recovery-unleased', 'preflight-reconciliation'].includes(outcome?.reason)
-      && (outcome.disposition === 'already-terminal' && outcome.observedAgentName === effect.canonicalAgentName
-        && hasDigests(outcome.observationRequestDigest)
-      || ['interrupted', 'absent-after-interrupt'].includes(outcome.disposition) && outcome.target === effect.canonicalAgentName
-        && hasDigests(outcome.interruptRequestDigest, outcome.interruptResultDigest, outcome.verificationRequestDigest)
-        && (outcome.disposition === 'interrupted' || hasDigests(outcome.observationRequestDigest))),
-    'DEVELOPMENT_RUN_HOST_EFFECT_PENDING', 'The unleased planning Agent needs a verified native fence.', { effectId: effect.effectId });
+    if (!bound.length && transport.dispatchId !== planningDispatch?.dispatchId) continue;
+    const effect = bound[0];
+    assert(bound.length === 1 && effect.binding.packetDigest === transport.packetDigest,
+    'DEVELOPMENT_RUN_HOST_EFFECT_REQUIRED', 'Interrupted dispatch requires its unique packet-bound Host Effect.');
+    assert(hasUnleasedNativeFence(effect),
+    'DEVELOPMENT_RUN_HOST_EFFECT_PENDING', 'The unleased Agent needs a verified native fence.', { effectId: effect.effectId });
   }
   assert(!effects.some(effect => effect.binding?.projectId === state.projectId && effect.binding?.runId === state.runId
     && !['settled', 'contained'].includes(effect.state)), 'DEVELOPMENT_RUN_HOST_EFFECT_PENDING', 'A Codex Host Effect for this Run is unresolved.');
@@ -208,8 +216,13 @@ export const currentPatchReceipt = async (manifest, state, evidenceStore) => {
           && state.events.at(-1)?.type === 'workspace.interrupted-draft-preserved'
           ? await readInterruptedWorkspaceDraft({ state, evidenceStore,
             controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot }) : null;
+        const sourceRecovery = state.revision === run.revision + 1
+          && state.events.at(-1)?.type === 'workspace.verification-output-source-recovered'
+          ? await readVerificationOutputSourceRecovery(state, evidenceStore) : null;
         const covered = receipt.budgetExtension ? approvedBudgetExtensionProgress(run, state, receipt)
           : unchanged || draft?.patchReceiptDigest === receipt.receiptDigest
+            || (sourceRecovery?.patchReceiptDigest === receipt.receiptDigest && sourceRecovery.authorityDigest === run.authorityDigest
+              && sourceRecovery.fromSourceDigest === run.sourceDigest && sourceRecovery.toSourceDigest === state.sourceDigest)
             || approvedPostPatchBudgetProgress(run, state, receipt) || await terminalFailureProgress(run, state, evidenceStore);
         if (covered) { matches.push(receipt); break; }
       }
@@ -439,7 +452,7 @@ export const retireUnacceptedDevelopmentRun = async ({ manifestFile, runId, comm
 
 /** Retire a stopped source-link Run only after its Host effects and replacement Plan are verified. */
 export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cwd = process.cwd(),
-  environmentReview = null, onEnvironmentProgress = null }) => {
+  environmentReview = null, verificationOutputRepair = null, onEnvironmentProgress = null }) => {
   assert(commandId && runId, 'DEVELOPMENT_RUN_RECOVERY_INPUT_REQUIRED', 'Development Run recovery requires a Run and command ID.');
   const { manifest, releaseIdentity } = await verifyDevelopmentSourceManifest(manifestFile);
   await createLocalDevelopmentInvocation({ projectRoot: manifest.projectRoot, configPath: manifest.configPath,
@@ -459,11 +472,18 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
     'DEVELOPMENT_RUN_INTENT_REQUIRED', 'Recovery requires the original lifecycle command intent.');
   assert(!intent.workflowInput, 'DEVELOPMENT_RUN_WORKFLOW_INPUT_UNSUPPORTED', 'Recovery cannot recompile a pinned Workflow input without a new source capture.');
   const project = await harness.projectRegistry.get(projectId);
+  const sourceRecovery = verificationOutputRepair && !state.metadata.verificationOutputSourceRecovery
+    ? await prepareVerificationOutputSourceRecovery({ state, project, receipt, request: verificationOutputRepair,
+      evidenceStore: harness.evidenceStore, authorityStore: harness.authorityStore, lineageStore: harness.lineageStore }) : null;
+  assert(!sourceRecovery || !environmentReview, 'VERIFICATION_OUTPUT_SOURCE_RECOVERY_INVALID',
+    'Output binding maintenance requires its own recovery operation.');
+  const unleased = !sourceRecovery && !environmentReview && ['H2', 'H3'].includes(receipt.level)
+    && Boolean(requestedUnleasedImplementation(state));
   if (state.metadata.commandIntent.action === 'implement'
-    && state.events.at(-1)?.type === 'run.recovered' && state.events.at(-1).mode === 'ordinary-resume')
+    && (unleased || state.events.at(-1)?.type === 'run.recovered' && state.events.at(-1).mode === 'ordinary-resume'))
     state = await recoverInterruptedWorkspace({ state, project, authorityStore: harness.authorityStore,
     evidenceStore: harness.evidenceStore, controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
-    commandId: `${commandId}.interrupted-source`, patchReceiptDigest: receipt.receiptDigest });
+    commandId: `${commandId}.interrupted-source`, patchReceiptDigest: receipt.receiptDigest, unleased });
   const extension = selectDevelopmentRecoveryExtension({ state, intent, project, installedExtensions });
   if(environmentReview?.kind==='delivery-coordination-review') {
     onEnvironmentProgress?.({phase:'coordination-input-preflight',status:'checking',runId});
@@ -532,6 +552,7 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
       || state.submissions.some(submission => state.features.some(feature => feature.id === submission.featureId
         && feature.metadata?.stage === 'implementation')));
   let completionCarryover = null;
+  let makeCarryoverPlan;
   if (completedImplementation) {
     const typedPlan = state.metadata?.approvedPlan?.typedPlan;
     assert(typedPlan, 'CARRYOVER_APPROVED_PLAN_REQUIRED', 'Completed implementation requires its original approved typed plan.');
@@ -539,12 +560,16 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
     assert(replacementFeatures.filter(feature => feature.metadata?.stage === 'implementation')
       .every(feature => feature.metadata?.workflow?.artifactDigest === plan.workflow?.artifactDigest),
     'CARRYOVER_REPLACEMENT_WORKFLOW_MISMATCH', 'Replacement Features do not bind the approved current Workflow.');
-    const carryoverPlan = createCompletionCarryoverPlan({ prior: state, replacementFeatures,
+    makeCarryoverPlan = prior => optionalImplementationCarryoverPlan({ prior, replacementFeatures,
       replacementRunId: plan.run.runId, replacementPlanDigest: plan.planDigest,
       patchReceiptDigest: receipt.receiptDigest, sourceDigest: plan.run.sourceDigest, includeIncomplete: true });
-    await verifyCompletionCarryover({ plan: carryoverPlan, prior: state, replacementFeatures,
-      evidenceStore: harness.evidenceStore, authorityStore: harness.authorityStore });
-    completionCarryover = { plan: carryoverPlan, replacementPlan: plan };
+    const prior = sourceRecovery ? { ...state, sourceDigest: sourceRecovery.toSourceDigest } : state;
+    const carryoverPlan = makeCarryoverPlan(prior);
+    if(carryoverPlan){
+      await verifyCompletionCarryover({ plan: carryoverPlan, prior, replacementFeatures,
+        evidenceStore: harness.evidenceStore, authorityStore: harness.authorityStore });
+      completionCarryover = { plan: carryoverPlan, replacementPlan: plan };
+    }
   }
   if (environmentReview?.kind === 'delivery-coordination-review') {
     onEnvironmentProgress?.({phase:'coordination-capability',status:'checking',runId});
@@ -576,6 +601,16 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
     assertDevelopmentRunRecoveryEffects(state, await effects.list({include:effect=>effect.binding?.projectId===state.projectId&&effect.binding?.runId===state.runId}));
     onEnvironmentProgress?.({phase:'host-effect-fence',status:'verified',runId});
   }
+  if (sourceRecovery) {
+    assert(completionCarryover?.plan.completedSubmissions.length, 'VERIFICATION_OUTPUT_SOURCE_RECOVERY_INVALID',
+      'Source maintenance requires verified completed deliveries to carry forward.');
+    const current = await captureWorkspace(state.metadata.workspace.root, { excluded: project.workspace.excluded ?? [] });
+    assert(current.digest === sourceRecovery.toSourceDigest && current.digest === plan.run.sourceDigest,
+      'VERIFICATION_OUTPUT_SOURCE_RECOVERY_INVALID', 'Workspace changed between review and recovery.');
+    state = await recordVerificationOutputSourceRecovery({ proof: sourceRecovery, state, authorityStore: harness.authorityStore,
+      evidenceStore: harness.evidenceStore, commandId: `${commandId}.verification-source` });
+    completionCarryover.plan = makeCarryoverPlan(state);
+  }
   let draftEvidence = null;
   if (planningSource) {
     const current = await captureWorkspace(state.metadata.workspace.root, { excluded: project.workspace.excluded ?? [] });
@@ -601,6 +636,8 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
     ...(completionCarryover ? { completedFeatureIds: completionCarryover.plan.completedSubmissions.map(item => item.featureId),
       firstPendingFeatureId: completionCarryover.plan.firstPendingFeatureId, carryoverDigest: completionCarryover.plan.carryoverDigest } : {}),
     ...(completionCarryover?.environmentReview ? { environmentReview: completionCarryover.environmentReview } : {}),
+    ...(state.metadata.verificationOutputSourceRecovery
+      ? { verificationOutputSourceRecovery: state.metadata.verificationOutputSourceRecovery } : {}),
     continuation: 'new-lifecycle-command-ready' };
 };
 

@@ -5,6 +5,8 @@ import { recoverDevelopmentRun, refreshPreparedAmendmentRecovery, retireUnaccept
   selectDevelopmentRecoveryExtension, planningRecoverySnapshots } from '../../../../src/application/development-run-recovery.mjs';
 import { developmentRecoveryArguments, isPlanningRecovery } from '../../../../src/application/development-planning-recovery.mjs';
 import { verifyDevelopmentSourceManifest } from '../../../../src/application/development-source.mjs';
+import { createDevelopmentPatchPlan, verifyDevelopmentPatchPlan } from '../../../../src/application/development-patch.mjs';
+import { holdDevelopmentRegistration } from '../../../../src/application/development-registration-hold.mjs';
 import { createLocalDevelopmentInvocation } from '../../../../src/application/local-development-invocation.mjs';
 import { loadProjectHarnessConfig } from '../../../../src/application/project-initialization.mjs';
 import { ExtensionRegistry } from '../../../../src/platform/extensions/registry.mjs';
@@ -22,12 +24,14 @@ const main = async () => {
   const tail = process.argv.slice(6);
   const retireOnly = tail[0] === '--retire-only';
   const prepareOnly = tail[0] === '--prepare-only';
+  const holdNative = tail[0] === '--hold-native-handoff' && tail.length === 4
+    && tail[1] && /^\d+$/.test(tail[2]) && tail[3];
   const reviewFile = prepareOnly && tail.length === 3 && tail[1] === '--environment-review' ? tail[2] : null;
   if (process.argv[2] !== '--manifest' || !process.argv[3] || process.argv[4] !== '--run' || !process.argv[5]
-    || !(tail.length === 0 || tail.length === 1 && (retireOnly || prepareOnly) || reviewFile))
-    fail('VISIBLE_DEVELOPMENT_RECOVERY_ARGUMENTS_INVALID', 'Usage: visible-development-recovery.mjs --manifest <source-link-manifest> --run <run-id> [--retire-only|--prepare-only [--environment-review <json>]]');
+    || !(tail.length === 0 || tail.length === 1 && (retireOnly || prepareOnly) || reviewFile || holdNative))
+    fail('VISIBLE_DEVELOPMENT_RECOVERY_ARGUMENTS_INVALID', 'Usage: visible-development-recovery.mjs --manifest <source-link-manifest> --run <run-id> [--retire-only|--prepare-only [--environment-review <json>]|--hold-native-handoff <dispatch-id> <revision> <command-id>]');
   // Reject before manifest IO, Host effects, Run retirement, Gates or dispatch.
-  if (!retireOnly && !prepareOnly) fail('CURRENT_USER_COMMAND_REQUIRED',
+  if (!retireOnly && !prepareOnly && !holdNative) fail('CURRENT_USER_COMMAND_REQUIRED',
     'Independent recovery cannot initiate a lifecycle. Use --prepare-only, then await a user-issued command.');
   const environmentReview = reviewFile ? JSON.parse(await readFile(resolve(reviewFile), 'utf8')) : null;
   const onEnvironmentProgress = event => emit({ kind: 'codex-visible-development-recovery', phase: 'environment-review', event });
@@ -35,7 +39,9 @@ const main = async () => {
   const runId = process.argv[5];
   const sessionId = process.env.CODEX_SESSION_ID;
   if (!sessionId) fail('CODEX_ROLLOUT_SESSION_INVALID', 'Recovery requires the current Codex session.');
-  const { manifest, releaseIdentity } = await verifyDevelopmentSourceManifest(manifestFile);
+  const { manifest, releaseIdentity } = holdNative
+    ? await verifyDevelopmentPatchPlan(await createDevelopmentPatchPlan(manifestFile))
+    : await verifyDevelopmentSourceManifest(manifestFile);
   await createLocalDevelopmentInvocation({ projectRoot: manifest.projectRoot, configPath: manifest.configPath,
     controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot, cwd: process.cwd() });
   const config = await loadProjectHarnessConfig(manifest.configPath, { projectRoot: manifest.projectRoot });
@@ -51,6 +57,22 @@ const main = async () => {
       readSettledObservation: ({ effect, agentId }) => readCodexRolloutObservation({ controlRoot: manifest.controlRoot,
         dataRoot: manifest.dataRoot, sessionId: effect.sessionId, expectedCwd: manifest.projectRoot,
         observationRequestDigest: effect.outcome.observationRequestDigest, agentId }) });
+    if (holdNative) {
+      const held = await holdDevelopmentRegistration({ manifestFile, runId, dispatchId: tail[1],
+        expectedRevision: Number(tail[2]), commandId: tail[3],
+        readNativeHandoff: async ({ lease, dispatch, spawn }) => {
+          if (spawn.sessionId !== sessionId)
+            fail('VISIBLE_DEVELOPMENT_RECOVERY_NATIVE_SESSION_MISMATCH', 'The terminal Agent must be observed in its original native session.');
+          const before = await host.journal.read(spawn.effectId, { required: true });
+          const transported = before.state === 'settled' ? null : await host.adapter.result({ agentId: lease.agentId,
+            dispatchId: dispatch.dispatchId, visibility: lease.runtimeReceipt.visibility, runtimeReceipt: lease.runtimeReceipt });
+          return readCodexRolloutObservation({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
+            sessionId, expectedCwd: manifest.projectRoot, agentId: lease.agentId,
+            observationRequestDigest: transported?.receipt.observationRequestDigest ?? before.outcome?.observationRequestDigest });
+        } });
+      emit({ kind: 'codex-visible-development-recovery', phase: 'native-handoff-held', ...held });
+      return;
+    }
     const harness = await createHarness({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
       releaseIdentity, extensions, strictProjectIdentity: false,
       agentAdapters: { 'codex-conversation-runtime': host.adapter } });
@@ -160,9 +182,9 @@ const main = async () => {
           for (const lease of old.leases.filter(item => item.status === 'active')) {
             const effectId = lease.runtimeReceipt?.hostSpawnReceipt?.effectId;
             const effect = effectId ? await host.journal.read(effectId, { required: true }) : null;
-            if (effect?.state === 'lease-bound') {
+            if (effect && ['lease-bound', 'agent-observed'].includes(effect.state)) {
               const feature = old.features.find(item => item.id === lease.featureId);
-              if (feature?.metadata?.stage === 'implementation') {
+              if (effect.state === 'lease-bound' && feature?.metadata?.stage === 'implementation') {
                 let observed;
                 try { observed = await host.adapter.heartbeatVisibleAgent({ agentId: lease.agentId,
                   dispatch: old.dispatches.find(item => item.dispatchId === lease.dispatchId),
@@ -181,8 +203,10 @@ const main = async () => {
                 effectId, disposition: fenced.outcome?.disposition });
             }
           }
-          for (const effect of await host.journal.unresolved()) {
-            if (effect.binding?.projectId !== projectId || effect.binding?.runId !== runId) continue;
+          const unleasedEffects = await host.journal.list({ include: effect => effect.binding?.projectId === projectId
+            && effect.binding?.runId === runId && (!['settled', 'contained'].includes(effect.state)
+              || effect.effectId === error.details?.effectId && effect.outcome?.disposition === 'not-observed') });
+          for (const effect of unleasedEffects) {
             const dispatch = old.dispatches.find(item => item.dispatchId === effect.binding.dispatchId);
             if (!dispatch || dispatch.packetDigest !== effect.binding.packetDigest)
               fail('VISIBLE_DEVELOPMENT_RECOVERY_EFFECT_MISMATCH', 'An unresolved Host Effect does not match the original Run dispatch.');

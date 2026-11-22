@@ -27,7 +27,8 @@ import { createLifecycleCommandPlan, validateLifecycleCommandPlan } from './life
 import { selectBlockedResumeFeature } from './lifecycle-resume.mjs';
 import { inspectDevelopmentHostCheckReview } from './development-host-check-review.mjs';
 import { inspectVerificationInputRepairs, applyVerificationInputRepair } from './verification-input-recovery.mjs';
-import { reviewableInterruptions, hasPendingIntervention, scheduleInterruptionReview, applyInterruptionReview, isBoundIntervention } from './interruption-review.mjs';
+import { inspectHistoricalSealRetries, applyHistoricalSealRetry } from './verification-output-recovery.mjs';
+import { reviewableInterruptions, hasPendingResumableIntervention, scheduleInterruptionReview, applyInterruptionReview, isBoundIntervention, preparePendingDependencyRepair } from './interruption-review.mjs';
 import { verifyInterruptedImplementationResume, isInterruptedImplementationSubmission } from './lifecycle-interruption.mjs';
 import { buildImplementationContinuation } from './implementation-continuation.mjs';
 import { prepareImplementationEvidenceInputs } from './implementation-evidence-inputs.mjs';
@@ -50,6 +51,7 @@ import { verifyPlanningPredecessor } from './version-predecessor-gate.mjs';
 import { assessPlanArchiveSourceCompatibility, ensureProjectPlanArchive } from './plan-archive.mjs';
 import { reconcilePlanReviewFindings } from './plan-review-reconciliation.mjs';
 import { captureWorkspace, diffWorkspaceSnapshots } from '../common/workspace-snapshot.mjs';
+import { sharedWorkspaceLimit, executionAccessOf, attributeExecutionChanges } from '../common/execution-access.mjs';
 import { assertFeatureFileAccess, validateProjectFilePolicy } from '../common/project-file-policy.mjs';
 import { resolveProjectWorkspace } from '../common/workspace-identity.mjs';
 import { MemoryStore } from '../platform/resources/memory/memory-store.mjs';
@@ -71,9 +73,13 @@ import { RunLineageStore, resolveRunLineage, verifyRunLineageResolution } from '
 import { ensurePlanApprovalArtifact, planApprovalSatisfied, planApprovalSnapshot, reviewedPlanProposal } from '../flows/delivery-lifecycle/plan-approval.mjs';
 import { boundPlanReviewFollowUps } from '../flows/delivery-lifecycle/plan-review-loop.mjs';
 import { expandApprovedImplementation } from '../flows/delivery-lifecycle/approved-implementation.mjs';
+import { prepareAmendedOutputBindings } from './amended-verification-output-bindings.mjs';
+import { prepareAmendmentAttemptSources } from './amendment-attempt-sources.mjs';
+import { lifecycleRunInput } from './lifecycle-run-input.mjs';
+import { registeredVerificationOutputs } from './registered-verification-outputs.mjs';
 import { assessAutomaticPlanSourceCompatibility, assessPlanSourceCompatibility, assessRecoveredImplementationContinuation, assessVerifiedImplementationContinuation, matchingPlanSourceCompatibilityDecision } from './plan-source-compatibility.mjs';
 import { preparePlanRevisionIntent, selectPlanRevisionParent } from './plan-revision.mjs';
-import { readVerifiedRunHistory,readVerifiedRunRecord } from './authority-history-reader.mjs';
+import { readVerifiedRunHistory,readVerifiedRunRecord,readVerifiedPlanContext } from './authority-history-reader.mjs';
 import { readPlanRevisionHistory } from './plan-revision-history.mjs';
 import { readImplementationPlanningHistory, readQualityPlanningHistory } from './planning-history-inputs.mjs';
 import { readExecutionLineageHistory, readImplementationApprovalCandidates, readImplementationApprovalHistory } from './execution-history-inputs.mjs';
@@ -270,6 +276,242 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
     compileDispatchPrompt,
   };
   const planWorkspaceLifecycle = createWorkspaceLifecyclePlanner({ workspaceId, workspaceRegistry, resourceProviders, workspacePlanToken, createLifecyclePlan: input => api.createLifecyclePlan(input) });
+  const prepareRunInput = async input => {
+      assert(!input.attemptCarryover, 'ATTEMPT_CARRYOVER_AUTHORITY_REQUIRED', 'Counter transfer is derived only from the verified approved baseline.');
+      const project = await projectRegistry.get(input.projectId);
+      const workspace = await resolveProjectWorkspace(project, input.executionWorkspaceRoot);
+      if (strictProjectIdentity) assert(project.harness && /^[a-f0-9]{64}$/.test(project.harness.artifactDigest ?? ''), 'PROJECT_HARNESS_IDENTITY_REQUIRED', `Project ${project.id} does not bind an exact Harness artifact.`);
+      if (project.harness) {
+        assert(project.harness.version === currentReleaseIdentity.version, 'PROJECT_HARNESS_VERSION_MISMATCH', `Project ${project.id} requires Harness ${project.harness.version}.`, { installedVersion: currentReleaseIdentity.version });
+        if (project.harness.artifactDigest) assert(project.harness.artifactDigest === currentReleaseIdentity.artifactDigest, 'PROJECT_HARNESS_DIGEST_MISMATCH', `Project ${project.id} requires a different Harness artifact.`, { installedArtifactDigest: currentReleaseIdentity.artifactDigest });
+      }
+      for (const required of project.extensions ?? []) {
+        if (strictProjectIdentity) assert(/^[a-f0-9]{64}$/.test(required.digest ?? ''), 'PROJECT_EXTENSION_DIGEST_REQUIRED', `Project ${project.id} does not bind an exact ${required.id} artifact.`);
+        const installed = extensionSet.installed.find(extension => extension.id === required.id);
+        assert(installed, 'PROJECT_EXTENSION_MISSING', `Project ${project.id} requires Extension Pack ${required.id}.`);
+        assert(installed.version === required.version, 'PROJECT_EXTENSION_VERSION_MISMATCH', `Project ${project.id} requires Extension Pack ${required.id}@${required.version}.`, { installedVersion: installed.version });
+        if (required.digest) assert(installed.digest === required.digest, 'PROJECT_EXTENSION_DIGEST_MISMATCH', `Project ${project.id} requires a different ${required.id} artifact.`, { expectedDigest: required.digest, installedDigest: installed.digest ?? null });
+      }
+      assert(profileRegistry.get(input.profileId), 'PROFILE_NOT_INSTALLED', `Profile is not installed: ${input.profileId}`);
+      assert(project.profiles.includes(input.profileId), 'PROJECT_PROFILE_DENIED', `Project ${project.id} does not allow Profile ${input.profileId}.`);
+      const requiredFinalGates = (project.gateRecipes ?? []).filter(recipe => recipe.scope === 'final' && recipe.required !== false).map(recipe => recipe.id);
+      const profileConfig = {
+        ...(project.policy?.profileConfigs?.[input.profileId] ?? {}),
+        ...(input.profileConfig ?? {}),
+        ...(input.profileConfig?.requiredFinalGates === undefined ? { requiredFinalGates } : {}),
+      };
+      const snapshot = !input.sourceDigest || input.completionCarryover
+        ? await captureWorkspace(workspace.root, { excluded: project.workspace.excluded ?? [] }) : null;
+      const runSourceDigest = input.sourceDigest ?? snapshot.digest;
+      if (input.completionCarryover) assert(snapshot.digest === runSourceDigest,
+        'CARRYOVER_WORKSPACE_SOURCE_STALE', 'Workspace changed since the replacement carry-over Plan was captured.');
+      let approvedPlan = null;
+      let carryoverPrior = null;
+      if (input.metadata?.commandIntent?.action === 'implement' && input.features.some(feature => feature.metadata?.stage === 'implementation') && !input.features.some(feature => feature.metadata?.stage === 'plan-review')) {
+        const target = input.metadata?.commandIntent?.target;
+        const workflowId = input.metadata?.workflow?.id;
+        const candidates = await readImplementationApprovalCandidates(authorityStore, project.id, { target, workflowId });
+        const planKey = candidates.find(run => run.logicalTaskKey)?.logicalTaskKey;
+        const activePlanLineage = planKey ? await lineageStore.read(project.id, planKey) : null;
+        const selected = activePlanLineage ? candidates.find(run => run.runId === activePlanLineage.activeRunId)
+          : candidates.find(run => !run.logicalTaskKey && run.status === 'closed');
+        assert(selected?.status === 'closed', 'IMPLEMENTATION_PLAN_CURRENT_REVISION_REQUIRED', 'Implementation requires the active plan revision to be closed and approved.');
+        const latest = await readVerifiedPlanContext(authorityStore, project.id, selected.runId);
+        assert(latest.authorityDigest === selected.authorityDigest, 'AUTHORITY_HISTORY_CHANGED', 'The approved plan changed while loading its Authority.');
+        assert(planApprovalSatisfied(latest), 'IMPLEMENTATION_PLAN_USER_APPROVAL_REQUIRED', 'Implementation requires a current, user-approved Markdown plan for this project, target, workflow, and source.');
+        const artifact = await ensurePlanApprovalArtifact(authorityStore.root, latest);
+        let sourceCompatibility = null;
+        if (latest.sourceDigest !== runSourceDigest) {
+          const current = snapshot ?? await captureWorkspace(workspace.root, { excluded: project.workspace.excluded ?? [] });
+          assert(current.digest === runSourceDigest, 'IMPLEMENTATION_PLAN_SOURCE_MISMATCH', 'Implementation source digest does not match the current project workspace.');
+          const sourceRef = latest.dispatches.findLast(dispatch => dispatch.sourceDigest === latest.sourceDigest && dispatch.sourceSnapshotRef)?.sourceSnapshotRef;
+          assert(sourceRef, 'IMPLEMENTATION_PLAN_SOURCE_EVIDENCE_REQUIRED', 'Approved plan has no source snapshot evidence for drift assessment.');
+          const evidence = await evidenceStore.read(sourceRef);
+          assert(evidence.metadata.projectId === project.id && evidence.metadata.runId === latest.runId, 'IMPLEMENTATION_PLAN_SOURCE_EVIDENCE_MISMATCH', 'Plan source evidence belongs to another Run.');
+          const assessment = assessPlanSourceCompatibility({ planRun: latest, baselineSnapshot: JSON.parse(evidence.bytes.toString('utf8')), currentSnapshot: current, excluded: project.workspace.excluded ?? [] });
+          const reviewedDecision = matchingPlanSourceCompatibilityDecision(latest, assessment);
+          if (reviewedDecision) {
+            sourceCompatibility = { mode: 'reviewed-decision', decisionId: reviewedDecision.id, changedFilesDigest: assessment.changedFilesDigest };
+          } else {
+            sourceCompatibility = assessPlanArchiveSourceCompatibility({ project, planRun: latest, assessment, currentSnapshot: current });
+            if (!sourceCompatibility) {
+              const priorRuns = await readImplementationApprovalHistory(authorityStore, latest, artifact);
+              sourceCompatibility = assessVerifiedImplementationContinuation({ planRun: latest, planArtifact: artifact,
+                priorRuns, currentSourceDigest: runSourceDigest, workspaceRoot: workspace.root,
+                implementationFeatures: input.features, projectFilePolicy: project.policy?.projectFilePolicy })
+                ?? await assessRecoveredImplementationContinuation({ planRun: latest, planArtifact: artifact,
+                  priorRuns, currentSnapshot: current, workspaceRoot: workspace.root,
+                  implementationFeatures: input.features, projectFilePolicy: project.policy?.projectFilePolicy,
+                  evidenceStore, controlRoot, dataRoot: globalDataRoot })
+                ?? assessAutomaticPlanSourceCompatibility({ planRun: latest, assessment,
+                  implementationFeatures: input.features, policyPaths: project.policy?.planSourceAutoCompatiblePaths ?? [] });
+            }
+            assert(sourceCompatibility, 'IMPLEMENTATION_PLAN_SOURCE_MISMATCH', 'Approved plan source changed outside the configured automatic compatibility paths or approved implementation scope.', { changedFiles: assessment.changedFiles });
+          }
+        }
+        const typedPlan = reviewedPlanProposal(latest);
+        assert(typedPlan?.proposedFeatures?.some(feature => feature.projectId === project.id && feature.disposition === 'project-owned'),
+          'IMPLEMENTATION_TYPED_PLAN_REQUIRED', 'Approved implementation plan has no project-owned Feature proposal.');
+        const approvalDecision = latest.decisions.find(decision => decision.id === 'implementation-plan-approved'
+          && decision.decision === 'approved' && decision.planDigest === artifact.planDigest
+          && decision.artifactDigest === artifact.artifactDigest);
+        const amendmentBaseline = typedPlan.amendment ? await verifyAmendmentBaselines({ planRun: latest, typedPlan,
+          snapshot: input.completionCarryover ? await readCarryoverApprovalSnapshot({ input,
+            prior: carryoverPrior = await authorityStore.read(project.id, input.completionCarryover.priorRunId),
+            currentSnapshot: snapshot, authorityStore, evidenceStore })
+            : snapshot ?? await captureWorkspace(workspace.root, { excluded: project.workspace.excluded ?? [] }),
+          authorityStore, evidenceStore, archivePath: project.policy?.planArchiveRoot
+            ? `${project.policy.planArchiveRoot}/v${target.slice(1).split('.')[0]}/${target.toLowerCase()}-execution-plan-review.md` : null,
+          archiveDigest: artifact.artifactDigest }) : null;
+        approvedPlan = { projectId: latest.projectId, runId: latest.runId, planDigest: artifact.planDigest, artifactDigest: artifact.artifactDigest, sourceDigest: runSourceDigest, originalSourceDigest: latest.sourceDigest, typedPlan: structuredClone(typedPlan), approvalDecision: structuredClone(approvalDecision), ...(sourceCompatibility ? { sourceCompatibility } : {}), ...(amendmentBaseline ? { amendmentBaseline } : {}) };
+      }
+      if (input.completionCarryover) approvedPlan = resolveCarryoverApproval({ input, currentApproval: approvedPlan,
+        prior: carryoverPrior ?? await authorityStore.read(project.id, input.completionCarryover.priorRunId) });
+      const pluginSet = pluginHost.snapshot();
+      const installedCompositionDigest = digestJson({ plugins: pluginSet.manifests, extensions: extensionSet.installed });
+      const policyDigest = input.policyDigest ?? digestJson({ profiles: project.profiles, extensions: project.extensions ?? [], ...(project.workflows ? { workflows: project.workflows } : {}), policy: project.policy ?? {}, gateRecipes: project.gateRecipes ?? [], artifactProviders: project.artifactProviders ?? [] });
+      const commandIntent = input.metadata?.commandIntent ?? null;
+      const commandAction = commandIntent?.action;
+      const executionPolicy = resolveLifecycleExecutionPolicy({ project, action: commandAction, workflowId: commandIntent?.workflowId });
+      if (input.metadata?.lifecycleExecution) {
+        assert(input.metadata.lifecycleExecution.runtimePluginId === executionPolicy.runtimePluginId && input.metadata.lifecycleExecution.agentExecutionMode === executionPolicy.mode, 'RUN_EXECUTION_POLICY_MISMATCH', 'Run execution metadata does not match the current Project action execution policy.');
+      }
+      const executionConstraintDigest = input.metadata?.lifecycleExecution?.executionConstraintDigest ?? input.executionConstraintDigest ?? executionConstraints.constraintDigest;
+      assert(executionConstraintDigest === executionConstraints.constraintDigest, 'EXECUTION_CONSTRAINT_STALE', 'Run creation uses stale or mismatched trusted execution constraints.');
+      const authorizationSourceDigest = input.metadata?.lifecycleExecution?.authorizationSourceDigest ?? input.sourceDigest ?? snapshot.digest;
+      let executionGrant = input.metadata?.lifecycleExecution?.executionGrant ?? input.executionGrant ?? null;
+      const lifecycleExecution = { runtimePluginId: executionPolicy.runtimePluginId, agentExecutionMode: executionPolicy.mode, executionConstraintDigest, executionGrant, authorizationSourceDigest, harnessArtifactDigest: input.metadata?.lifecycleExecution?.harnessArtifactDigest ?? currentReleaseIdentity.artifactDigest, extensionDigest: input.metadata?.lifecycleExecution?.extensionDigest ?? null };
+      if (executionPolicy.mode === 'headless') {
+        const runtimeManifest = pluginHost.get(executionPolicy.runtimePluginId, 'agent-runtime').manifest;
+        const context = grantContextFor({ project, intent: commandIntent, runId: input.runId, runtimePluginId: executionPolicy.runtimePluginId, runtimeVersion: runtimeManifest.version, executionWorkspaceRoot: workspace.root, sourceDigest: authorizationSourceDigest, harnessArtifactDigest: lifecycleExecution.harnessArtifactDigest, extensionDigest: lifecycleExecution.extensionDigest, constraintDigest: executionConstraintDigest });
+        if (executionGrant === null && input.executionAuthorizationEvidence !== undefined && isExecutionAuthorizationAdapter(trustedExecutionAuthorizationAdapter)) {
+          executionGrant = await issueHeadlessExecutionGrant({ adapter: trustedExecutionAuthorizationAdapter, context, evidence: input.executionAuthorizationEvidence });
+          lifecycleExecution.executionGrant = executionGrant;
+        }
+        await verifyHeadlessExecutionGrant({ adapter: trustedExecutionAuthorizationAdapter, grant: executionGrant, context, manifest: runtimeManifest, now: kernel.now });
+      }
+      const implementationFeature = input.features.find(feature => feature.metadata?.stage === 'implementation');
+      const features = approvedPlan && implementationFeature?.task && implementationFeature.metadata?.workflow?.nodeId === 'implement'
+        ? expandApprovedImplementation({ features: input.features, typedPlan: approvedPlan.typedPlan, projectId: project.id, approvalBinding: approvedPlan })
+        : approvedPlan ? input.features.map(feature => feature.metadata?.stage === 'implementation'
+          ? { ...feature, attemptLimit: Math.max(feature.attemptLimit ?? 3, 21),
+            metadata: { ...feature.metadata, approvedDeliveryPlan: structuredClone(approvedPlan.typedPlan), implementationProgressRetries: 20 } }
+          : feature) : input.features;
+      if (approvedPlan) {
+        const { verificationOutputBindingRebase: _previousRebase, ...approval } = approvedPlan;
+        const rebase = await prepareAmendedOutputBindings({ approvedPlan: approval, features, project, authorityStore });
+        approvedPlan = rebase ? { ...approval, verificationOutputBindingRebase: rebase } : approval;
+      }
+      let attemptCarryover = null;
+      const recovery = input.metadata?.commandIntent?.planRevision?.recoveryDraft;
+      if (['interrupted-amendment-planning/1', 'interrupted-leased-amendment-planning/1'].includes(recovery?.kind)) {
+        const prior = await authorityStore.read(project.id, recovery.retiredRunId);
+        const leased = recovery.kind === 'interrupted-leased-amendment-planning/1';
+        const draft = leased ? interruptedLeasedAmendmentDraft(prior) : recoverableAmendmentPlanningDraft(prior);
+        assert(draft && prior.status === 'superseded' && prior.metadata.supersededByRunId === input.runId
+          && prior.metadata.supersedePlanDigest === input.metadata.lifecyclePlanDigest
+          && prior.metadata.supersededReason.endsWith(`:${recovery.patchReceiptDigest}`)
+          && recovery.sourceDigest === runSourceDigest && (leased
+            ? prior.sourceDigest === recovery.inputSourceDigest && draft.transport.dispatchId === recovery.dispatchId
+              && draft.transport.sourceSnapshotRef === recovery.sourceSnapshotRef
+            : prior.sourceDigest === runSourceDigest && draft.latest.submissionId === recovery.submissionId
+              && draft.latest.submissionDigest === recovery.submissionDigest
+              && draft.diagnostic?.submissionId === recovery.diagnosticSubmissionId
+              && draft.diagnostic?.submissionDigest === recovery.diagnosticSubmissionDigest),
+        'DEVELOPMENT_AMENDMENT_PLANNING_HISTORY_STALE', 'Partial planning history must come from the exact retired Run and sealed replacement.');
+        // A settled review revision has no local attempts or interventions.
+        // Its generated round root is not part of the replacement's base graph.
+        if (!draft.priorReview) attemptCarryover = { logicalRoots: [draft.planner.logicalRoot],
+          sources: [{ runId: prior.runId, authorityDigest: prior.authorityDigest }] };
+      } else if (approvedPlan?.amendmentBaseline && !input.completionCarryover) {
+        const inherited = features.filter(feature => Object.keys(feature.metadata?.amendmentProgressBaseline?.attempts ?? {}).length);
+        const sourceIds = [...new Set(inherited.map(feature => feature.metadata.amendmentProgressBaseline.runId))];
+        if (sourceIds.length) attemptCarryover = { logicalRoots: [...new Set(inherited.map(feature => feature.logicalRoot))],
+          sources: await Promise.all(sourceIds.map(async runId => {
+            const prior = await authorityStore.read(project.id, runId);
+            return { runId, authorityDigest: prior.authorityDigest };
+          })) };
+      }
+      if(attemptCarryover&&approvedPlan?.amendmentBaseline&&!input.completionCarryover)
+        attemptCarryover=await prepareAmendmentAttemptSources({projectId:project.id,runId:input.runId,approvedPlan,features,
+          spec:attemptCarryover,authorityStore});
+      const projectFilePolicy = validateProjectFilePolicy(project.policy?.projectFilePolicy);
+      return { ...input, ...(attemptCarryover ? { attemptCarryover } : {}), features, profileConfig, policyDigest, sourceDigest: runSourceDigest, pluginSetDigest: input.pluginSetDigest ?? installedCompositionDigest, metadata: { ...input.metadata, projectFilePolicy, continuousExecution: project.policy?.continuousExecution ?? null, approvedPlan, ...(approvedPlan ? { attemptAccounting: 'separate-progress-v1' } : {}), ...(lifecycleExecution ? { lifecycleExecution } : {}), workspace: structuredClone(workspace), gateRecipes: structuredClone(project.gateRecipes ?? []), projectDescriptorDigest: project.descriptorDigest, extensionSetDigest: extensionSet.digest } };
+  };
+
+  const prepareDispatchInput = async (state, project, input) => {
+    const {projectId, runId} = state;
+      const workspaceRoot = state.metadata?.workspace?.root ?? project.workspace.root;
+      const action = state.metadata?.commandIntent?.action;
+      const selectedPolicy = resolveLifecycleExecutionPolicy({ project, action, workflowId: state.metadata?.workflow?.id });
+      const runtimePluginId = input.runtimePluginId ?? state.metadata?.lifecycleExecution?.runtimePluginId ?? selectedPolicy.runtimePluginId;
+      await assertWorkspaceRunAccess(state, runtimePluginId);
+      assert(runtimePluginId, 'DEFAULT_RUNTIME_REQUIRED', `Project ${projectId} requires an explicit default Runtime.`);
+      let runtimeManifest = null;
+      let runtimePolicy = null;
+      if (runtimePluginId) {
+        assert((project.policy?.runtimePlugins ?? [runtimePluginId]).includes(runtimePluginId), 'PROJECT_RUNTIME_DENIED', `Runtime ${runtimePluginId} is not allowed by Project ${projectId}.`);
+        runtimeManifest = pluginHost.get(runtimePluginId, 'agent-runtime').manifest;
+        runtimePolicy = assertAgentRuntimeCompatible({ project, manifest: runtimeManifest, action, workflowId: state.metadata?.workflow?.id, runtimePluginId, agentExecutionMode: state.metadata?.lifecycleExecution?.agentExecutionMode ?? selectedPolicy.mode });
+        if (runtimePolicy.mode === 'headless') await verifyRunExecutionAuthorization({ project, state, manifest: runtimeManifest });
+      }
+      const promptCodecPluginId = project.policy?.promptCodecPlugin ?? null;
+      assert(promptCodecPluginId, 'PROJECT_PROMPT_CODEC_REQUIRED', `Project ${projectId} requires an explicit Prompt Codec.`);
+      assert(input.promptCodecPluginId === undefined || input.promptCodecPluginId === promptCodecPluginId, 'PROJECT_PROMPT_CODEC_OVERRIDE_DENIED', 'Dispatch cannot override the Prompt Codec pinned by the Project Descriptor.');
+      const promptCodecManifest = pluginHost.get(promptCodecPluginId, 'codec').manifest;
+      assert(promptCodecManifest.capabilities.includes('agent-prompt'), 'AGENT_PROMPT_CODEC_REQUIRED', `Codec ${promptCodecPluginId} does not provide agent-prompt capability.`);
+      const promptBinding = { pluginId: promptCodecManifest.id, pluginVersion: promptCodecManifest.version, contractVersion: AGENT_PROMPT_CONTRACT_VERSION };
+      const configuredLimit = resolveConcurrencyLimit(project.policy?.maxConcurrency, project.policy?.maxConcurrency === AUTO_CONCURRENCY ? AUTO_CONCURRENCY_LIMIT : 1);
+      const requestedLimit = resolveConcurrencyLimit(input.maxConcurrency, configuredLimit);
+      const schedulingLimit = sharedWorkspaceLimit(runtimeManifest, requestedLimit, state.features);
+      const snapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded ?? [] });
+      assert(snapshot.digest === state.sourceDigest, 'WORKSPACE_SOURCE_DRIFT', 'Workspace changed outside a committed Feature result.', { authoritySourceDigest: state.sourceDigest, workspaceSourceDigest: snapshot.digest });
+      const snapshotEvidence = await evidenceStore.put(snapshot, { mediaType: 'application/json', projectId, ...(state.metadata?.workspaceRef ? { workspaceRef: state.metadata.workspaceRef } : {}), runId, epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest, artifactDigest: state.artifactDigest, policyDigest: state.policyDigest, pluginSetDigest: state.pluginSetDigest, labels: ['workspace-snapshot'] });
+      const visibleHeartbeatTimeoutMs = Number(project.policy?.visibleHeartbeatTimeoutMs ?? 120000);
+      if (runtimePolicy.mode === 'conversation-visible') assert(Number.isFinite(visibleHeartbeatTimeoutMs) && visibleHeartbeatTimeoutMs > 0, 'VISIBLE_AGENT_HEARTBEAT_TIMEOUT_INVALID', 'Visible Agent heartbeat timeout must be a positive number of milliseconds.');
+      const scheduledInput = { ...input, maxConcurrency: schedulingLimit, runtimePluginId, runtimeRequirements: { mode: runtimePolicy.mode, userVisible: runtimePolicy.userVisible, hostOrchestrated: runtimePolicy.hostOrchestrated, ...(runtimePolicy.mode === 'conversation-visible' ? { heartbeatTimeoutMs: visibleHeartbeatTimeoutMs } : {}) }, sourceSnapshotRef: snapshotEvidence.ref };
+      if (input.candidateFeatureIds) {
+        const executionByFeatureId = Object.fromEntries(await Promise.all(input.candidateFeatureIds.map(async featureId => {
+          const feature = state.features.find(item => item.id === featureId);
+          assert(feature, 'FEATURE_NOT_FOUND', `Unknown candidate Feature: ${featureId}`);
+          const requiredEvidenceInputs = await prepareImplementationEvidenceInputs({ state, feature, authorityStore, evidenceStore, sourceSnapshot: snapshot });
+          const continuation = await buildImplementationContinuation(state, feature, workspaceRoot, { project, excluded: project.workspace.excluded ?? [], requiredEvidenceInputs });
+          const diagnosticContext=await prepareDiagnosticContext({state,feature,snapshot,evidenceStore});
+          return [featureId, { ...(continuation ? { implementationContinuation: continuation } : {}),...(diagnosticContext?{diagnosticContext}:{}), prompt: structuredClone(promptBinding), result: createDispatchResultContract(feature, { conversationVisible: runtimePolicy.mode === 'conversation-visible' }), runtime: { mode: runtimePolicy.mode, userVisible: runtimePolicy.userVisible, hostOrchestrated: runtimePolicy.hostOrchestrated, ...(runtimeManifest.capabilities.includes('typed-output-envelope-v1') ? { resultDialect: 'typed-output-envelope-v1' } : {}) } }];
+        })));
+        return { ...scheduledInput, executionByFeatureId };
+      }
+      const activeFeatureIds = [...new Set([...state.leases.filter(lease => ['requested', 'active'].includes(lease.status)).map(lease => lease.featureId), ...state.dispatches.filter(dispatch => ['requested', 'assigned'].includes(dispatch.status)).map(dispatch => dispatch.featureId)])];
+      const featureGateIds = new Set((state.metadata?.gateRecipes ?? []).filter(recipe => recipe.scope === 'feature').map(recipe => recipe.id));
+      const deniedFeatureIds = state.features.filter(feature => feature.dependsOn.some(id => {
+        const dependency = state.features.find(item => item.id === id);
+        return dependency?.gatePlan.some(gateId => featureGateIds.has(gateId) && !state.gates.some(gate => gate.id === gateId && gate.scope === 'feature' && gate.featureId === id && gate.status === 'passed' && gate.sourceDigest === state.sourceDigest));
+      })).map(feature => feature.id);
+      const strategy = await pluginHost.invoke(input.schedulerPluginId ?? manifests.scheduler.id, 'select', { revision: state.revision, features: state.features, activeFeatureIds, limit: schedulingLimit, deniedFeatureIds,
+        projectFilePolicy: state.metadata?.projectFilePolicy });
+      const executionByFeatureId = {};
+      const modelRouterPluginId = input.modelRouterPluginId ?? project.policy?.modelRouterPlugin ?? null;
+      const toolBrokerPluginId = input.toolBrokerPluginId ?? project.policy?.toolBrokerPlugin ?? null;
+      if (toolBrokerPluginId) pluginHost.get(toolBrokerPluginId, 'tool-broker');
+      for (const featureId of strategy.payload.featureIds) {
+        const feature = state.features.find(item => item.id === featureId);
+        const execution = { prompt: structuredClone(promptBinding), result: createDispatchResultContract(feature, { conversationVisible: runtimePolicy.mode === 'conversation-visible' }), ...(runtimePolicy ? { runtime: { mode: runtimePolicy.mode, userVisible: runtimePolicy.userVisible, hostOrchestrated: runtimePolicy.hostOrchestrated, ...(runtimeManifest.capabilities.includes('typed-output-envelope-v1') ? { resultDialect: 'typed-output-envelope-v1' } : {}) } } : {}) };
+        const requiredEvidenceInputs = await prepareImplementationEvidenceInputs({ state, feature, authorityStore, evidenceStore, sourceSnapshot: snapshot });
+        const continuation = await buildImplementationContinuation(state, feature, workspaceRoot, { project, excluded: project.workspace.excluded ?? [], requiredEvidenceInputs });
+        if (continuation) execution.implementationContinuation = continuation;
+        const diagnosticContext=await prepareDiagnosticContext({state,feature,snapshot,evidenceStore});
+        if(diagnosticContext)execution.diagnosticContext=diagnosticContext;
+        if (modelRouterPluginId) {
+          const request = { featureId, role: feature.ownerRole, capabilities: feature.metadata.requiredCapabilities ?? [], risk: Number(feature.metadata.risk ?? 0) };
+          const route = await pluginHost.invoke(modelRouterPluginId, 'route', { ...request, requestDigest: digestJson(request) });
+          execution.modelRoute = { pluginId: route.pluginId, pluginVersion: route.pluginVersion, ...structuredClone(route.payload) };
+        }
+        if (toolBrokerPluginId) execution.toolBroker = { pluginId: toolBrokerPluginId };
+        executionByFeatureId[featureId] = execution;
+      }
+      return { ...scheduledInput, candidateFeatureIds: strategy.payload.featureIds, executionByFeatureId, schedulerReceipt: { pluginId: strategy.pluginId, pluginVersion: strategy.pluginVersion } };
+  };
+
   const api = {
     dataRoot: authorityStore.root,
     controlRoot,
@@ -473,7 +715,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
           ? await readPlanAmendmentScope(project.policy?.planChangeRequests?.[intent.selector], workspace.root) : null;
         intent = preparePlanRevisionIntent({ intent, project, states, sourceDigest: snapshot.digest, sourceChanges, amendmentScope });
         if (intent.action === 'amend') intent.planRevision.implementationBaselines = await captureAmendmentBaselines({
-          states, revision: intent.planRevision, snapshot, evidenceStore, project });
+          states, revision: intent.planRevision, snapshot, evidenceStore, project, authorityStore });
       }
       if (intent.action === 'prerelease') {
         intent = await preparePrereleaseIntent({ intent, extension, project, snapshot, workspace, authorityStore, evidenceStore });
@@ -617,13 +859,14 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
             && digestJson(feature.allowedPaths) === digestJson(feature.metadata.scopeExtensions.at(-1).after))))
         || reviewFollowUps.has(feature.id) || feature.metadata?.stage === 'gate-diagnostic' || isBoundIntervention(state, feature)), 'LIFECYCLE_RESUME_FEATURE_MISMATCH', 'Run has Features outside the original lifecycle plan.');
       const inputBindingRepairs = await inspectVerificationInputRepairs(state, workspace.root, project.workspace.excluded ?? []);
-      const hostCheckReviews = await inspectDevelopmentHostCheckReview(state, authorityStore, evidenceStore);
       if(state.metadata?.operatorStop?.requested)await commandBoundary.userRestartProof(plan,state);
       // This is a planning projection only. The persisted stop remains until
       // start verifies fresh readiness and records the user's resume Decision.
       const resumeView=state.metadata?.operatorStop?.requested?{...state,metadata:{...state.metadata,operatorStop:{...state.metadata.operatorStop,requested:false}}}:state;
+      const hostCheckReviews = [...await inspectDevelopmentHostCheckReview(state, authorityStore, evidenceStore),
+        ...await inspectHistoricalSealRetries({ state: resumeView, authorityStore, lineageStore, evidenceStore })];
       const blockedFeatureId = selectBlockedResumeFeature(resumeView, { inputBindingRepairs, hostCheckReviews,
-        interruptionReviews: reviewableInterruptions(state), pendingIntervention: hasPendingIntervention(state) });
+        interruptionReviews: reviewableInterruptions(state), pendingIntervention: await hasPendingResumableIntervention(resumeView, evidenceStore, authorityStore) });
       if (blockedFeatureId) {
         const feature = state.features.find(item => item.id === blockedFeatureId);
         const submission = [...state.submissions].reverse().find(item => item.featureId === blockedFeatureId);
@@ -733,6 +976,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
           // original outcome and Evidence; only a mutable idle Run needs supersede.
           if (['failed', 'incomplete'].includes(current.status)) continue;
           await kernel.supersedeRun(plan.project.id, current.runId, { replacementRunId: plan.run.runId, planDigest: plan.planDigest,
+            ...(affected.pendingReplacement ? { pendingReplacement: affected.pendingReplacement } : {}),
             reason: 'plan-revision-requested' }, { expectedRevision: current.revision, commandId: `${commandId}.replan.supersede.${current.runId}` });
         }
       }
@@ -754,21 +998,9 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       if (lineageResolution.action === 'supersede-and-start') state = null;
       if (!state) {
         const carryoverSource = selectCompletionCarryoverSource(states, plan);
-        const started = await api.startRun({
-          projectId: plan.project.id,
-          runId: plan.run.runId,
-          profileId: plan.run.profileId,
-          features: plan.run.features,
-           ...(plan.run.metadata?.qualityRepairInventory ? { initialFindings: plan.run.metadata.qualityRepairInventory.findings }
-             : plan.run.metadata?.qualityRepairInventories ? { initialFindings: Object.values(plan.run.metadata.qualityRepairInventories).flatMap(inventory => inventory.findings) } : {}),
-          profileConfig: plan.run.profileConfig,
-          artifactDigest: plan.run.artifactDigest,
-          sourceDigest: plan.run.sourceDigest,
-          executionWorkspaceRoot: plan.run.executionWorkspaceRoot,
-          ...(carryoverSource ? { completionCarryover: { priorRunId: carryoverSource.runId,
-            carryoverDigest: carryoverSource.metadata.completionCarryover.plan.carryoverDigest } } : {}),
-          metadata: { ...(plan.run.metadata ?? {}), logicalTaskKey: plan.logicalTaskKey, lifecyclePlanDigest: plan.planDigest, lifecycleInvocationId: commandId, commandIntent: plan.intent, lifecycleExecution: { runtimePluginId: plan.run.runtimePluginId, agentExecutionMode: plan.run.agentExecutionMode, executionConstraintDigest: plan.run.executionConstraintDigest, executionGrant: plan.run.executionGrant, authorizationSourceDigest: plan.run.sourceDigest, harnessArtifactDigest: plan.harness.artifactDigest, extensionDigest: plan.extension.digest }, stopCondition: plan.stopCondition },
-        }, { commandId: `${commandId}.start` });
+        const runInput = lifecycleRunInput(plan, carryoverSource);
+        runInput.metadata.lifecycleInvocationId = commandId;
+        const started = await api.startRun(runInput, { commandId: `${commandId}.start` });
         state = started.state;
       } else if (lineageResolution.action !== 'return-closed') {
         assert(state.metadata?.lifecyclePlanDigest === plan.planDigest, 'LIFECYCLE_PLAN_RUN_CONFLICT', 'Existing Run is bound to another Command Plan.');
@@ -870,160 +1102,71 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       return verifyRunExecutionAuthorization({ project, state, manifest });
     },
 
+    /** Preparation evidence only: never admits a command, persists a Run or invokes an Agent/Gate. */
+    async inspectImplementationPreparation(planInput) {
+      const plan = validateLifecycleCommandPlan(planInput);
+      assert(plan.intent.action === 'implement' && plan.run.agentExecutionMode === 'conversation-visible',
+        'IMPLEMENTATION_PREPARATION_SCOPE', 'Inspection requires a conversation-visible implementation Plan.');
+      const project = await projectRegistry.get(plan.project.id);
+      assert(project.revision === plan.project.revision && project.descriptorDigest === plan.project.descriptorDigest
+        && plan.harness.version === currentReleaseIdentity.version && plan.harness.artifactDigest === currentReleaseIdentity.artifactDigest,
+      'IMPLEMENTATION_PREPARATION_STALE', 'Preparation must use the current Project and Harness identity.');
+      const history = await readExecutionLineageHistory(authorityStore, plan);
+      const lineage = await lineageStore.read(project.id, plan.logicalTaskKey);
+      const resolution = resolveRunLineage({ plan, states: history, currentLineage: lineage,
+        policy: project.policy?.recovery ?? {}, now: kernel.now });
+      assert(['start', 'supersede-and-start'].includes(resolution.action)
+        && history.every(run => ['closed','incomplete','failed','superseded'].includes(run.status)),
+      'IMPLEMENTATION_PREPARATION_ACTIVE_RUN', 'Contain or formally prepare the existing Run before inspecting a new start.',
+      { action: resolution.action, reason: resolution.reasonCode });
+      const prepared = await prepareRunInput(lifecycleRunInput(plan, selectCompletionCarryoverSource(history, plan)));
+      let model = await kernel.prepareRun(prepared);
+      registeredVerificationOutputs(model, project);
+      const decisions = profileRegistry.get(model.profile.id).commandDecisions?.(model) ?? [];
+      assert(decisions.length === 0, 'IMPLEMENTATION_PREPARATION_PROFILE_DECISIONS',
+        'This Profile requires command-scoped Decisions; preparation cannot synthesize them.');
+      const projectedRepair = await preparePendingDependencyRepair({state:model,project,kernel,evidenceStore,authorityStore});
+      if (projectedRepair) model = projectedRepair.state;
+      const pending = model.features.filter(feature => feature.state === 'pending').length;
+      const accountingKeys = Object.keys(model.attempts).length;
+      const sources = model.metadata.attemptCarryover?.sources ?? [];
+      const scheduledInput = await prepareDispatchInput(model, project, {});
+      const { dispatches } = await kernel.prepareSchedule(model, scheduledInput, { commandId: 'preparation-only' });
+      assert(dispatches.length > 0, 'IMPLEMENTATION_PREPARATION_NO_FRONTIER', 'No dispatchable task passed the actual scheduler checks.');
+      const firstBatch = [];
+      for (const dispatch of dispatches) {
+        const { prompt } = await compileDispatchPrompt(model, dispatch);
+        firstBatch.push({ featureId: dispatch.featureId, promptBytes: Buffer.byteLength(prompt.text),
+          promptDigest: prompt.promptDigest, packetDigest: dispatch.packetDigest,
+          codec: structuredClone(dispatch.execution.prompt), phase: dispatch.featureSnapshot.metadata?.deliveryBatch?.phase });
+      }
+      const current = await captureWorkspace(prepared.metadata.workspace.root, { excluded: project.workspace.excluded ?? [] });
+      const latestProject = await projectRegistry.get(project.id);
+      assert(current.digest === prepared.sourceDigest && latestProject.descriptorDigest === project.descriptorDigest,
+        'IMPLEMENTATION_PREPARATION_STALE', 'Source or Project changed during preparation.');
+      const body = { kind: 'implementation-preparation', version: '1.0', projectId: project.id,
+        projectDescriptorDigest: project.descriptorDigest, sourceDigest: prepared.sourceDigest,
+        harnessArtifactDigest: currentReleaseIdentity.artifactDigest, planDigest: plan.planDigest,
+        approvedPlan: { runId: prepared.metadata.approvedPlan.runId, planDigest: prepared.metadata.approvedPlan.planDigest,
+          artifactDigest: prepared.metadata.approvedPlan.artifactDigest },
+        stages: ['lineage','approval-and-source','amendment-baselines-and-graph','counter-and-intervention-carryover',
+          'registered-output-bindings','scheduler-and-continuation','packet-and-prompt','source-recheck'],
+        ...(projectedRepair ? { dependencyRepair: { actionId: projectedRepair.result.actionId ?? null,
+          ownerFeatureId: projectedRepair.result.ownerFeatureId, sourceFeatureId: projectedRepair.result.sourceFeatureId } } : {}),
+        pendingFeatures: pending, accountingKeys, sources, firstBatch,
+        preparationReady: true, requiresFreshUserCommand: true, nativeHostProbe: 'required-in-user-command',
+        authorityModified: false, runCreated: false, implementationStarted: false, agentInvoked: false, gateInvoked: false,
+        preparedAt: kernel.now() };
+      return { ...body, preparationDigest: digestJson(body) };
+    },
+
     async startRun(input, command) {
       assert(!input.attemptCarryover, 'ATTEMPT_CARRYOVER_AUTHORITY_REQUIRED', 'Counter transfer is derived only from the verified approved baseline.');
       const project = await projectRegistry.get(input.projectId);
       const userCommand = await commandBoundary.assertStart(input, project);
-      const workspace = await resolveProjectWorkspace(project, input.executionWorkspaceRoot);
-      if (strictProjectIdentity) assert(project.harness && /^[a-f0-9]{64}$/.test(project.harness.artifactDigest ?? ''), 'PROJECT_HARNESS_IDENTITY_REQUIRED', `Project ${project.id} does not bind an exact Harness artifact.`);
-      if (project.harness) {
-        assert(project.harness.version === currentReleaseIdentity.version, 'PROJECT_HARNESS_VERSION_MISMATCH', `Project ${project.id} requires Harness ${project.harness.version}.`, { installedVersion: currentReleaseIdentity.version });
-        if (project.harness.artifactDigest) assert(project.harness.artifactDigest === currentReleaseIdentity.artifactDigest, 'PROJECT_HARNESS_DIGEST_MISMATCH', `Project ${project.id} requires a different Harness artifact.`, { installedArtifactDigest: currentReleaseIdentity.artifactDigest });
-      }
-      for (const required of project.extensions ?? []) {
-        if (strictProjectIdentity) assert(/^[a-f0-9]{64}$/.test(required.digest ?? ''), 'PROJECT_EXTENSION_DIGEST_REQUIRED', `Project ${project.id} does not bind an exact ${required.id} artifact.`);
-        const installed = extensionSet.installed.find(extension => extension.id === required.id);
-        assert(installed, 'PROJECT_EXTENSION_MISSING', `Project ${project.id} requires Extension Pack ${required.id}.`);
-        assert(installed.version === required.version, 'PROJECT_EXTENSION_VERSION_MISMATCH', `Project ${project.id} requires Extension Pack ${required.id}@${required.version}.`, { installedVersion: installed.version });
-        if (required.digest) assert(installed.digest === required.digest, 'PROJECT_EXTENSION_DIGEST_MISMATCH', `Project ${project.id} requires a different ${required.id} artifact.`, { expectedDigest: required.digest, installedDigest: installed.digest ?? null });
-      }
-      assert(profileRegistry.get(input.profileId), 'PROFILE_NOT_INSTALLED', `Profile is not installed: ${input.profileId}`);
-      assert(project.profiles.includes(input.profileId), 'PROJECT_PROFILE_DENIED', `Project ${project.id} does not allow Profile ${input.profileId}.`);
-      const requiredFinalGates = (project.gateRecipes ?? []).filter(recipe => recipe.scope === 'final' && recipe.required !== false).map(recipe => recipe.id);
-      const profileConfig = {
-        ...(project.policy?.profileConfigs?.[input.profileId] ?? {}),
-        ...(input.profileConfig ?? {}),
-        ...(input.profileConfig?.requiredFinalGates === undefined ? { requiredFinalGates } : {}),
-      };
-      const snapshot = !input.sourceDigest || input.completionCarryover
-        ? await captureWorkspace(workspace.root, { excluded: project.workspace.excluded ?? [] }) : null;
-      const runSourceDigest = input.sourceDigest ?? snapshot.digest;
-      if (input.completionCarryover) assert(snapshot.digest === runSourceDigest,
-        'CARRYOVER_WORKSPACE_SOURCE_STALE', 'Workspace changed since the replacement carry-over Plan was captured.');
-      let approvedPlan = null;
-      let carryoverPrior = null;
-      if (input.metadata?.commandIntent?.action === 'implement' && input.features.some(feature => feature.metadata?.stage === 'implementation') && !input.features.some(feature => feature.metadata?.stage === 'plan-review')) {
-        const target = input.metadata?.commandIntent?.target;
-        const workflowId = input.metadata?.workflow?.id;
-        const candidates = await readImplementationApprovalCandidates(authorityStore, project.id, { target, workflowId });
-        const planKey = candidates.find(run => run.logicalTaskKey)?.logicalTaskKey;
-        const activePlanLineage = planKey ? await lineageStore.read(project.id, planKey) : null;
-        const selected = activePlanLineage ? candidates.find(run => run.runId === activePlanLineage.activeRunId)
-          : candidates.find(run => !run.logicalTaskKey && run.status === 'closed');
-        assert(selected?.status === 'closed', 'IMPLEMENTATION_PLAN_CURRENT_REVISION_REQUIRED', 'Implementation requires the active plan revision to be closed and approved.');
-        const latest = await readVerifiedRunRecord(authorityStore, project.id, selected.runId);
-        assert(latest.authorityDigest === selected.authorityDigest, 'AUTHORITY_HISTORY_CHANGED', 'The approved plan changed while loading its Authority.');
-        assert(planApprovalSatisfied(latest), 'IMPLEMENTATION_PLAN_USER_APPROVAL_REQUIRED', 'Implementation requires a current, user-approved Markdown plan for this project, target, workflow, and source.');
-        const artifact = await ensurePlanApprovalArtifact(authorityStore.root, latest);
-        let sourceCompatibility = null;
-        if (latest.sourceDigest !== runSourceDigest) {
-          const current = snapshot ?? await captureWorkspace(workspace.root, { excluded: project.workspace.excluded ?? [] });
-          assert(current.digest === runSourceDigest, 'IMPLEMENTATION_PLAN_SOURCE_MISMATCH', 'Implementation source digest does not match the current project workspace.');
-          const sourceRef = latest.dispatches.findLast(dispatch => dispatch.sourceDigest === latest.sourceDigest && dispatch.sourceSnapshotRef)?.sourceSnapshotRef;
-          assert(sourceRef, 'IMPLEMENTATION_PLAN_SOURCE_EVIDENCE_REQUIRED', 'Approved plan has no source snapshot evidence for drift assessment.');
-          const evidence = await evidenceStore.read(sourceRef);
-          assert(evidence.metadata.projectId === project.id && evidence.metadata.runId === latest.runId, 'IMPLEMENTATION_PLAN_SOURCE_EVIDENCE_MISMATCH', 'Plan source evidence belongs to another Run.');
-          const assessment = assessPlanSourceCompatibility({ planRun: latest, baselineSnapshot: JSON.parse(evidence.bytes.toString('utf8')), currentSnapshot: current, excluded: project.workspace.excluded ?? [] });
-          const reviewedDecision = matchingPlanSourceCompatibilityDecision(latest, assessment);
-          if (reviewedDecision) {
-            sourceCompatibility = { mode: 'reviewed-decision', decisionId: reviewedDecision.id, changedFilesDigest: assessment.changedFilesDigest };
-          } else {
-            sourceCompatibility = assessPlanArchiveSourceCompatibility({ project, planRun: latest, assessment, currentSnapshot: current });
-            if (!sourceCompatibility) {
-              const priorRuns = await readImplementationApprovalHistory(authorityStore, latest, artifact);
-              sourceCompatibility = assessVerifiedImplementationContinuation({ planRun: latest, planArtifact: artifact,
-                priorRuns, currentSourceDigest: runSourceDigest, workspaceRoot: workspace.root,
-                implementationFeatures: input.features, projectFilePolicy: project.policy?.projectFilePolicy })
-                ?? await assessRecoveredImplementationContinuation({ planRun: latest, planArtifact: artifact,
-                  priorRuns, currentSnapshot: current, workspaceRoot: workspace.root,
-                  implementationFeatures: input.features, projectFilePolicy: project.policy?.projectFilePolicy,
-                  evidenceStore, controlRoot, dataRoot: globalDataRoot })
-                ?? assessAutomaticPlanSourceCompatibility({ planRun: latest, assessment,
-                  implementationFeatures: input.features, policyPaths: project.policy?.planSourceAutoCompatiblePaths ?? [] });
-            }
-            assert(sourceCompatibility, 'IMPLEMENTATION_PLAN_SOURCE_MISMATCH', 'Approved plan source changed outside the configured automatic compatibility paths or approved implementation scope.', { changedFiles: assessment.changedFiles });
-          }
-        }
-        const typedPlan = reviewedPlanProposal(latest);
-        assert(typedPlan?.proposedFeatures?.some(feature => feature.projectId === project.id && feature.disposition === 'project-owned'),
-          'IMPLEMENTATION_TYPED_PLAN_REQUIRED', 'Approved implementation plan has no project-owned Feature proposal.');
-        const approvalDecision = latest.decisions.find(decision => decision.id === 'implementation-plan-approved'
-          && decision.decision === 'approved' && decision.planDigest === artifact.planDigest
-          && decision.artifactDigest === artifact.artifactDigest);
-        const amendmentBaseline = typedPlan.amendment ? await verifyAmendmentBaselines({ planRun: latest, typedPlan,
-          snapshot: input.completionCarryover ? await readCarryoverApprovalSnapshot({ input,
-            prior: carryoverPrior = await authorityStore.read(project.id, input.completionCarryover.priorRunId),
-            currentSnapshot: snapshot, authorityStore, evidenceStore })
-            : snapshot ?? await captureWorkspace(workspace.root, { excluded: project.workspace.excluded ?? [] }),
-          authorityStore, evidenceStore, archivePath: project.policy?.planArchiveRoot
-            ? `${project.policy.planArchiveRoot}/v${target.slice(1).split('.')[0]}/${target.toLowerCase()}-execution-plan-review.md` : null,
-          archiveDigest: artifact.artifactDigest }) : null;
-        approvedPlan = { projectId: latest.projectId, runId: latest.runId, planDigest: artifact.planDigest, artifactDigest: artifact.artifactDigest, sourceDigest: runSourceDigest, originalSourceDigest: latest.sourceDigest, typedPlan: structuredClone(typedPlan), approvalDecision: structuredClone(approvalDecision), ...(sourceCompatibility ? { sourceCompatibility } : {}), ...(amendmentBaseline ? { amendmentBaseline } : {}) };
-      }
-      if (input.completionCarryover) approvedPlan = resolveCarryoverApproval({ input, currentApproval: approvedPlan,
-        prior: carryoverPrior ?? await authorityStore.read(project.id, input.completionCarryover.priorRunId) });
-      const pluginSet = pluginHost.snapshot();
-      const installedCompositionDigest = digestJson({ plugins: pluginSet.manifests, extensions: extensionSet.installed });
-      const policyDigest = input.policyDigest ?? digestJson({ profiles: project.profiles, extensions: project.extensions ?? [], ...(project.workflows ? { workflows: project.workflows } : {}), policy: project.policy ?? {}, gateRecipes: project.gateRecipes ?? [], artifactProviders: project.artifactProviders ?? [] });
-      const commandIntent = input.metadata?.commandIntent ?? null;
-      const commandAction = commandIntent?.action;
-      const executionPolicy = resolveLifecycleExecutionPolicy({ project, action: commandAction, workflowId: commandIntent?.workflowId });
-      if (input.metadata?.lifecycleExecution) {
-        assert(input.metadata.lifecycleExecution.runtimePluginId === executionPolicy.runtimePluginId && input.metadata.lifecycleExecution.agentExecutionMode === executionPolicy.mode, 'RUN_EXECUTION_POLICY_MISMATCH', 'Run execution metadata does not match the current Project action execution policy.');
-      }
-      const executionConstraintDigest = input.metadata?.lifecycleExecution?.executionConstraintDigest ?? input.executionConstraintDigest ?? executionConstraints.constraintDigest;
-      assert(executionConstraintDigest === executionConstraints.constraintDigest, 'EXECUTION_CONSTRAINT_STALE', 'Run creation uses stale or mismatched trusted execution constraints.');
-      const authorizationSourceDigest = input.metadata?.lifecycleExecution?.authorizationSourceDigest ?? input.sourceDigest ?? snapshot.digest;
-      let executionGrant = input.metadata?.lifecycleExecution?.executionGrant ?? input.executionGrant ?? null;
-      const lifecycleExecution = { runtimePluginId: executionPolicy.runtimePluginId, agentExecutionMode: executionPolicy.mode, executionConstraintDigest, executionGrant, authorizationSourceDigest, harnessArtifactDigest: input.metadata?.lifecycleExecution?.harnessArtifactDigest ?? currentReleaseIdentity.artifactDigest, extensionDigest: input.metadata?.lifecycleExecution?.extensionDigest ?? null };
-      if (executionPolicy.mode === 'headless') {
-        const runtimeManifest = pluginHost.get(executionPolicy.runtimePluginId, 'agent-runtime').manifest;
-        const context = grantContextFor({ project, intent: commandIntent, runId: input.runId, runtimePluginId: executionPolicy.runtimePluginId, runtimeVersion: runtimeManifest.version, executionWorkspaceRoot: workspace.root, sourceDigest: authorizationSourceDigest, harnessArtifactDigest: lifecycleExecution.harnessArtifactDigest, extensionDigest: lifecycleExecution.extensionDigest, constraintDigest: executionConstraintDigest });
-        if (executionGrant === null && input.executionAuthorizationEvidence !== undefined && isExecutionAuthorizationAdapter(trustedExecutionAuthorizationAdapter)) {
-          executionGrant = await issueHeadlessExecutionGrant({ adapter: trustedExecutionAuthorizationAdapter, context, evidence: input.executionAuthorizationEvidence });
-          lifecycleExecution.executionGrant = executionGrant;
-        }
-        await verifyHeadlessExecutionGrant({ adapter: trustedExecutionAuthorizationAdapter, grant: executionGrant, context, manifest: runtimeManifest, now: kernel.now });
-      }
-      const implementationFeature = input.features.find(feature => feature.metadata?.stage === 'implementation');
-      const features = approvedPlan && implementationFeature?.task && implementationFeature.metadata?.workflow?.nodeId === 'implement'
-        ? expandApprovedImplementation({ features: input.features, typedPlan: approvedPlan.typedPlan, projectId: project.id, approvalBinding: approvedPlan })
-        : approvedPlan ? input.features.map(feature => feature.metadata?.stage === 'implementation'
-          ? { ...feature, attemptLimit: Math.max(feature.attemptLimit ?? 3, 21),
-            metadata: { ...feature.metadata, approvedDeliveryPlan: structuredClone(approvedPlan.typedPlan), implementationProgressRetries: 20 } }
-          : feature) : input.features;
-      let attemptCarryover = null;
-      const recovery = input.metadata?.commandIntent?.planRevision?.recoveryDraft;
-      if (['interrupted-amendment-planning/1', 'interrupted-leased-amendment-planning/1'].includes(recovery?.kind)) {
-        const prior = await authorityStore.read(project.id, recovery.retiredRunId);
-        const leased = recovery.kind === 'interrupted-leased-amendment-planning/1';
-        const draft = leased ? interruptedLeasedAmendmentDraft(prior) : recoverableAmendmentPlanningDraft(prior);
-        assert(draft && prior.status === 'superseded' && prior.metadata.supersededByRunId === input.runId
-          && prior.metadata.supersedePlanDigest === input.metadata.lifecyclePlanDigest
-          && prior.metadata.supersededReason.endsWith(`:${recovery.patchReceiptDigest}`)
-          && recovery.sourceDigest === runSourceDigest && (leased
-            ? prior.sourceDigest === recovery.inputSourceDigest && draft.transport.dispatchId === recovery.dispatchId
-              && draft.transport.sourceSnapshotRef === recovery.sourceSnapshotRef
-            : prior.sourceDigest === runSourceDigest && draft.latest.submissionId === recovery.submissionId
-              && draft.latest.submissionDigest === recovery.submissionDigest
-              && draft.diagnostic?.submissionId === recovery.diagnosticSubmissionId
-              && draft.diagnostic?.submissionDigest === recovery.diagnosticSubmissionDigest),
-        'DEVELOPMENT_AMENDMENT_PLANNING_HISTORY_STALE', 'Partial planning history must come from the exact retired Run and sealed replacement.');
-        // A settled review revision has no local attempts or interventions.
-        // Its generated round root is not part of the replacement's base graph.
-        if (!draft.priorReview) attemptCarryover = { logicalRoots: [draft.planner.logicalRoot],
-          sources: [{ runId: prior.runId, authorityDigest: prior.authorityDigest }] };
-      } else if (approvedPlan?.amendmentBaseline && !input.completionCarryover) {
-        const inherited = features.filter(feature => Object.keys(feature.metadata?.amendmentProgressBaseline?.attempts ?? {}).length);
-        const sourceIds = [...new Set(inherited.map(feature => feature.metadata.amendmentProgressBaseline.runId))];
-        if (sourceIds.length) attemptCarryover = { logicalRoots: [...new Set(inherited.map(feature => feature.logicalRoot))],
-          sources: await Promise.all(sourceIds.map(async runId => {
-            const prior = await authorityStore.read(project.id, runId);
-            return { runId, authorityDigest: prior.authorityDigest };
-          })) };
-      }
-      const projectFilePolicy = validateProjectFilePolicy(project.policy?.projectFilePolicy);
-      return kernel.startRun({ ...input, ...(attemptCarryover ? { attemptCarryover } : {}), features, profileConfig, policyDigest, sourceDigest: runSourceDigest, pluginSetDigest: input.pluginSetDigest ?? installedCompositionDigest, metadata: { ...input.metadata, lifecycleUserCommandId:userCommand.commandId, lifecycleUserReference:userCommand.reference, projectFilePolicy, continuousExecution: project.policy?.continuousExecution ?? null, approvedPlan, ...(approvedPlan ? { attemptAccounting: 'separate-progress-v1' } : {}), ...(lifecycleExecution ? { lifecycleExecution } : {}), workspace: structuredClone(workspace), gateRecipes: structuredClone(project.gateRecipes ?? []), projectDescriptorDigest: project.descriptorDigest, extensionSetDigest: extensionSet.digest } }, command);
+      const prepared = await prepareRunInput(input);
+      prepared.metadata = { ...prepared.metadata, lifecycleUserCommandId: userCommand.commandId, lifecycleUserReference: userCommand.reference };
+      return kernel.startRun(prepared, command);
     },
 
     async scheduleInterruptionReview(projectId, runId, featureId, commandId) {
@@ -1062,13 +1205,20 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       const state = await authorityStore.read(projectId, runId);
       const feature = state.features.find(item => item.id === featureId);
       const project = await projectRegistry.get(projectId);
-      return applyInterruptionReview({ state, feature, project, kernel, evidenceStore, commandId });
+      return applyInterruptionReview({ state, feature, project, kernel, evidenceStore, authorityStore, commandId });
     },
 
     async repairVerificationInputBlocker(projectId, runId, featureId, commandId) {
       const state = await authorityStore.read(projectId, runId);
       const project = await projectRegistry.get(projectId);
       return applyVerificationInputRepair({ state, featureId, project, kernel, evidenceStore, commandId });
+    },
+
+    async retryHistoricalSealBlocker(projectId, runId, featureId, commandId) {
+      const state = await authorityStore.read(projectId, runId);
+      await commandBoundary.assertState(state);
+      const project = await projectRegistry.get(projectId);
+      return applyHistoricalSealRetry({ state, featureId, project, kernel, evidenceStore, authorityStore, lineageStore, commandId });
     },
 
     async dispatch(projectId, runId, input, command) {
@@ -1078,74 +1228,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       if (state.metadata?.logicalTaskKey) await lineageStore.assertActive(projectId, state.metadata.logicalTaskKey, runId);
       assert(state.revision === command.expectedRevision, 'REVISION_CONFLICT', 'Authority revision changed before scheduling.', { expected: command.expectedRevision, actual: state.revision });
       const project = await projectRegistry.get(projectId);
-      const workspaceRoot = state.metadata?.workspace?.root ?? project.workspace.root;
-      const action = state.metadata?.commandIntent?.action;
-      const selectedPolicy = resolveLifecycleExecutionPolicy({ project, action, workflowId: state.metadata?.workflow?.id });
-      const runtimePluginId = input.runtimePluginId ?? state.metadata?.lifecycleExecution?.runtimePluginId ?? selectedPolicy.runtimePluginId;
-      await assertWorkspaceRunAccess(state, runtimePluginId);
-      assert(runtimePluginId, 'DEFAULT_RUNTIME_REQUIRED', `Project ${projectId} requires an explicit default Runtime.`);
-      let runtimeManifest = null;
-      let runtimePolicy = null;
-      if (runtimePluginId) {
-        assert((project.policy?.runtimePlugins ?? [runtimePluginId]).includes(runtimePluginId), 'PROJECT_RUNTIME_DENIED', `Runtime ${runtimePluginId} is not allowed by Project ${projectId}.`);
-        runtimeManifest = pluginHost.get(runtimePluginId, 'agent-runtime').manifest;
-        runtimePolicy = assertAgentRuntimeCompatible({ project, manifest: runtimeManifest, action, workflowId: state.metadata?.workflow?.id, runtimePluginId, agentExecutionMode: state.metadata?.lifecycleExecution?.agentExecutionMode ?? selectedPolicy.mode });
-        if (runtimePolicy.mode === 'headless') await verifyRunExecutionAuthorization({ project, state, manifest: runtimeManifest });
-      }
-      const promptCodecPluginId = project.policy?.promptCodecPlugin ?? null;
-      assert(promptCodecPluginId, 'PROJECT_PROMPT_CODEC_REQUIRED', `Project ${projectId} requires an explicit Prompt Codec.`);
-      assert(input.promptCodecPluginId === undefined || input.promptCodecPluginId === promptCodecPluginId, 'PROJECT_PROMPT_CODEC_OVERRIDE_DENIED', 'Dispatch cannot override the Prompt Codec pinned by the Project Descriptor.');
-      const promptCodecManifest = pluginHost.get(promptCodecPluginId, 'codec').manifest;
-      assert(promptCodecManifest.capabilities.includes('agent-prompt'), 'AGENT_PROMPT_CODEC_REQUIRED', `Codec ${promptCodecPluginId} does not provide agent-prompt capability.`);
-      const promptBinding = { pluginId: promptCodecManifest.id, pluginVersion: promptCodecManifest.version, contractVersion: AGENT_PROMPT_CONTRACT_VERSION };
-      const configuredLimit = resolveConcurrencyLimit(project.policy?.maxConcurrency, project.policy?.maxConcurrency === AUTO_CONCURRENCY ? AUTO_CONCURRENCY_LIMIT : 1);
-      const requestedLimit = resolveConcurrencyLimit(input.maxConcurrency, configuredLimit);
-      const schedulingLimit = runtimeManifest?.capabilities.includes('workspace-shared') ? 1 : requestedLimit;
-      const snapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded ?? [] });
-      assert(snapshot.digest === state.sourceDigest, 'WORKSPACE_SOURCE_DRIFT', 'Workspace changed outside a committed Feature result.', { authoritySourceDigest: state.sourceDigest, workspaceSourceDigest: snapshot.digest });
-      const snapshotEvidence = await evidenceStore.put(snapshot, { mediaType: 'application/json', projectId, ...(state.metadata?.workspaceRef ? { workspaceRef: state.metadata.workspaceRef } : {}), runId, epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest, artifactDigest: state.artifactDigest, policyDigest: state.policyDigest, pluginSetDigest: state.pluginSetDigest, labels: ['workspace-snapshot'] });
-      const visibleHeartbeatTimeoutMs = Number(project.policy?.visibleHeartbeatTimeoutMs ?? 120000);
-      if (runtimePolicy.mode === 'conversation-visible') assert(Number.isFinite(visibleHeartbeatTimeoutMs) && visibleHeartbeatTimeoutMs > 0, 'VISIBLE_AGENT_HEARTBEAT_TIMEOUT_INVALID', 'Visible Agent heartbeat timeout must be a positive number of milliseconds.');
-      const scheduledInput = { ...input, maxConcurrency: schedulingLimit, runtimePluginId, runtimeRequirements: { mode: runtimePolicy.mode, userVisible: runtimePolicy.userVisible, hostOrchestrated: runtimePolicy.hostOrchestrated, ...(runtimePolicy.mode === 'conversation-visible' ? { heartbeatTimeoutMs: visibleHeartbeatTimeoutMs } : {}) }, sourceSnapshotRef: snapshotEvidence.ref };
-      if (input.candidateFeatureIds) {
-        const executionByFeatureId = Object.fromEntries(await Promise.all(input.candidateFeatureIds.map(async featureId => {
-          const feature = state.features.find(item => item.id === featureId);
-          assert(feature, 'FEATURE_NOT_FOUND', `Unknown candidate Feature: ${featureId}`);
-          const requiredEvidenceInputs = await prepareImplementationEvidenceInputs({ state, feature, authorityStore, evidenceStore, sourceSnapshot: snapshot });
-          const continuation = await buildImplementationContinuation(state, feature, workspaceRoot, { excluded: project.workspace.excluded ?? [], requiredEvidenceInputs });
-          const diagnosticContext=await prepareDiagnosticContext({state,feature,snapshot,evidenceStore});
-          return [featureId, { ...(continuation ? { implementationContinuation: continuation } : {}),...(diagnosticContext?{diagnosticContext}:{}), prompt: structuredClone(promptBinding), result: createDispatchResultContract(feature, { conversationVisible: runtimePolicy.mode === 'conversation-visible' }), runtime: { mode: runtimePolicy.mode, userVisible: runtimePolicy.userVisible, hostOrchestrated: runtimePolicy.hostOrchestrated, ...(runtimeManifest.capabilities.includes('typed-output-envelope-v1') ? { resultDialect: 'typed-output-envelope-v1' } : {}) } }];
-        })));
-        return kernel.schedule(projectId, runId, { ...scheduledInput, executionByFeatureId }, command);
-      }
-      const activeFeatureIds = [...new Set([...state.leases.filter(lease => ['requested', 'active'].includes(lease.status)).map(lease => lease.featureId), ...state.dispatches.filter(dispatch => ['requested', 'assigned'].includes(dispatch.status)).map(dispatch => dispatch.featureId)])];
-      const featureGateIds = new Set((state.metadata?.gateRecipes ?? []).filter(recipe => recipe.scope === 'feature').map(recipe => recipe.id));
-      const deniedFeatureIds = state.features.filter(feature => feature.dependsOn.some(id => {
-        const dependency = state.features.find(item => item.id === id);
-        return dependency?.gatePlan.some(gateId => featureGateIds.has(gateId) && !state.gates.some(gate => gate.id === gateId && gate.scope === 'feature' && gate.featureId === id && gate.status === 'passed' && gate.sourceDigest === state.sourceDigest));
-      })).map(feature => feature.id);
-      const strategy = await pluginHost.invoke(input.schedulerPluginId ?? manifests.scheduler.id, 'select', { revision: state.revision, features: state.features, activeFeatureIds, limit: schedulingLimit, deniedFeatureIds });
-      const executionByFeatureId = {};
-      const modelRouterPluginId = input.modelRouterPluginId ?? project.policy?.modelRouterPlugin ?? null;
-      const toolBrokerPluginId = input.toolBrokerPluginId ?? project.policy?.toolBrokerPlugin ?? null;
-      if (toolBrokerPluginId) pluginHost.get(toolBrokerPluginId, 'tool-broker');
-      for (const featureId of strategy.payload.featureIds) {
-        const feature = state.features.find(item => item.id === featureId);
-        const execution = { prompt: structuredClone(promptBinding), result: createDispatchResultContract(feature, { conversationVisible: runtimePolicy.mode === 'conversation-visible' }), ...(runtimePolicy ? { runtime: { mode: runtimePolicy.mode, userVisible: runtimePolicy.userVisible, hostOrchestrated: runtimePolicy.hostOrchestrated, ...(runtimeManifest.capabilities.includes('typed-output-envelope-v1') ? { resultDialect: 'typed-output-envelope-v1' } : {}) } } : {}) };
-        const requiredEvidenceInputs = await prepareImplementationEvidenceInputs({ state, feature, authorityStore, evidenceStore, sourceSnapshot: snapshot });
-        const continuation = await buildImplementationContinuation(state, feature, workspaceRoot, { excluded: project.workspace.excluded ?? [], requiredEvidenceInputs });
-        if (continuation) execution.implementationContinuation = continuation;
-        const diagnosticContext=await prepareDiagnosticContext({state,feature,snapshot,evidenceStore});
-        if(diagnosticContext)execution.diagnosticContext=diagnosticContext;
-        if (modelRouterPluginId) {
-          const request = { featureId, role: feature.ownerRole, capabilities: feature.metadata.requiredCapabilities ?? [], risk: Number(feature.metadata.risk ?? 0) };
-          const route = await pluginHost.invoke(modelRouterPluginId, 'route', { ...request, requestDigest: digestJson(request) });
-          execution.modelRoute = { pluginId: route.pluginId, pluginVersion: route.pluginVersion, ...structuredClone(route.payload) };
-        }
-        if (toolBrokerPluginId) execution.toolBroker = { pluginId: toolBrokerPluginId };
-        executionByFeatureId[featureId] = execution;
-      }
-      return kernel.schedule(projectId, runId, { ...scheduledInput, candidateFeatureIds: strategy.payload.featureIds, executionByFeatureId, schedulerReceipt: { pluginId: strategy.pluginId, pluginVersion: strategy.pluginVersion } }, command);
+      return kernel.schedule(projectId, runId, await prepareDispatchInput(state, project, input), command);
     },
 
     async spawnDispatch(projectId, runId, dispatchId, runtimePluginId, commandId) {
@@ -1320,12 +1403,26 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         assert(Array.isArray(runtimeEvidence?.verificationReceipts) && runtimeEvidence.verificationReceipts.length > 0, 'REPAIR_VERIFICATION_RECEIPT_REQUIRED', 'A completed repair requires at least one host-preserved verification Receipt.');
       }
       await ensureFreshResultLease();
+      if (executionAccessOf(dispatch.featureSnapshot)) {
+        // Verification starts only after every co-scheduled source writer is
+        // observably terminal. Never trust a caller's quiescence assertion.
+        const peers = state.leases.filter(row => row.status === 'active' && row.dispatchId !== dispatchId
+          && state.dispatches.some(other => other.dispatchId === row.dispatchId
+            && other.execution?.accessGroup === dispatch.execution.accessGroup
+            && other.sourceSnapshotRef === dispatch.sourceSnapshotRef && other.sourceDigest === dispatch.sourceDigest));
+        for (const peer of peers) {
+          state = (await api.recordHeartbeat(projectId, runId, { leaseId: peer.leaseId, dispatchId: peer.dispatchId,
+            agentId: peer.agentId, progress: 'parallel-result-barrier', requireTerminal: true },
+          { expectedRevision: state.revision, commandId: `${commandId}.peer-terminal.${peer.dispatchId}.${state.revision}` })).state;
+        }
+      }
       const sourceSnapshotEvidence = await evidenceStore.read(dispatch.sourceSnapshotRef);
       const sourceSnapshot = JSON.parse(sourceSnapshotEvidence.bytes.toString('utf8'));
       const resultingSnapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded ?? [] });
       const cumulativeChangedFiles = diffWorkspaceSnapshots(sourceSnapshot, resultingSnapshot);
       const interveningFiles = new Set(state.submissions.filter(submission => submission.inputSourceDigest === dispatch.sourceDigest && !submission.supersededAt).flatMap(submission => submission.changedFiles ?? []));
-      const actualChangedFiles = cumulativeChangedFiles.filter(path => !interveningFiles.has(path));
+      const attributed = attributeExecutionChanges({ state, dispatch, changedPaths: cumulativeChangedFiles });
+      const actualChangedFiles = attributed ?? cumulativeChangedFiles.filter(path => !interveningFiles.has(path));
       if (state.metadata?.projectFilePolicy) for (const path of actualChangedFiles) {
         assertFeatureFileAccess({ feature, policy: state.metadata.projectFilePolicy, path, workspaceRoot });
       }
@@ -1431,8 +1528,9 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         binding:registrationBinding({state,dispatch,feature,result,commandId})});
       const saved=await registration.value('verified');if(!saved)return null;
       const project=await projectRegistry.get(projectId);
-      if((await captureWorkspace(state.metadata?.workspace?.root??project.workspace.root,{excluded:project.workspace.excluded??[]})).digest!==saved.resultingSourceDigest)return null;
-      await readVerifiedRegistration({registration,resultingSourceDigest:saved.resultingSourceDigest,evidenceStore});
+      const workspaceRoot = state.metadata?.workspace?.root ?? project.workspace.root;
+      if((await captureWorkspace(workspaceRoot,{excluded:project.workspace.excluded??[]})).digest!==saved.resultingSourceDigest)return null;
+      await readVerifiedRegistration({registration,resultingSourceDigest:saved.resultingSourceDigest,evidenceStore,workspaceRoot});
       return registration.reserveRecovery(error,state.metadata?.continuousExecution?.recovery?.sameStrategyFailures??2);
     },
 

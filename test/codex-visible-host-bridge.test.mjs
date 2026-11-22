@@ -128,6 +128,26 @@ test('Codex collaboration adapter binds the real native envelope, canonical task
   assert.deepEqual(Object.keys(fixture.requests.find(request => request.operation === 'spawn')).slice(0, 4), ['protocolVersion', 'kind', 'tool', 'arguments']);
 });
 
+test('source-link waiting observes the exact Agent without depending on a native wait reply', async t => {
+  const fixture = await setup(t);
+  const host = fixture.create('rollout-poll-fixture', { observeAfterLocalWait: true });
+  const spawned = await host.adapter.spawn(spawnInput);
+  const runtimeReceipt = { visibility: spawned.visibility, hostSpawnReceipt: spawned.receipt };
+  await host.adapter.confirm({ ...spawnInput, agentId: spawned.agentId, runtimeReceipt });
+  const input = { agentId: spawned.agentId, dispatchId: spawnInput.dispatchId, runtimeReceipt };
+  assert.equal((await host.adapter.wait(input)).status, 'running');
+  fixture.tasks.set(spawned.agentId, { completed: JSON.stringify(businessResult) });
+  const terminal = await host.adapter.wait(input);
+  const observation = fixture.requests.at(-1);
+  assert.equal(terminal.status, 'completed');
+  assert.equal(observation.tool, 'collaboration.list_agents');
+  assert.equal(observation.binding.dispatchId, spawnInput.dispatchId);
+  assert.equal(terminal.receipt.inspectRequestDigest, observation.requestDigest);
+  assert.equal(fixture.requests.some(request => request.tool === 'collaboration.wait_agent'), false);
+  assert.deepEqual((await host.adapter.result(input)).result, businessResult);
+  assert.equal((await host.journal.read(spawned.receipt.effectId)).state, 'settled');
+});
+
 test('native failed, interrupted, blocked, and output-less completed states become committable terminal results', async t => {
   for (const [nativeStatus, expected] of [
     [{ failed: 'provider failed the child task' }, { status: 'failed', failureClass: 'runtime-provider', code: 'CODEX_COLLABORATION_AGENT_FAILED' }],

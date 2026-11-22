@@ -9,6 +9,7 @@ import { hookResponse, loadBindings, parsePseudoCommand } from './pseudo-command
 import { decodeVisibleLifecycleIntent } from '../lib/visible-lifecycle-intent.mjs';
 import { storeVisibleLifecycleIntentReference } from '../lib/visible-lifecycle-intent-reference.mjs';
 import { selectLocalSourceBindingsDir } from './local-source-route.mjs';
+import { checkVisibleCoordinationStop, trackVisibleTurn } from '../lib/visible-coordination-monitor.mjs';
 
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const samePath = (left, right) => process.platform === 'win32' ? resolve(left).toLowerCase() === resolve(right).toLowerCase() : resolve(left) === resolve(right);
@@ -98,11 +99,14 @@ export const renderLocalSourceHooks = async ({ bindingsDir } = {}) => {
   const handler = { type: 'command', command, ...(process.platform === 'win32' ? { commandWindows: `& ${command}` } : {}), timeout: 120, additionalContextLimit: 8000 };
   return { description: 'Agent Harness source-link local command router.', hooks: {
     UserPromptSubmit: [{ hooks: [handler] }],
+    Stop: [{ hooks: [{ ...handler, timeout: 5 }] }],
   } };
 };
 
 export const handleLocalSourceHook = async (event, { bindingsDir } = {}) => {
+  if (event?.hook_event_name === 'Stop') return checkVisibleCoordinationStop({ event, bindingsDir, controlRoot: sourceRoot });
   if (event?.hook_event_name === 'UserPromptSubmit') {
+    const defaultBindingsDir = bindingsDir;
     const submitted = typeof event.prompt === 'string' ? event.prompt.trim() : '';
     if (!/^h:local(?:\s|$)/.test(submitted)) return {};
     const match = submitted.match(/^h:local[ \t]+(.+)$/);
@@ -134,7 +138,9 @@ export const handleLocalSourceHook = async (event, { bindingsDir } = {}) => {
       const prefix = context.slice(0, context.lastIndexOf(marker) + marker.length);
       const resolved = JSON.parse(context.slice(prefix.length));
       try {
+        const intent = decodeVisibleLifecycleIntent(resolved.coordinationIntent);
         resolved.coordinationIntent = await storeVisibleLifecycleIntentReference({ encodedIntent: resolved.coordinationIntent, dataRoot: bindings.harness.dataRoot });
+        await trackVisibleTurn({ event, bindingsDir: defaultBindingsDir, intent });
       } catch (error) { return blockLocalCommand(error?.code ?? 'LOCAL_SOURCE_COMMAND_INTENT_REFERENCE_FAILED', '无法保存已验证的短意图引用。'); }
       response.hookSpecificOutput.additionalContext = `${prefix}${JSON.stringify(resolved)}`;
     }
@@ -146,7 +152,7 @@ export const handleLocalSourceHook = async (event, { bindingsDir } = {}) => {
     await capturePostToolUse(event, { ...bindingOptions, bindings });
     return {};
   }
-  fail('LOCAL_SOURCE_HOOK_EVENT_UNSUPPORTED', 'Local source Hook accepts only UserPromptSubmit or PostToolUse.');
+  fail('LOCAL_SOURCE_HOOK_EVENT_UNSUPPORTED', 'Local source Hook accepts only UserPromptSubmit, PostToolUse or Stop.');
 };
 
 const main = async () => {

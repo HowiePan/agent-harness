@@ -77,6 +77,14 @@ test('development Run recovery requires terminal, identity-bound Host effects fo
     error => error.code === 'DEVELOPMENT_RUN_HOST_EFFECT_UNSETTLED');
   assert.throws(() => assertDevelopmentRunRecoveryEffects(state, [{ ...fenced, outcome: { ...fenced.outcome, reason: 'preflight-reconciliation' } }]),
     error => error.code === 'DEVELOPMENT_RUN_HOST_EFFECT_UNSETTLED');
+  const historical = { ...state, epoch: 1, generation: 3, leases: [{ ...state.leases[0],
+    status: 'superseded', epoch: 1, generation: 1 }], events: [{ type: 'run.recovered', mode: 'ordinary-resume',
+    epoch: 1, generation: 2, previous: { epoch: 1, generation: 1 } }] };
+  const historicalFence = { ...fenced, outcome: { ...fenced.outcome, reason: 'preflight-reconciliation' } };
+  assert.doesNotThrow(() => assertDevelopmentRunRecoveryEffects(historical, [historicalFence]));
+  historical.events[0].previous.generation = 2;
+  assert.throws(() => assertDevelopmentRunRecoveryEffects(historical, [historicalFence]),
+    error => error.code === 'DEVELOPMENT_RUN_HOST_EFFECT_UNSETTLED');
   assert.throws(() => assertDevelopmentRunRecoveryEffects(state, [{ ...effect, state: 'lease-bound' }]),
     error => error.code === 'DEVELOPMENT_RUN_HOST_EFFECT_UNSETTLED');
   assert.throws(() => assertDevelopmentRunRecoveryEffects(state, [{ ...effect, canonicalAgentName: 'other' }]),
@@ -86,6 +94,20 @@ test('development Run recovery requires terminal, identity-bound Host effects fo
   assert.doesNotThrow(() => assertDevelopmentRunRecoveryEffects({ ...state, leases: [{ ...state.leases[0], status: 'committed' }] }, [effect]));
   assert.throws(() => assertDevelopmentRunRecoveryEffects({ ...state, leases: [] }, [effect]),
     error => error.code === 'DEVELOPMENT_RUN_HOST_LEASE_REQUIRED');
+
+  const requested = { dispatchId: 'unleased', packetDigest: 'new-packet', status: 'requested' };
+  const interrupted = { ...state, dispatches: [...state.dispatches, requested] };
+  const observed = { ...effect, effectId: 'unleased-effect', state: 'agent-observed', outcome: null,
+    binding: { ...effect.binding, dispatchId: requested.dispatchId, packetDigest: requested.packetDigest } };
+  const requireFence = (effects, code = 'DEVELOPMENT_RUN_HOST_EFFECT_PENDING') =>
+    assert.throws(() => assertDevelopmentRunRecoveryEffects(interrupted, [effect, ...effects]), { code });
+  requireFence([observed]);
+  requireFence([{ ...observed, binding: { ...observed.binding, packetDigest: 'different' } }], 'DEVELOPMENT_RUN_HOST_EFFECT_REQUIRED');
+  requireFence([observed, { ...observed, effectId: 'duplicate' }], 'DEVELOPMENT_RUN_HOST_EFFECT_REQUIRED');
+  requireFence([{ ...observed, state: 'contained', outcome: { reason: 'preflight-reconciliation', disposition: 'not-observed' } }]);
+  const contained = { ...observed, state: 'contained', outcome: { ...fenced.outcome, reason: 'development-run-recovery-unleased' } };
+  requireFence([{ ...contained, outcome: { ...contained.outcome, target: 'another-agent' } }]);
+  assert.doesNotThrow(() => assertDevelopmentRunRecoveryEffects(interrupted, [effect, contained]));
 });
 
 test('development Run recovery selects the newly bound Workflow after an H2 graph change', () => {

@@ -4,11 +4,12 @@ import { defineNodeTaskContract } from '../common/task-contract.mjs';
 import { captureWorkspace } from '../common/workspace-snapshot.mjs';
 import { submissionAttempt } from '../kernel/attempt-budget.mjs';
 import { isIntervention } from '../kernel/intervention.mjs';
+import { isDiagnosticFormatFailure, readDiagnosticResultRejection } from '../kernel/diagnostic-result-rejection.mjs';
 import { interventionAllowance } from '../common/interruption-contract.mjs';
 import { continuousPolicy, executionProblemId, executionBudgetBlocked, problemHistory, stagnantExecutionCycles, problemCycle } from '../common/continuous-execution.mjs';
 import { decideInterruption, featureContractDigest, interventionHistory } from './interruption-policy.mjs';
 import { diagnosisSchema, assessDiagnosis } from './interruption-diagnosis.mjs';
-import {inspectDependencyRepair} from '../kernel/dependency-repair.mjs';
+import {inspectDependencyRepair,reserveDependencyRepair} from '../kernel/dependency-repair.mjs';
 import {diagnosticIdentity} from '../common/diagnostic-identity.mjs';
 import {correctionStreak,taskFailureStreak,reviewedStrategyDigest} from '../common/task-repetition.mjs';
 
@@ -29,7 +30,8 @@ export const interruptionContext = (state, feature) => {
     userStopped: state.metadata?.operatorStop?.requested === true,
     recordedPrerequisite:state.decisions.some(d=>d.kind==='execution-intervention-assessment'&&d.featureId===feature.id
       &&d.sourceDigest===state.sourceDigest&&d.sourceSubmissionId===submission?.submissionId&&d.disposition==='blocked'
-      &&!d.assessment.issues.length&&d.assessment.boundaries.some(b=>['external-prerequisite','input-discovery','dependency-repair'].includes(b.classification))),
+      &&!d.assessment.dependencyRepairActionId&&!d.assessment.issues.length
+      &&d.assessment.boundaries.some(b=>['external-prerequisite','input-discovery','dependency-repair'].includes(b.classification))),
     evidenceRefs: submission?.evidenceRefs ?? [] }, history: problemHistory(state,feature) };
 };
 
@@ -69,8 +71,31 @@ export const hasPendingIntervention = state => state.features.some(feature => is
     && state.submissions.findLast(item => item.featureId === feature.metadata.intervention.sourceFeatureId)?.submissionId === feature.metadata.intervention.sourceSubmissionId
     && !settled(state, feature)));
 
+const pendingFormatRejections = state => state.features.flatMap(feature => {
+  if (!isIntervention(feature) || !['blocked', 'failed-budget'].includes(feature.state) || settled(state, feature)) return [];
+  const submission = state.submissions.find(item => item.submissionId === feature.submissionId);
+  if (!isDiagnosticFormatFailure(feature, submission)) return [];
+  const spec = feature.metadata.intervention;
+  const parent = state.features.find(item => item.id === spec.sourceFeatureId);
+  const original = state.submissions.findLast(item => item.featureId === parent?.id && !item.supersededAt);
+  return parent?.state === 'blocked' && original?.submissionId === spec.sourceSubmissionId
+    && featureContractDigest(parent) === spec.contractDigest ? [{ feature, submission }] : [];
+});
+
+export const hasPendingResumableIntervention = async (state, evidenceStore, authorityStore) => {
+  if (hasPendingIntervention(state)) return true;
+  for (const { feature, submission } of pendingFormatRejections(state)) {
+    if (await readDiagnosticResultRejection({ state, feature, submission, evidenceStore, authorityStore })) return true;
+  }
+  return false;
+};
+
+const completedReviews = state => state.features.filter(item => isIntervention(item) && item.state === 'completed').reverse();
+
 export const applyPendingInterruptionReviews = async (api, state, commandId) => {
-  for (const feature of state.features.filter(item => isIntervention(item) && item.state === 'completed')) {
+  const candidates = [...completedReviews(state),
+    ...pendingFormatRejections(state).map(item => item.feature)];
+  for (const feature of candidates) {
     const parentId = feature.metadata.intervention.sourceFeatureId;
     if (settled(state, feature) || state.features.find(item => item.id === parentId)?.state !== 'blocked'
       || state.submissions.findLast(item => item.featureId === parentId)?.submissionId !== feature.metadata.intervention.sourceSubmissionId) continue;
@@ -78,6 +103,16 @@ export const applyPendingInterruptionReviews = async (api, state, commandId) => 
     if (applied) state = applied.state;
   }
   return state;
+};
+
+/** Preparation may project a verified dependency return in an unpersisted Run model. */
+export const preparePendingDependencyRepair = async ({state,project,kernel,evidenceStore,authorityStore}) => {
+  for (const feature of completedReviews(state)) {
+    if (!inspectDependencyRepair(state,feature.id)) continue;
+    const prepared = await applyInterruptionReview({state,feature,project,kernel,evidenceStore,authorityStore,previewDependencyReturn:true});
+    if (prepared) return prepared;
+  }
+  return null;
 };
 
 const dependencySubjects=(state,feature)=>(feature.dependsOn??[]).map(id=>state.features.find(f=>f.id===id)).filter(Boolean)
@@ -102,6 +137,7 @@ const makeReview = (feature, submission, decisionRef, sourceDigest, correction =
       'For each connected remaining work package distinguish existing implementation, remaining development, mandatory verification and unknowns. An unaccepted draft grants no completion credit but may save rewriting. Do not copy the entire original estimate as remaining work.',
       'Use only read-only inspection. Do not build, test, write artifacts or modify source. Reference current source files by project-relative path and their actual SHA-256. Never create placeholder inputs.',
       'evidence contains only bound source inventory members. Put historical logs and excluded artifacts in optional observations; these are current observations, never source identity or acceptance credit. Do not include paths outside this project or linked files.',
+      'Use the 64 lowercase hexadecimal digits produced by the SHA-256 tool for each referenced file. Copy the computed value directly. Leave optional observations out when they add no evidence about the blocker.',
       'unknowns may be empty or typed questions. Use classification in-scope-work or verification-pending only with a concrete action, retained verification and unitsIncluded:true. Missing authorization, contract differences, external prerequisites and unresolved sizing remain blocked. A read-only review need not perform the original future tests.',
       'For a planning subject, distinguish the cost of doing the present planning/reconciliation from the future implementation costs it must estimate. Inspect concrete consumer ownership, compilation closures, shared writers and existing complete batch capacities before declaring that protected contracts must change. Missing analysis is ordinary planning work when that analysis fits the unchanged planning contract; do not require future implementation or tests as proof that planning may proceed.',
       ...(isIncompletePlanning(feature, submission) ? ['If local planning can proceed but a later delivery check needs an unavailable input, report that prerequisite in the outer deliveryPrerequisites with a source-bound evidence path and the same ID as its unavailable input-discovery and external-prerequisite question. Keep the exact missing input and next action in contractReview.escalation, and identify the feasible remaining planning strategy. An input required to complete the current plan still blocks planning.'] : []),
@@ -112,7 +148,7 @@ const makeReview = (feature, submission, decisionRef, sourceDigest, correction =
       'A missing catalog format alone is not proof that historical materials are unavailable. When concrete source-bound candidates exist and evaluating provenance, independent expectations, obligation mapping and truthful registration fits the original batch, propose kind input-admission. Include admission:{candidates:[{path,sha256}],work,verification}, project-owned paths, and the entire preparation cost in remainingWork with linked unitsIncluded:true questions. This schedules original-owner implementation work, grants no input certification or acceptance credit, and permits no fabricated history, new historical producer, download, external writes or waiver. If materials are truly absent or applicability cannot be established, preserve the precise prerequisite. Never label candidate scripts as found inputs or an alternate-schema inventory as verification-input-catalog/1.',
       'A changed estimate alone is not a contract change. If remaining work fits the original capacity, recommend continuation. If it cannot, identify the exact smallest contract difference and evidence. Do not approve any change.',
       `Bind the output to sourceSubmissionId ${submission.submissionId} and contractDigest ${featureContractDigest(feature)}.`,
-      ...(correction ? ['This is one bounded clarification of the exact prior recommendation, not a new business attempt. Recheck source, address every validationFeedback issue and independently classify questions. Prior result is review data, not authority. Do not omit a real prerequisite to fit the estimate.'] : [])],
+      ...(correction ? ['This is a read-only clarification of the prior diagnostic. Recheck source, address every validationFeedback issue and independently classify questions. Return the full typed diagnosis. Do not omit a real prerequisite to fit the estimate.'] : [])],
     steps: [{ id: 'inspect', instruction: 'Read original approval, current implementation and blocker evidence; verify source identity.' },
       { id: 'reconcile', instruction: 'Reconcile existing work, real gaps, verification cost, constraints and unknowns with current source evidence.' },
       { id: 'recommend', instruction: 'Return the typed source-bound diagnosis and minimum safe next action.' }],
@@ -128,7 +164,8 @@ const makeReview = (feature, submission, decisionRef, sourceDigest, correction =
       intervention: { sourceFeatureId: feature.id, sourceSubmissionId: submission.submissionId,
         contractDigest: featureContractDigest(feature), sourceDigest, decisionRef, subject, identityVersion:3, contractReviewVersion:'contract-applicability/1',
         ...(correction ? { correctionOf: correction.submissionId, assessmentId: correction.assessmentId,
-          validationFeedback: correction.assessment, priorRecommendation: correction.value } : {}) } } };
+          validationFeedback: correction.assessment,
+          ...(correction.value ? { priorRecommendation: correction.value } : {}) } : {}) } } };
 };
 
 export const scheduleInterruptionReview = async ({ state, featureId, project, kernel, evidenceStore, commandId }) => {
@@ -154,16 +191,21 @@ export const scheduleInterruptionReview = async ({ state, featureId, project, ke
 };
 
 /** A completed review closes only the diagnostic. Original acceptance stays open. */
-export const applyInterruptionReview = async ({ state, feature, project, kernel, evidenceStore, commandId }) => {
-  if (!isIntervention(feature) || feature.state !== 'completed') return null;
+export const applyInterruptionReview = async ({ state, feature, project, kernel, evidenceStore, authorityStore, commandId, previewDependencyReturn=false }) => {
+  if (!isIntervention(feature)) return null;
   const submission = state.submissions.find(item => item.submissionId === feature.submissionId);
   const spec = feature.metadata.intervention;
   const parent = state.features.find(item => item.id === spec.sourceFeatureId);
   const original = state.submissions.findLast(item => item.featureId === parent?.id && !item.supersededAt);
   const value = submission?.result.outputs?.diagnosis?.value;
-  if (parent?.state !== 'blocked' || !value || settled(state, feature)) return null;
-  assert(original?.submissionId === spec.sourceSubmissionId && value.sourceSubmissionId === spec.sourceSubmissionId
-    && value.contractDigest === spec.contractDigest && featureContractDigest(parent) === spec.contractDigest
+  if (parent?.state !== 'blocked' || settled(state, feature)) return null;
+  const rejected = feature.state !== 'completed'
+    ? await readDiagnosticResultRejection({ state, feature, submission, evidenceStore, authorityStore }) : null;
+  if (!rejected && (feature.state !== 'completed' || !value)) return null;
+  if (rejected && original?.submissionId !== spec.sourceSubmissionId) return null;
+  assert(original?.submissionId === spec.sourceSubmissionId
+    && (rejected || value.sourceSubmissionId === spec.sourceSubmissionId && value.contractDigest === spec.contractDigest)
+    && featureContractDigest(parent) === spec.contractDigest
     && state.sourceDigest === spec.sourceDigest && submission.inputSourceDigest === submission.outputSourceDigest
     && submission.outputSourceDigest === state.sourceDigest && submission.evidenceRefs.length > 0,
   'INTERVENTION_REVIEW_STALE', 'Continuation requires an unchanged original contract, blocker and read-only diagnosis.');
@@ -172,39 +214,55 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
   const evidenceContext = { projectId: state.projectId, runId: state.runId, featureId: feature.id,
     epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest };
   const planning = Boolean(continuousPolicy(state) && spec.contractReviewVersion && isIncompletePlanning(parent, original));
-  const assessment = await assessDiagnosis({ value, parent, snapshot, workspaceRoot: state.metadata.workspace.root, evidenceStore, evidenceContext,
+  const dependencyCandidate = inspectDependencyRepair(state, feature.id);
+  const protectedReturn = dependencyCandidate?.protectedRemainder === true;
+  const assessment = rejected ? {
+    disposition: 'correction-required', boundaries: [], rejectionEvidenceRef: rejected.evidenceRef,
+    issues: (rejected.rejection.errors.length ? rejected.rejection.errors.slice(0, 8) : [submission.result.summary])
+      .map(instruction => ({ code: rejected.rejection.code, path: /^\$[^:]*?(?=:)/.exec(instruction)?.[0] ?? null, instruction })),
+  } : await assessDiagnosis({ value, parent, snapshot, workspaceRoot: state.metadata.workspace.root, evidenceStore, evidenceContext,
     projectFilePolicy: state.metadata.projectFilePolicy,
-    // A verified local dependency return is an executable action, not workflow
-    // escalation. Repair it first; require the stop certificate if a real
-    // prerequisite remains after its fresh consumer check.
-    requireContractReview:Boolean(continuousPolicy(state)&&spec.contractReviewVersion&&!inspectDependencyRepair(state,feature.id)),
+    // Validate the protected criteria now and defer the stop certificate while an authorized repair can run.
+    requireContractReview:protectedReturn||Boolean(continuousPolicy(state)&&spec.contractReviewVersion&&!dependencyCandidate),
+    dependencyRepairPending:protectedReturn,
     sourceSubmissionId:original.submissionId,submissions:state.submissions,
     planningDeliveryPrerequisites: planning ? submission.result.deliveryPrerequisites : [] });
-  if(needsStructuredActions(state,feature)&&!inspectDependencyRepair(state,feature.id)){
+  if(protectedReturn)assessment.dependencyRepairActionId=dependencyCandidate.actionId;
+  if(needsStructuredActions(state,feature)&&!dependencyCandidate){
     assessment.disposition='correction-required';
     assessment.issues.push({code:'STRUCTURED_RESOLUTION_ACTIONS_REQUIRED',instruction:'Separate legacy mixed prerequisites into resolutionActions. Use exact declared dependency identities and contract digests for local dependency repair. Investigate missing inputs read-only; retain genuine unavailable inputs and every original check. Never infer ownership or authority from prose.'});
   }
-  if(assessment.disposition==='blocked'&&assessment.inputDiscoveries?.some(d=>d.status==='pending')&&!inspectDependencyRepair(state,feature.id)){
+  if(assessment.disposition==='blocked'&&assessment.inputDiscoveries?.some(d=>d.status==='pending')&&!dependencyCandidate){
     assessment.disposition='correction-required';
     assessment.issues.push({code:'INPUT_DISCOVERY_REQUIRED',instruction:'Finish the declared bounded read-only catalog investigation. Return found with source-bound catalog and exact input hashes, or unavailable with inspected catalogs. Preserve all other blockers, repairs and acceptance.'});
   }
-  const assessmentId = `${needsStructuredActions(state,feature)?'intervention-resolution-assessed':'intervention-assessed'}/${submission.submissionId}`;
+  if (previewDependencyReturn && (!dependencyCandidate || assessment.disposition !== 'blocked')) return null;
+  const assessmentKind = protectedReturn ? 'intervention-dependency-assessed'
+    : needsStructuredActions(state,feature) ? 'intervention-resolution-assessed' : 'intervention-assessed';
+  const assessmentId = `${assessmentKind}/${submission.submissionId}`;
   const previousAssessment = state.decisions.find(item => item.id === assessmentId);
   const proof = previousAssessment ? { ref: previousAssessment.evidenceRef } : await evidenceStore.put({ ...assessment, reviewSubmissionId: submission.submissionId,
     reviewSubmissionDigest: submission.submissionDigest, sourceSubmissionId: original.submissionId,
     sourceDigest: state.sourceDigest, contractDigest: spec.contractDigest }, { ...evidenceContext, mediaType: 'application/json', labels: ['interruption-assessment'] });
   if (previousAssessment) assert(digestJson(previousAssessment.assessment) === digestJson(assessment),
     'INTERVENTION_ASSESSMENT_CHANGED', 'Previously assessed evidence changed before its pending action.');
-  const assessed = previousAssessment ? { state, result: previousAssessment } : await kernel.recordDecision(state.projectId, state.runId, { id: assessmentId, actor: 'harness', decision: 'verified',
+  const assessmentRecord = { id: assessmentId, actor: 'harness', decision: 'verified',
     kind: 'execution-intervention-assessment', featureId: parent.id, reviewSubmissionId: submission.submissionId,
     sourceSubmissionId: original.submissionId, sourceDigest: state.sourceDigest, contractDigest: spec.contractDigest,
-    disposition: assessment.disposition, assessment, evidenceRef: proof.ref, evidenceRefs: [proof.ref, ...submission.evidenceRefs] },
-  { expectedRevision: state.revision, commandId: `${commandId}.assess` });
+    disposition: assessment.disposition, assessment, evidenceRef: proof.ref, evidenceRefs: [proof.ref, ...submission.evidenceRefs] };
+  if (previewDependencyReturn) {
+    const model = structuredClone(state);
+    if (!previousAssessment) model.decisions.push(assessmentRecord);
+    const result = await reserveDependencyRepair(model,{reviewFeatureId:feature.id,candidate:dependencyCandidate},evidenceStore,kernel.now);
+    return {state:model,result};
+  }
+  const assessed = previousAssessment ? { state, result: previousAssessment } : await kernel.recordDecision(state.projectId, state.runId, assessmentRecord,
+    { expectedRevision: state.revision, commandId: `${commandId}.assess` });
   state = assessed.state;
   if (assessment.disposition === 'correction-required') return scheduleReviewCorrection({ state, feature, parent, original,
     submission, assessmentId, assessment, value, kernel, evidenceStore, commandId });
   if (assessment.disposition !== 'accepted') {
-    const candidate=assessment.disposition==='blocked'&&inspectDependencyRepair(state,feature.id);
+    const candidate=assessment.disposition==='blocked'&&dependencyCandidate;
     return candidate ? kernel.requestDependencyRepair(state.projectId,state.runId,{reviewFeatureId:feature.id,candidate},
       {expectedRevision:state.revision,commandId:`${commandId}.dependency-return`}) : assessed;
   }

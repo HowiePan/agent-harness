@@ -21,6 +21,7 @@
     "versionPredecessors": { "type": "object", "additionalProperties": { "type": "string", "pattern": "^V\\d+\\.\\d+\\.\\d+$" } },
     "actionExecution": { "type": "object", "additionalProperties": { "$ref": "project-descriptor-input.schema.json#/$defs/actionExecution" } },
     "knownFindingInventories": { "type": "object", "additionalProperties": { "type": "object" } },
+    "verificationOutputBindings": { "$ref": "#/$defs/verificationOutputBindings" },
     "planChangeRequests": { "type": "object", "additionalProperties": { "type": "object", "required": ["target", "kind", "summary", "requirements", "acceptance"], "properties": {
       "target": { "type": "string", "minLength": 1 },
       "kind": { "enum": ["add", "modify", "remove", "defer", "dependency", "technical"] },
@@ -35,6 +36,32 @@
   },
   "additionalProperties": false,
   "$defs": {
+    "verificationOutputBindings": {
+      "type": "object", "required": ["version", "checks"], "additionalProperties": false,
+      "properties": {
+        "version": { "const": "verification-output-bindings/1" },
+        "checks": { "type": "array", "maxItems": 256, "items": {
+          "type": "object", "required": ["approvedCheckDigest"], "additionalProperties": false,
+          "anyOf": [{ "required": ["outputGeneration"] }, { "required": ["generatedInputs"] }],
+          "properties": {
+            "approvedCheckDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+            "outputGeneration": {
+              "type": "object", "required": ["root", "directory", "files"], "additionalProperties": false,
+              "properties": { "root": { "type": "string" }, "directory": { "type": "string" }, "files": { "$ref": "#/$defs/fileList" } }
+            },
+            "generatedInputs": { "type": "array", "minItems": 1, "maxItems": 16, "items": {
+              "type": "object", "required": ["proposalId", "batchId", "checkId", "paths"], "additionalProperties": false,
+              "properties": { "proposalId": { "type": "string" }, "batchId": { "type": "string" }, "checkId": { "type": "string" }, "paths": { "$ref": "#/$defs/fileList" } }
+            } },
+            "inputOptions": { "type": "array", "maxItems": 16, "items": {
+              "type": "object", "required": ["option", "path"], "additionalProperties": false,
+              "properties": { "option": { "type": "string", "pattern": "^--[a-z][a-z0-9-]*$" }, "path": { "type": "string" } }
+            } }
+          }
+        } }
+      }
+    },
+    "fileList": { "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
     "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]+$" },
     "harness": { "type": "object", "required": ["version", "artifactDigest"], "properties": { "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" }, "artifactDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }, "additionalProperties": false },
     "extension": { "type": ["object", "null"], "properties": { "id": { "$ref": "#/$defs/id" }, "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" }, "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }, "required": ["id", "version"], "additionalProperties": false }

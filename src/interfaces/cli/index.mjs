@@ -27,6 +27,7 @@ import { applyProjectInitializationPlan, createProjectInitializationPlan, loadPr
 import { verifyDevelopmentSourceManifest, writeDevelopmentSourceManifest } from '../../application/development-source.mjs';
 import { createDevelopmentPatchPlan, rollbackDevelopmentPatch } from '../../application/development-patch.mjs';
 import { recoverDevelopmentRun } from '../../application/development-run-recovery.mjs';
+import { holdDevelopmentRegistration } from '../../application/development-registration-hold.mjs';
 import { retirePlanningOutput } from '../../application/development-planning-retirement.mjs';
 import { recordDevelopmentPlanSourceCompatibility } from '../../application/development-plan-source-compatibility.mjs';
 import { assertDevelopmentCloseoutDecisionScope, assertDevelopmentPlanDecisionScope } from '../../application/development-closeout-decision.mjs';
@@ -39,6 +40,7 @@ import { migrateDevelopmentSource } from './local-development-sync.mjs';
 import { ensurePlanApprovalArtifact, planApprovalSatisfied } from '../../flows/delivery-lifecycle/plan-approval.mjs';
 import { previewImplementationBudget, verifyImplementationBudgetScope } from '../../application/implementation-budget.mjs';
 import { inspectDevelopmentAmendment, materializeDevelopmentAmendment } from './commands/plan-amendment.mjs';
+import { inspectDevelopmentImplementationPreparation } from '../../application/development-implementation-preparation.mjs';
 
 const argv = process.argv.slice(2);
 const take = name => {
@@ -91,11 +93,13 @@ agent-harness dev plan-closeout --manifest <json> --run <plan-run-id> --repair <
 agent-harness dev amendment-return --manifest <json> --request <json> --expected-revision <n> --command-id <id> [--check]
 agent-harness dev apply --plan <json|-> --manifest <json> [--command-id <id>] [--decision <json>]
 agent-harness dev verify|doctor --manifest <json>
+agent-harness dev implementation-inspect --manifest <json> --target <version> [--workflow <id>]
 agent-harness dev sync --manifest <json> [--command-id <id>] [--decision <json>]
 agent-harness dev amendment-inspect --manifest <json> --change <id> [--workflow <id>]
 agent-harness dev amendment-materialize --manifest <json> --run <id> --patch <json> [--compact]
 agent-harness dev migrate --manifest <json> (--run <id> | --no-active-run) --command-id <id> [--decision <json>] [--budget-extension <json|->] [--for-amend <change-id>]
-agent-harness dev recover-run --manifest <json> --run <id> [--command-id <id>]
+agent-harness dev recover-run --manifest <json> --run <id> [--verification-output-repair <json|->] [--command-id <id>]
+agent-harness dev hold-registration --manifest <json> --run <id> --dispatch <id> --expected-revision <n> --command-id <id> [--check]
 agent-harness dev preserve-planning-result --manifest <json> --run <id> --command-id <id>
 agent-harness dev patch plan|status --manifest <json>
 agent-harness dev patch apply --manifest <json> --plan <json|-> [--command-id <id>] [--decision <json>]
@@ -245,6 +249,12 @@ if (command === 'dev' && subject === 'amendment-return') {
   console.log(JSON.stringify({ ok: true, ...output }, null, 2));
   process.exit(0);
 }
+if (command === 'dev' && subject === 'implementation-inspect') {
+  const output = await inspectDevelopmentImplementationPreparation({ manifestFile: take('--manifest'),
+    target: take('--target'), workflowId: take('--workflow') });
+  console.log(JSON.stringify({ ok: true, ...output }, null, 2));
+  process.exit(0);
+}
 if (command === 'dev' && subject === 'migrate') {
   const result = await migrateDevelopmentSource(take('--manifest'), { runId: take('--run'),
     noActiveRun: argv.includes('--no-active-run'),
@@ -255,8 +265,16 @@ if (command === 'dev' && subject === 'migrate') {
   console.log(JSON.stringify({ ok: true, ...result }, null, 2));
   process.exit(0);
 }
+if (command === 'dev' && subject === 'hold-registration') {
+  const output = await holdDevelopmentRegistration({ manifestFile: take('--manifest'), runId: take('--run'),
+    dispatchId: take('--dispatch'), expectedRevision: Number(take('--expected-revision')), commandId: take('--command-id'), checkOnly: has('--check') });
+  console.log(JSON.stringify({ ok: true, ...output }, null, 2));
+  process.exit(0);
+}
 if (command === 'dev' && subject === 'recover-run') {
-  const output = await recoverDevelopmentRun({ manifestFile: take('--manifest'), runId: take('--run'), commandId: take('--command-id') ?? newId('dev-recover-run') });
+  const output = await recoverDevelopmentRun({ manifestFile: take('--manifest'), runId: take('--run'),
+    verificationOutputRepair: take('--verification-output-repair') ? await jsonInput('--verification-output-repair') : null,
+    commandId: take('--command-id') ?? newId('dev-recover-run') });
   console.log(JSON.stringify({ ok: true, ...output }, null, 2));
   process.exit(0);
 }

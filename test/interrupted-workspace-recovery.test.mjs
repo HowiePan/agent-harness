@@ -122,6 +122,33 @@ test('source recovery rejects ambiguous transport, wrong scope, changed binding 
   } finally { await f.cleanup(); }
 });
 
+test('a spawned implementation can preserve an in-scope draft before its Lease is bound', async () => {
+  const f = await fixture();
+  try {
+    const { state, before, after, effect } = f;
+    state.status = 'running';
+    state.generation = 1;
+    state.events.pop();
+    state.features[1].state = 'dispatched';
+    state.dispatches[0].status = 'requested';
+    state.leases = [];
+    effect.outcome.reason = 'development-run-recovery-unleased';
+    const input = { state, before, after, effect, unleased: true };
+    const draft = assessInterruptedWorkspace(input);
+    assert.deepEqual(draft.changedFiles, ['src/runtime.txt']);
+    assert.equal(draft.lease, null);
+    assert.throws(() => assessInterruptedWorkspace({ ...input,
+      effect: { ...effect, state: 'agent-observed', outcome: null } }), { code: 'DEVELOPMENT_RUN_HOST_EFFECT_PENDING' });
+    assert.throws(() => assessInterruptedWorkspace({ ...input,
+      effect: { ...effect, binding: { ...effect.binding, packetDigest: 'b'.repeat(64) } } }),
+    { code: 'INTERRUPTED_SOURCE_RECOVERY_UNVERIFIED' });
+    const outside = { ...after, files: [...after.files, { path: '.codex/hooks.json', sha256: H, size: 1 }] };
+    outside.digest = digestJson(outside.files);
+    assert.throws(() => assessInterruptedWorkspace({ ...input, after: outside, effect: { ...effect, state: 'agent-observed' } }),
+      { code: 'INTERRUPTED_SOURCE_RECOVERY_UNVERIFIED' });
+  } finally { await f.cleanup(); }
+});
+
 test('stopped maintenance containment preserves exact preparations and maintenance without completion credit', async () => {
   const f = await fixture();
   try {

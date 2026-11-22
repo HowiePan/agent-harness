@@ -52,6 +52,22 @@ export class AuthorityStore {
     return runs.sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)));
   }
 
+  /** Verify each record before yielding it; callers can retain a small index. */
+  async *scan(projectId, { select = state => state } = {}) {
+    const directory = resolve(this.root, 'authority', safeSegment(projectId, 'projectId'));
+    let entries;
+    try { entries = await readdir(directory, { withFileTypes: true }); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    const consume = async runId => {
+      const state = await this.read(projectId, runId, { required: false });
+      return state ? select(state) : null;
+    };
+    for (const entry of entries.filter(item => item.isDirectory())) {
+      const selected = await consume(entry.name);
+      if (selected) yield selected;
+    }
+  }
+
   async listAll() {
     let entries;
     try { entries = await readdir(resolve(this.root, 'authority'), { withFileTypes: true }); }

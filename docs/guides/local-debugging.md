@@ -21,6 +21,19 @@ node <Harness源码根>/bin/agent-harness.mjs dev execute \
 
 ## 只读计划与动作预检
 
+重复实施启动在前置检查后仍失败时，在项目 checkout 使用
+`agent-harness dev implementation-inspect --manifest <manifest.json> --target <version> --workflow <id>`。
+该准备入口复用正式启动与派发的实现，依次校验实际 Hook 路由、当前源码/Extension/Project 身份、
+计划人工批准及源码兼容、修订基线与工作图、完整计数和干预历史、注册产物绑定、真实调度选择、
+续接输入、结果合同以及首批 packet/prompt 编译，最后复核项目源码。历史计数检查逐条验证 Authority，
+只保留判定所需索引，避免全量历史同时驻留内存。
+
+报告是 `implementation-preparation/1`，`preparationReady=true` 仅证明当时准备链通过。
+它不会创建 Run、Dispatch、Lease、命令 admission 或执行授权，不调用 Agent 或 Gate；
+允许准备控制根内的快照 Evidence 和输入文件，不改业务源码。它不是 `ExecutionReadinessReport`，
+不能代替用户新命令、该命令内的原生 Host 探针、原子写入探针及正式 readiness。
+已有活动 Run、停止状态或需命令 Decision 的 Profile 必须先按其正式恢复边界处理，检查入口不能清除它们。
+
 完成绑定后，用同一个 manifest 读取 source-link Extension，并固定当前源码身份：
 
 ```text
@@ -226,3 +239,5 @@ H3 恢复已批准的修订计划时，原修订继承基线使用首次批准�
 同一 Coordinator 遇到已记账的 `delivery-check-input-rebinding-required` 前置阻断，或后续 `implement` 续接该阻断时，先重新证明源码与绑定，再记录 `actor=harness, decision=verified` 的技术 Decision，通过 Kernel 重开原 Feature。每个 Feature 只允许一个源 Submission 使用此修复证明，中断在记录证明与重开之间可幂等恢复；新失败不能反复消费旧证明。剩余额度、原图和批准内容不变。派发后绑定身份变化时验收失败，不能静默切换入口。未解决的单项检查前置条件不应阻止本批其他可行开发。
 
 需求、架构、消费者依赖边界、验收语义、执行命令、写入授权或预算改变，仍进入相应修订/批准流程；不能以自动修复伪造批准。新增确定性解析器应遵循同一证据与边界合同并添加正反例回归。这里的修复属于应用层 H3；source-link 同步后仍须通过正式恢复事务封存替代 Plan/Run，不热替换旧 Lease。
+
+已登记依赖返修因项目收据读取器拒绝重开状态而停止时，授权维护可通过 `dev recover-run --verification-output-repair <json>` 的 `kind=verification-reader-source-recovery` 准备恢复。它只接收当前只读诊断明确列出、属于原检查输入且在项目允许范围内的脚本，要求 H2/H3 补丁收据、闲置 Run 和完整前后摘要；配置、合同、验收命令、固定证明和完成状态均不变。来源差异经 Evidence 封存并随正式替代计划承接，验收信用为零；维护不运行业务检查或启动生命周期。

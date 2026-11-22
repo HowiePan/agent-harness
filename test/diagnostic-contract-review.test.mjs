@@ -30,6 +30,19 @@ test('material contract differences remain protected and cannot be relabelled as
 test('legacy policy is unchanged',()=>{
  const f=fixture();delete f.value.contractReview;f.required=false;assert.deepEqual(assessContractReview(f),{});
 });
+
+test('an unbound criterion identifies its exact missing path without treating observations as evidence',()=>{
+ const f=fixture();f.value.contractReview.criteria[1].evidencePaths=['docs/current-blocker.md'];
+ f.value.observations=[{path:'docs/current-blocker.md'}];
+ const result=assessContractReview(f);
+ assert.equal(result.contractReviewVerified,false);
+ assert.equal(result.issue.code,'CONTRACT_APPLICABILITY_REVIEW_REQUIRED');
+ assert.match(result.issue.instruction,/Criterion 1/);
+ assert.match(result.issue.instruction,/docs\/current-blocker\.md/);
+ assert.match(result.issue.instruction,/diagnosis\.value\.evidence/);
+ f.value.evidence.push({path:'docs/current-blocker.md'});
+ assert.equal(assessContractReview(f).contractReviewVerified,true);
+});
 test('a review may retain additional strategies without granting executable actions or acceptance credit',()=>{
  const f=fixture();f.blocked=false;f.value.conclusion='in-scope';f.value.contractReview.escalation=null;
  f.value.contractReview.alternatives.push(

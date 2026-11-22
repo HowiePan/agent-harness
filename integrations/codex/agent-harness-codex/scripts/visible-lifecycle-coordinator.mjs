@@ -24,6 +24,7 @@ import { coordinationRecoveryDirective } from '../../../../src/application/coord
 import { preserveVisibleResult } from '../lib/visible-lifecycle-result.mjs';
 import { createCodexUserCommandHost } from '../lib/codex-user-command.mjs';
 import { createLifecycleCommandBoundary } from '../../../../src/application/lifecycle-command-context.mjs';
+import { monitorVisibleCoordination } from '../lib/visible-coordination-monitor.mjs';
 
 const samePath = (left, right) => process.platform === 'win32'
   ? resolve(left).toLowerCase() === resolve(right).toLowerCase()
@@ -57,7 +58,10 @@ const main = async () => {
   const lifecycleCommandHost = createCodexUserCommandHost({ intent });
   const commandRoot = intent.project.workspaceId ? resolve(intent.harness.dataRoot, 'workspaces', intent.project.workspaceId) : intent.harness.dataRoot;
   const lifecycleCommandBoundary = createLifecycleCommandBoundary({ root: commandRoot, host: lifecycleCommandHost });
-  return lifecycleCommandBoundary.run({ commandId: intent.commandId }, () => coordinate(intent, lifecycleCommandBoundary, preflightOnly));
+  const execute = () => coordinate(intent, lifecycleCommandBoundary, preflightOnly);
+  return lifecycleCommandBoundary.run({ commandId: intent.commandId }, () =>
+    intent.harness.release.mode === 'source-link' && !preflightOnly
+      ? monitorVisibleCoordination(intent, execute) : execute());
 };
 
 const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
@@ -119,7 +123,7 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
       controlRoot: intent.harness.controlRoot,
       dataRoot: intent.harness.dataRoot,
       ...(developmentMode ? { sessionId: intent.codexSessionId } : {}),
-      ...(developmentMode ? { waitTimeoutMs: 30000 } : {}),
+      ...(developmentMode ? { waitTimeoutMs: 30000, observeAfterLocalWait: true } : {}),
       memoryRoot: intent.harness.memoryRoot ?? null,
     });
     const harness = await createHarness({

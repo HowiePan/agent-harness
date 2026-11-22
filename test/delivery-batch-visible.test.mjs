@@ -10,14 +10,21 @@ import { projectExecutionPolicyDecisionContext } from '../src/platform/registry/
 import { planApprovalSnapshot } from '../src/flows/delivery-lifecycle/plan-approval.mjs';
 import { createMockVisibleHostAdapter } from './test-support.mjs';
 import { proposal, completion } from './delivery-batch-support.mjs';
-import { sha256 } from '../src/common/canonical.mjs';
+import { digestJson, sha256 } from '../src/common/canonical.mjs';
+import { validateContinuousExecution } from '../src/common/continuous-execution.mjs';
 
-for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification', 'clarification-exhausted-resume', 'contract', 'over-capacity','registration-interruption','ack-interruption','user-stopped-resume','user-stopped-active-resume','compound-recovery']) test(`native-visible bounded deliveries: ${mode}, with genuine checks and no Agent CLI`, async t => {
+for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification', 'clarification-exhausted-resume',
+  'format-clarification', 'format-clarification-exhausted', 'format-clarification-repeated', 'format-clarification-unattested',
+  'contract', 'over-capacity','registration-interruption','ack-interruption','user-stopped-resume','user-stopped-active-resume','compound-recovery']) test(`native-visible bounded deliveries: ${mode}, with genuine checks and no Agent CLI`, async t => {
   const repairInput = mode === 'input';
   const resumeBoundary = mode === 'clarification-exhausted-resume';
   const clarificationMode = mode.startsWith('clarification');
-  const reviewMode = ['capacity', 'unknown', 'contract', 'over-capacity'].includes(mode) || clarificationMode;
-  const expectedStop = ['contract', 'over-capacity'].includes(mode) || resumeBoundary;
+  const formatMode = mode.startsWith('format-clarification');
+  const continuousFormat = mode === 'format-clarification-repeated';
+  const repeatedFormat = continuousFormat || mode === 'format-clarification-exhausted';
+  const unattestedFormat = mode === 'format-clarification-unattested';
+  const reviewMode = ['capacity', 'unknown', 'contract', 'over-capacity'].includes(mode) || clarificationMode || formatMode;
+  const expectedStop = ['contract', 'over-capacity'].includes(mode) || resumeBoundary || repeatedFormat || unattestedFormat;
   const controlRoot = resolve(process.cwd());
   const root = await mkdtemp(resolve(harnessTemporaryRoot(), 'bounded-visible-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -55,6 +62,9 @@ for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification',
     },
     onContain:input=>{assert(packets.has(input.dispatchId));stoppedContained++;
       return {contained:true,outcome:{disposition:'already-terminal',reason:input.reason,observationRequestDigest:'a'.repeat(64)}};},
+    onResultReceipt: formatMode ? (input, result) => ({ provider: 'test-host', operation: 'result',
+      agentId: input.agentId, dispatchId: input.dispatchId, observationRequestDigest: digestJson(input.dispatchId),
+      resultDigest: digestJson(result) }) : null,
     onResult: async input => {
       if(mode==='compound-recovery'&&packets.get(input.dispatchId)?.feature.metadata.deliveryBatch&&!resultInterrupted){resultInterrupted=true;throw Object.assign(Error('temporary result read failure'),{code:'NEW_UNREGISTERED_RESULT_ERROR'});}
       const packet = packets.get(input.dispatchId); const feature = packet.feature;
@@ -64,8 +74,14 @@ for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification',
       if (feature.metadata.stage === 'plan-review') return output('plan-review', 'delivery-plan-review-v1', { approved: true, findings: [] });
       if (feature.kind === 'execution-diagnostic' && feature.metadata.intervention.subject.deliveryBatch?.id === 'receiver') {
         assert.deepEqual(feature.allowedPaths, []);
+        if (unattestedFormat) return { status: 'failed', summary: 'Agent claims a rejected format.', changedFiles: [],
+          failureClass: 'runtime-contract', blocker: { kind: 'runtime-contract', summary: 'Agent supplied the error code.', code: 'RESULT_OUTPUT_VALUE_SCHEMA_INVALID' } };
         const spec = feature.metadata.intervention;
         const log = { path: 'historical.log', sha256: sha256(await readFile(resolve(workspaceRoot, 'historical.log'))) };
+        if (formatMode && spec.correctionOf) {
+          assert.equal(spec.validationFeedback.issues[0].path, '$.observations[0].sha256');
+          assert.equal(spec.validationFeedback.issues[0].code, 'RESULT_OUTPUT_VALUE_SCHEMA_INVALID');
+        }
         return output('diagnosis', 'execution-diagnosis-v1', {
           sourceSubmissionId: spec.sourceSubmissionId, contractDigest: spec.contractDigest,
           conclusion: mode === 'contract' ? 'contract-change' : 'in-scope',
@@ -73,6 +89,7 @@ for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification',
           evidence: [{ path: 'src/receiver.mjs', sha256: sha256(await readFile(resolve(workspaceRoot, 'src/receiver.mjs'))) },
             ...(clarificationMode && !spec.correctionOf ? [log] : [])],
           ...(clarificationMode && spec.correctionOf ? { observations: [log] } : {}),
+          ...(formatMode ? { observations: [{ ...log, sha256: !spec.correctionOf || repeatedFormat ? 'a'.repeat(63) : log.sha256 }] } : {}),
           repairPaths: ['src/receiver.mjs'], remainingWork: [{ work: 'Receiver behavior', existingImplementation: 'Receiver module exists.',
             remainingDevelopment: 'Fix its multiplication.', verification: 'All original behavior checks.',
             unknowns: !clarificationMode ? [] : !spec.correctionOf ? ['All original checks remain pending.'] : [{ question: 'All original checks remain pending.',
@@ -103,6 +120,7 @@ for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification',
   const descriptor = createDeliveryProjectDescriptor({ id: 'project', workspaceRoot, gateRecipes: [],
     actionPaths: { plan: ['docs'], implement: ['src', 'verify.mjs'], scope: ['docs'] } });
   descriptor.policy.deliveryBatchPolicy = 'bounded-delivery/2';
+  if (continuousFormat) descriptor.policy.continuousExecution = validateContinuousExecution({ version: 'continuous-execution/1' });
   descriptor.extensions.find(item => item.id === extension.id).digest = extension.digest;
   descriptor.extensions.find(item => item.id === runtime.id).digest = runtime.digest;
   descriptor.workflows = extension.workflows.map(item => ({ id: item.id, version: item.version,
@@ -211,10 +229,22 @@ for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification',
   if (reviewMode) {
     const diagnostic = spawned.find(item => item.feature.metadata.intervention?.subject.deliveryBatch?.id === 'receiver');
     assert(diagnostic);
-    assert.equal(implemented.state.metadata.interruptionLedger.filter(item => item.logicalRoot === deliveries[0].feature.logicalRoot).length, mode === 'clarification' ? 2 : 1);
+    assert.equal(implemented.state.metadata.interruptionLedger.filter(item => item.logicalRoot === deliveries[0].feature.logicalRoot).length,
+      mode === 'clarification' || formatMode && !unattestedFormat ? 2 : 1);
     assert.deepEqual(implemented.state.features.find(item => item.id === deliveries[0].feature.id).metadata.deliveryBatch.checks, approvedProposal.deliveryBatches[0].checks);
     if (!expectedStop) assert(deliveries[1].execution.implementationContinuation.interruptionResolution);
     else assert.equal(implemented.state.features.find(item => item.id === deliveries[0].feature.id).state, 'blocked');
+  }
+  if (formatMode) {
+    const assessments = implemented.state.decisions.filter(item => item.assessment?.rejectionEvidenceRef);
+    assert.equal(assessments.length, unattestedFormat ? 0 : repeatedFormat ? 2 : 1);
+    for (const assessment of assessments) {
+      const rejected = implemented.state.submissions.find(item => item.submissionId === assessment.reviewSubmissionId);
+      assert.equal(rejected.result.status, 'failed');
+      assert.deepEqual(rejected.changedFiles, []);
+      const evidence = await harness.evidenceStore.read(assessment.assessment.rejectionEvidenceRef);
+      assert.equal(JSON.parse(evidence.bytes).runtimeEvidence.resultRejection.code, 'RESULT_OUTPUT_VALUE_SCHEMA_INVALID');
+    }
   }
   if (repairInput) {
     assert.equal(implemented.state.decisions.filter(item => item.kind === 'verification-input-repair').length, 1);

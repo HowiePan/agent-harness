@@ -54,9 +54,14 @@ export const problemCycle = (state,feature) => state.attempts?.[`${feature.logic
 export const problemHistory = (state, feature) => (state.metadata?.interruptionLedger ?? [])
   .filter(item=>continuousPolicy(state) ? interventionProblemId(state,item)===executionProblemId(feature)
     && (item.cycleGeneration??0)===problemCycle(state,feature) : item.logicalRoot===feature.logicalRoot);
-export const executionBudgetBlocked = (state, feature) => !continuousPolicy(state) && Object.values(state.attempts ?? {}).some(item =>
-  item.logicalRoot===feature.logicalRoot && item.exhausted && (!continuousPolicy(state)
-    || item.problemId===executionProblemId(feature)));
+export const executionBudgetBlocked = (state, feature) => {
+  if (feature.kind === 'execution-diagnostic') {
+    return state.submissions?.some(item => item.featureId === feature.id && !item.supersededAt
+      && state.attempts?.[item.attemptBudgetKey]?.exhausted) ?? false;
+  }
+  return !continuousPolicy(state) && Object.values(state.attempts ?? {}).some(item =>
+    item.logicalRoot === feature.logicalRoot && item.exhausted);
+};
 
 export const stagnantExecutionCycles = (state, feature) => {
   const ids=new Set(state.features.filter(f=>f.logicalRoot===feature.logicalRoot && f.kind!=='execution-diagnostic').map(f=>f.id));

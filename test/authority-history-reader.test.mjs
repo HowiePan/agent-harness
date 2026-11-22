@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { AuthorityStore } from '../src/kernel/authority-store.mjs';
 import { atomicWriteJson } from '../src/kernel/atomic-io.mjs';
 import { harnessProjectRoot } from '../src/common/write-boundary.mjs';
-import { readVerifiedRunHistory } from '../src/application/authority-history-reader.mjs';
+import { readVerifiedRunHistory, readVerifiedPlanContext } from '../src/application/authority-history-reader.mjs';
 import { digestJson } from '../src/common/canonical.mjs';
 import { readPlanRevisionHistory } from '../src/application/plan-revision-history.mjs';
 import { planApprovalSnapshot } from '../src/flows/delivery-lifecycle/plan-approval.mjs';
@@ -41,6 +41,30 @@ test('missing histories and store adapters keep existing read semantics', async 
   const fixture = [{ id: 'a', nested: ['same'.repeat(100)] }, { id: 'b', nested: ['same'.repeat(100)] }];
   const adapter = { list: async id => { assert.equal(id, 'sample'); return structuredClone(fixture); } };
   assert.deepEqual(await readVerifiedRunHistory(adapter, 'sample'), fixture);
+});
+
+test('planning context verifies original receipts before discarding them and preserves exact approval bytes', async t => {
+  const controlRoot = harnessProjectRoot();
+  const root = resolve(controlRoot, '.tmp', `plan-context-${process.pid}-${Date.now()}`);
+  await mkdir(root, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new AuthorityStore({ root, controlRoot });
+  const state = { projectId:'sample', runId:'approved', sourceDigest:'a'.repeat(64),
+    metadata:{ commandIntent:{action:'amend',target:'V1',planRevision:{large:'duplicate'}},
+      planRevision:{ parentPlan:{proposedFeatures:[]},parentRunId:'base',parentPlanDigest:'b'.repeat(64) } },
+    features:[{id:'planner',state:'completed',metadata:{stage:'version-planning'}},{id:'review',state:'completed',metadata:{stage:'plan-review'}}],
+    submissions:[{featureId:'planner',result:{status:'completed',outputs:{plan:{value:{proposedFeatures:[]}}}}},
+      {featureId:'review',result:{status:'completed',outputs:{'plan-review':{value:{approved:true,findings:[]}}}}}],decisions:[] };
+  await store.create(state,{commandId:'fixture',payload:{large:'receipt'.repeat(10000)}});
+  const original=await store.read('sample','approved');
+  const context=await readVerifiedPlanContext(store,'sample','approved');
+  assert.equal(context.commands,undefined);
+  assert.equal(context.metadata.commandIntent.planRevision,undefined);
+  assert.deepEqual(planApprovalSnapshot(context),planApprovalSnapshot(original));
+  assert.deepEqual(await store.read('sample','approved'),original);
+  original.commands.fixture.payloadDigest='tampered';
+  await atomicWriteJson(store.runFile('sample','approved'),original,{root});
+  await assert.rejects(readVerifiedPlanContext(store,'sample','approved'),{code:'AUTHORITY_DIGEST_MISMATCH'});
 });
 
 test('revision history keeps exact selected ancestry and every blocker while discarding unrelated payloads', async t => {

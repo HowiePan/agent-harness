@@ -1,6 +1,6 @@
 import { readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { readVerifiedRunHistory,readVerifiedRunRecord,historyCommandIdentity } from './authority-history-reader.mjs';
+import { readVerifiedRunHistory,readVerifiedRunRecord,readVerifiedPlanContext,historyCommandIdentity } from './authority-history-reader.mjs';
 import { assert } from '../common/errors.mjs';
 
 // This is a verified decision index, never an Authority passed to Kernel.
@@ -35,7 +35,8 @@ export const readExecutionLineageHistory = async (store,plan) => {
       &&retired.every(r=>row.metadata.planRevision?.affectedImplementationRuns?.some(a=>a.runId===r.runId&&a.revision===r.revision&&a.authorityDigest===r.authorityDigest));
     const carry=row.metadata.completionCarryover?.plan;
     if(!mayApprove&&!(row.status==='superseded'&&carry?.replacementRunId===plan.run.runId&&carry.replacementPlanDigest===plan.planDigest))continue;
-    const full=await readVerifiedRunRecord(store,plan.project.id,row.runId);
+    const full=mayApprove ? await readVerifiedPlanContext(store,plan.project.id,row.runId)
+      : await readVerifiedRunRecord(store,plan.project.id,row.runId);
     assert(full.authorityDigest===row.authorityDigest,'AUTHORITY_HISTORY_CHANGED','Selected execution history changed during preflight.');
     rows[rows.indexOf(row)]=full;
   }

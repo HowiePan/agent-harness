@@ -3,6 +3,7 @@ import { assert } from '../../../common/errors.mjs';
 import { AUTO_CONCURRENCY, AUTO_CONCURRENCY_LIMIT, resolveConcurrencyLimit } from '../../../common/concurrency.mjs';
 import { assertAgentRuntimeCompatible, resolveLifecycleExecutionPolicy } from '../../plugins/runtime/execution-policy.mjs';
 import { runPendingFeatureGates } from '../gates/project-gate-runner.mjs';
+import { sharedWorkspaceLimit } from '../../../common/execution-access.mjs';
 
 const parseLastJsonObject = text => {
   const lines = String(text ?? '').split(/\r?\n/).filter(Boolean);
@@ -43,7 +44,7 @@ export class RunCoordinator {
     const runtimePolicy = assertAgentRuntimeCompatible({ project, manifest: runtimeManifest, action: state.metadata?.commandIntent?.action, workflowId: state.metadata?.workflow?.id, runtimePluginId: selectedRuntime, agentExecutionMode: state.metadata?.lifecycleExecution?.agentExecutionMode ?? executionPolicy.mode });
     const configuredLimit = resolveConcurrencyLimit(project.policy?.maxConcurrency, project.policy?.maxConcurrency === AUTO_CONCURRENCY ? AUTO_CONCURRENCY_LIMIT : 1);
     const requestedLimit = resolveConcurrencyLimit(maxConcurrency, configuredLimit);
-    const physicalLimit = runtimeManifest.capabilities.includes('workspace-shared') ? 1 : requestedLimit;
+    const physicalLimit = sharedWorkspaceLimit(runtimeManifest, requestedLimit, state.features);
     if (runtimePolicy.hostOrchestrated) return { status: 'attention-required', reason: 'user-visible-runtime-requires-host-orchestration', runtimePluginId: selectedRuntime, state, physicalLimit };
     await this.harness.assertRunExecutionAuthorized(projectId, runId);
     const orphaned = state.leases.filter(lease => lease.status === 'active');

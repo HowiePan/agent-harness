@@ -1,4 +1,4 @@
-import { readVerifiedRunHistory, readVerifiedRunRecord } from './authority-history-reader.mjs';
+import { createHistoryStringInterner, readVerifiedRunHistory, readVerifiedRunRecord } from './authority-history-reader.mjs';
 import { assert } from '../common/errors.mjs';
 
 const terminal = new Set(['closed', 'failed', 'incomplete', 'superseded']);
@@ -53,16 +53,22 @@ export const readPlanRevisionHistory = async (store, projectId, intent) => {
     || row.unmatchedRecovery && !ids.has(row.header.metadata.supersededByRunId))) requested.add(row.header.runId);
   // Failed implementations remain in the affected identity index. Only the
   // newest fallback can be selected for full baseline work when no live one exists.
-  const implementation = rows.find(row => row.related && ['failed', 'incomplete'].includes(row.header.status)
+  const liveImplementation = rows.some(row => row.related
+    && (!terminal.has(row.header.status) || row.unmatchedRecovery && !ids.has(row.header.metadata.supersededByRunId))
+    && row.header.features.some(feature => feature.metadata.stage === 'implementation'));
+  const implementation = !liveImplementation && rows.find(row => row.related && ['failed', 'incomplete'].includes(row.header.status)
     && row.header.features.some(feature => feature.metadata.stage === 'implementation'));
   if (implementation) requested.add(implementation.header.runId);
   const full = new Map();
+  // Selected ancestors repeat immutable plans and prompts too. Keep their
+  // objects independent, sharing only equal string bytes after digest checks.
+  const intern = createHistoryStringInterner();
   for (const id of requested) {
     if (full.has(id)) continue;
     const state = await readVerifiedRunRecord(store, projectId, id);
     assert(rows.find(row => row.header.runId === id)?.header.authorityDigest === state.authorityDigest,
       'AUTHORITY_HISTORY_CHANGED', 'Revision history changed while loading its selected ancestry.');
-    full.set(id, state);
+    full.set(id, intern(state));
     if (state.status === 'closed') continue;
     const revision = state.metadata?.planRevision;
     for (const ancestor of [revision?.parentRunId, revision?.replacesAmendment?.runId,

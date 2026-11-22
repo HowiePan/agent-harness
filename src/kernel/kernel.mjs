@@ -20,6 +20,7 @@ import { assertBudgetExtensionApproval, prepareBudgetExtension, selectAttemptBud
 import { resolveAttemptCarryover } from './attempt-carryover.mjs';
 import { reserveIntervention, assertInterventionReadOnly, isIntervention, isExecutionComplete, profileState, carryInterventions } from './intervention.mjs';
 import {reserveDependencyRepair,completeDependencyRepairs} from './dependency-repair.mjs';
+import { loadVerifiedRegistrationHold, verifiedRegistrationHoldCapability } from './verified-registration-hold.mjs';
 
 const activeLease = lease => ['requested', 'active'].includes(lease.status);
 const activeDispatch = dispatch => ['requested', 'assigned'].includes(dispatch.status);
@@ -117,6 +118,12 @@ export class HarnessKernel {
   }
 
   async startRun(input, command) {
+    const state = await this.prepareRun(input);
+    return this.authorityStore.create(state, { commandId: command.commandId, payload: input });
+  }
+
+  /** Build and validate a model only. No Authority, Lease or Agent is created. */
+  async prepareRun(input) {
     validateProjectFilePolicy(input.metadata?.projectFilePolicy);
     const profile = this.profile(input.profileId);
     const features = validateWorkGraph(input.features);
@@ -178,6 +185,8 @@ export class HarnessKernel {
     assert(state.sourceDigest && state.pluginSetDigest, 'RUN_DIGESTS_REQUIRED', 'Run requires source and plugin-set digests.');
     delete state.metadata.interruptionLedger;
     delete state.metadata.dependencyRepairs;
+    delete state.metadata.pendingDependencyRepairDrafts;
+    delete state.metadata.amendmentDependencyRepairHistory;
     delete state.metadata.operatorStop;
     if (priorCarryover) {
       const { prior, plan } = priorCarryover;
@@ -261,25 +270,33 @@ export class HarnessKernel {
       event(state, 'attempts.carried-over', attemptCarryover.receipt, this.now);
       state.status = deriveStatus(state, profile);
     }
-    if (priorCarryover) await carryInterventions({ state, prior: priorCarryover.prior, roots: new Set(features.map(item => item.logicalRoot)), evidenceStore: this.evidenceStore });
+    if (priorCarryover) await carryInterventions({ state, prior: priorCarryover.prior, roots: new Set(features.map(item => item.logicalRoot)),
+      evidenceStore: this.evidenceStore, authorityStore: this.authorityStore });
     if (attemptCarryover) for (const pin of attemptCarryover.receipt.sources) {
       await carryInterventions({ state, prior: await this.authorityStore.read(input.projectId, pin.runId),
-        roots: new Set(attemptCarryover.receipt.logicalRoots), evidenceStore: this.evidenceStore });
+        roots: new Set(attemptCarryover.receipt.logicalRoots), evidenceStore: this.evidenceStore,
+        amendmentAttemptCarryover: Boolean(state.metadata.approvedPlan?.amendmentBaseline) });
     }
     const continuousMigration=installContinuousAccounting(state);
     if(continuousPolicy(state)) state.metadata.resourceDataRoot=this.authorityStore.root;
     if(continuousMigration?.length) event(state,'execution.policy-migrated',{version:continuousPolicy(state).version,problems:continuousMigration},this.now);
     state.status=deriveStatus(state,profile);
     profile.validateRun(profileState(state));
-    return this.authorityStore.create(state, { commandId: command.commandId, payload: input });
+    return state;
   }
 
   async schedule(projectId, runId, input, command) {
+    return this.authorityStore.transact(projectId, runId, { expectedRevision: command.expectedRevision, commandId: command.commandId, payload: input },
+      state => this.prepareSchedule(state, input, command));
+  }
+
+  /** Mutate an unpersisted model through the same scheduling checks as commit. */
+  async prepareSchedule(state, input, command) {
+    const { projectId, runId } = state;
     assert(input.runtimePluginId, 'DEFAULT_RUNTIME_REQUIRED', 'Scheduling requires an explicit Runtime identity.');
     assert(['conversation-visible', 'headless'].includes(input.runtimeRequirements?.mode), 'RUNTIME_REQUIREMENTS_REQUIRED', 'Scheduling requires explicit Agent execution requirements.');
     assert(Object.values(input.executionByFeatureId ?? {}).every(execution => execution.prompt?.pluginId && execution.prompt?.pluginVersion && execution.prompt?.contractVersion), 'AGENT_PROMPT_BINDING_REQUIRED', 'Scheduling requires an exact Prompt Codec and contract binding for every candidate Feature.');
     const snapshotEvidence = await this.evidenceStore.read(input.sourceSnapshotRef);
-    return this.authorityStore.transact(projectId, runId, { expectedRevision: command.expectedRevision, commandId: command.commandId, payload: input }, state => {
       assert(!terminalRun(state), 'RUN_TERMINAL', 'A terminal Run cannot schedule new work.');
       assert(!state.metadata?.operatorStop?.requested, 'OPERATOR_EXECUTION_STOPPED', 'The user has stopped this execution.');
       assert(!state.decisions.some(item => item.action === 'freeze-execution' && item.decision === 'approved'),
@@ -301,6 +318,8 @@ export class HarnessKernel {
         const outputRef = resolve(this.authorityStore.root, 'outputs', state.projectId, state.runId, `epoch-${state.epoch}`, `generation-${state.generation}`, `${dispatchId}.json`);
         const featureSnapshot = structuredClone(feature);
         const execution = { runtime: structuredClone(input.runtimeRequirements), ...structuredClone(input.executionByFeatureId?.[feature.id] ?? {}) };
+        if (feature.metadata?.deliveryBatch?.executionAccess && !feature.reopenReason?.startsWith('execution-access-serial-fallback:'))
+          execution.accessGroup = digestJson({ projectId, runId, epoch: state.epoch, generation: state.generation, commandId: command.commandId });
         const gateSnapshot = structuredClone(state.gates);
         const packet = buildDispatchPacket(state, { dispatchId, outputRef, sourceDigest: state.sourceDigest, sourceSnapshotRef: input.sourceSnapshotRef, gateSnapshot, execution }, featureSnapshot);
         const dispatch = { dispatchId, featureId: feature.id, featureSnapshot, epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest, sourceSnapshotRef: input.sourceSnapshotRef, gateSnapshot, execution, packetDigest: digestJson(packet), outputRef, status: 'requested', requestedAt: this.now(), runtimePluginId: input.runtimePluginId ?? null };
@@ -311,7 +330,6 @@ export class HarnessKernel {
       });
       state.status = deriveStatus(state, profile);
       return { dispatches };
-    });
   }
 
   async bindLease(projectId, runId, input, command) {
@@ -610,6 +628,13 @@ export class HarnessKernel {
 
   async recover(projectId, runId, input, command, capability = null) {
     const verifiedEvidence = new Map();
+    let registrationHold = null;
+    if (input.verifiedRegistrationHoldRef) {
+      assert(input.mode === 'ordinary-resume' && capability === verifiedRegistrationHoldCapability,
+        'VERIFIED_REGISTRATION_HOLD_REQUIRED', 'A registration hold requires the scoped maintenance entrypoint.');
+      registrationHold = await loadVerifiedRegistrationHold(this.evidenceStore,
+        await this.authorityStore.read(projectId, runId), input.verifiedRegistrationHoldRef);
+    }
     let recoveryVerification = null;
     let recoveryResolution = null;
     if (input.rollbackSnapshotRef) {
@@ -632,6 +657,17 @@ export class HarnessKernel {
     return this.authorityStore.transact(projectId, runId, { expectedRevision: command.expectedRevision, commandId: command.commandId, payload: input }, state => {
       assertMutableRun(state);
       assert(['ordinary-resume', 'hard-recovery'].includes(input.mode), 'RECOVERY_MODE_INVALID', 'Recovery mode must be ordinary-resume or hard-recovery.');
+      if (registrationHold) {
+        const { proof, claim } = registrationHold;
+        const leases = state.leases.filter(activeLease);
+        const dispatches = state.dispatches.filter(activeDispatch);
+        assert(state.authorityDigest === proof.priorAuthorityDigest && state.revision === proof.priorRevision
+          && state.sourceDigest === claim.fromSourceDigest && !state.metadata.operatorStop?.requested
+          && !state.decisions.some(item => item.action === 'freeze-execution' && item.decision === 'approved')
+          && leases.length === 1 && leases[0].leaseId === proof.leaseId
+          && dispatches.length === 1 && dispatches[0].dispatchId === claim.dispatchId,
+        'VERIFIED_REGISTRATION_HOLD_STALE', 'Run source, stop state or active transport changed after preparation.');
+      }
       if (input.mode === 'hard-recovery') {
         assert(recoveryVerification.authorityEpoch === state.epoch && recoveryVerification.authorityGeneration === state.generation && recoveryVerification.targetEpoch === state.epoch + 1, 'RECOVERY_VERIFICATION_CONTEXT_MISMATCH', 'Recovery verification Receipt does not match the current Authority epoch and generation.');
         assert(recoveryVerification.assessmentDigest === input.assessmentDigest && recoveryVerification.sourceDigest === input.sourceDigest, 'RECOVERY_VERIFICATION_CONTEXT_MISMATCH', 'Hard recovery inputs do not match the verified Capsule.');
@@ -673,6 +709,14 @@ export class HarnessKernel {
         state.metadata.lastRecoveryDecisionId = input.authorityDecisionId;
       }
       event(state, 'run.recovered', { mode: input.mode, previous: archive, epoch: state.epoch, generation: state.generation }, this.now);
+      if (registrationHold) {
+        const { claim, proof } = registrationHold;
+        state.sourceDigest = claim.toSourceDigest;
+        state.metadata.verifiedRegistrationHold = claim;
+        state.evidenceRefs = [...new Set([...state.evidenceRefs, claim.evidenceRef,
+          proof.checkpointRef ?? proof.nativeHandoff.timeoutEvidenceRef, ...proof.checkRefs])];
+        event(state, 'workspace.verified-registration-held', claim, this.now);
+      }
       state.status = deriveStatus(state, this.profile(state.profile.id));
       return { epoch: state.epoch, generation: state.generation, status: state.status };
     });
@@ -742,9 +786,9 @@ export class HarnessKernel {
   async scheduleIntervention(projectId, runId, input, command) {
     const evidence = await this.evidenceStore.read(input.evidenceRef);
     return this.authorityStore.transact(projectId, runId,
-      { expectedRevision: command.expectedRevision, commandId: command.commandId, payload: input }, state => {
+      { expectedRevision: command.expectedRevision, commandId: command.commandId, payload: input }, async state => {
         assertMutableRun(state);
-        const result = reserveIntervention(state, input, evidence, this.now);
+        const result = await reserveIntervention(state, input, evidence, this.now, this.evidenceStore, this.authorityStore);
         event(state, 'execution.intervention-reserved', { ...result, sourceFeatureId: input.sourceFeatureId, evidenceRef: input.evidenceRef }, this.now);
         state.status = deriveStatus(state, this.profile(state.profile.id));
         return result;
@@ -815,7 +859,8 @@ export class HarnessKernel {
       }
       feature.state = 'pending';
       feature.reopenedAt = this.now();
-      feature.reopenReason = input.reason;
+      feature.reopenReason = feature.reopenReason?.startsWith('execution-access-serial-fallback:')
+        ? `${feature.reopenReason}\n${input.reason}` : input.reason;
       delete feature.blocker;
       event(state, 'feature.reopened', { featureId: feature.id, reason: input.reason }, this.now);
       state.status = deriveStatus(state, this.profile(state.profile.id));
@@ -843,8 +888,28 @@ export class HarnessKernel {
   }
 
   async supersedeRun(projectId, runId, input, command) {
+    const pendingTarget = input.pendingReplacement
+      ? await this.authorityStore.read(projectId, input.pendingReplacement.replacementRunId, { required: false }) : null;
     return this.authorityStore.transact(projectId, runId, { expectedRevision: command.expectedRevision, commandId: command.commandId, payload: input }, state => {
-      assert(!terminalRun(state), 'RUN_NOT_SUPERSEDABLE', `Run cannot be superseded from status ${state.status}.`);
+      const pending = input.pendingReplacement;
+      if (pending) {
+        const carry = state.metadata?.completionCarryover;
+        assert(state.status === 'superseded' && !pendingTarget
+          && !state.leases.some(activeLease) && !state.dispatches.some(activeDispatch)
+          && state.metadata.supersededByRunId === pending.replacementRunId
+          && state.metadata.supersedePlanDigest === pending.planDigest
+          && carry?.plan?.carryoverDigest === pending.carryoverDigest
+          && carry.plan.carryoverDigest === completionCarryoverDigest(carry.plan)
+          && carry.plan.replacementRunId === pending.replacementRunId
+          && carry.plan.replacementPlanDigest === pending.planDigest
+          && carry.replacementPlan?.planDigest === pending.planDigest
+          && input.replacementRunId !== pending.replacementRunId && !input.completionCarryover,
+        'RUN_PENDING_REPLACEMENT_CHANGED', 'Only an exact unstarted sealed replacement may be redirected.');
+        state.metadata.retiredPendingReplacement = { ...cloneJson(pending), reason: state.metadata.supersededReason,
+          completionCarryover: carry };
+        delete state.metadata.completionCarryover;
+        event(state, 'run.pending-replacement-retired', pending, this.now);
+      } else assert(!terminalRun(state), 'RUN_NOT_SUPERSEDABLE', `Run cannot be superseded from status ${state.status}.`);
       assert(input.replacementRunId && input.planDigest, 'RUN_SUPERSEDE_CONTEXT_REQUIRED', 'Run supersede requires a replacement Run ID and Command Plan digest.');
       if (input.completionCarryover) {
         const carried = input.completionCarryover;

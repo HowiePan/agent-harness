@@ -1,6 +1,7 @@
 import { assert } from '../../common/errors.mjs';
 import { digestJson } from '../../common/canonical.mjs';
 import { validateStagedBatch, isDevelopmentCheck, stagedDeliveryInstructions } from './staged-delivery.mjs';
+import { validateExecutionAccess } from '../../common/execution-access.mjs';
 
 export const DELIVERY_BATCH_POLICY = 'bounded-delivery/2';
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -35,6 +36,15 @@ export const validateDeliveryBatches = (proposal, { maxBatches = 20, obligations
     visit(id); seen.delete(id); return seen;
   };
   for (const batch of batches) {
+    if (batch.verificationWindow) assert(batch.verificationWindow.version === 'verification-window/1'
+      && text(batch.verificationWindow.reason)
+      && Object.keys(batch.verificationWindow).every(key => ['version', 'reason'].includes(key)),
+    'VERIFICATION_WINDOW_INVALID', 'Explicitly approve one quiescent source window for sequential checks.');
+    if (batch.executionAccess) {
+      validateExecutionAccess(batch.executionAccess);
+      assert(batch.executionAccess.writePaths.every(value => batch.writePaths.some(root => under(value, root))),
+        'EXECUTION_ACCESS_INVALID', 'Execution write reservations must belong to this approved batch.');
+    }
     assert(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(batch.id) && text(batch.objective)
       && ['acceptance', 'verification', 'obligationIds', 'allowedPaths', 'writePaths', 'dependsOn'].every(key => list(batch[key]))
       && batch.acceptance.length && batch.verification.length && batch.obligationIds.length && batch.allowedPaths.length
@@ -113,4 +123,8 @@ export const deliveryPlanningInstructions = [
   'Distinct deliveries become distinct native Agent Features with a shared budget ancestry. Independent deliveries may run in parallel only within authorized conflict-free paths and Descriptor limits. A completed delivery never means the original Feature is fully accepted.',
   'Use focused checks with material code changes. Put full-Feature checks at convergence and preserve version Gates in Project policy; do not schedule the whole-project suite for every certificate cohort. Complete proof-input ordering and valid success reuse prevent repetitive broad checks without reducing acceptance.',
   '90% concerns applicability across development scenarios and versions, never single-dispatch completion or a workload quota. Record exceptional scenarios and their fallback without claiming statistical future coverage.',
+  'Audit current-source remaining work before splitting. Review same-owner deliveries that fit together, preserve necessary external milestones, and reject merging that creates cycles or removes repair reserve. Distinguish production migration from preparation, verification and mechanical aggregation. Do not pad estimates or add infrastructure to justify a split.',
+  'For shared-workspace concurrency, new batches may approve executionAccess {version:"execution-access/1",readPaths:[complete source reads],writePaths:[reserved source writes],reason}. Declare actual read/write conflicts, shared entry/config/schema writers and artifact resources. These are temporary concurrency reservations, not project permission grants. Preserve independent batches for parallel dispatch and use implementation milestones instead of unnecessary full-proposal barriers. Missing declarations keep serial safety.',
+  'A batch may approve verificationWindow {version:"verification-window/1",reason} for sequential Host checks after all source writers are terminal. The first command captures the group source; each subsequent command reuses the preceding fresh post-check source snapshot and still captures a fresh post-check snapshot and all its own inputs/tools/outputs. Drift stops the group. Keep per-command receipts, exact sealed inputs and final fresh command execution; never use timestamps as content evidence.',
+  'Keep cargo/build caches reusable and separate from invocation evidence; new checks must not require cold compilation solely to obtain a fresh receipt. Audit actual transitive compile/run/package scope. Move broad platform, historical, performance and publishing preparation behind production architecture readiness where original safety and exit obligations permit. Provide a before/after batch and dependency explanation in the amendment review.',
 ];

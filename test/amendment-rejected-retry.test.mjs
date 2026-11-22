@@ -123,6 +123,52 @@ const scopeCorrectionFixture = () => {
   return { original, state, args, records, final };
 };
 
+test('a native diagnostic failure permits one runtime replacement of the exact rejected draft', async () => {
+  const { state, args, records, final } = reconciliationFixture();
+  state.metadata.continuousExecution = { version: 'continuous-execution/1', sameStrategyFailures: 2 };
+  const blocked = state.submissions[2];
+  const blockedEvidence = records[blocked.evidenceRefs[0]];
+  blockedEvidence.bytes = Buffer.from(JSON.stringify({ ...JSON.parse(blockedEvidence.bytes), result: blocked.result }));
+  const diagnostic = state.submissions.at(-1), dispatch = state.dispatches.at(-1), probe = state.features.at(-1);
+  probe.state = 'failed-budget';
+  diagnostic.result = { status: 'failed', failureClass: 'runtime-provider', changedFiles: [],
+    blocker: { kind: 'runtime-provider', code: 'CODEX_COLLABORATION_AGENT_FAILED' } };
+  diagnostic.submissionDigest = digestJson(withoutKeys(diagnostic, ['submissionDigest']));
+  Object.assign(dispatch, { featureId: probe.id, sourceDigest: state.sourceDigest,
+    runtimePluginId: 'codex-conversation-runtime', packetDigest: 'packet', sourceSnapshotRef: 'diagnostic-input',
+    execution: { result: { contractDigest: 'contract' } } });
+  state.leases.push({ dispatchId: dispatch.dispatchId, status: 'committed', agentId: 'agent',
+    runtimeReceipt: { prompt: { promptDigest: 'prompt' } } });
+  const receipt = { kind: 'host-terminal-failure-receipt', version: '1.0', agentId: 'agent', dispatchId: dispatch.dispatchId,
+    packetDigest: 'packet', promptDigest: 'prompt', resultContractDigest: 'contract', code: diagnostic.result.blocker.code,
+    resultDigest: digestJson(diagnostic.result), observationRequestDigest: 'observation' };
+  receipt.receiptDigest = digestJson(receipt);
+  const observed = { provider: 'codex-host', operation: 'result', agentId: receipt.agentId, dispatchId: receipt.dispatchId,
+    terminalFailureDigest: receipt.receiptDigest, resultDigest: receipt.resultDigest, observationRequestDigest: receipt.observationRequestDigest };
+  const payload = { result: diagnostic.result, runtimeEvidence: { hostTerminalFailure: receipt, hostResultReceipt: observed },
+    sourceSnapshotRef: dispatch.sourceSnapshotRef, inputSourceDigest: state.sourceDigest, outputSourceDigest: state.sourceDigest };
+  const key = diagnostic.evidenceRefs[0];
+  records[key] = { metadata: { projectId: state.projectId, runId: state.runId, featureId: probe.id,
+    dispatchId: dispatch.dispatchId }, bytes: Buffer.from(JSON.stringify(payload)) };
+  const verify = () => verifyBlockedDraftArtifacts({ drafts: [state], snapshot: final,
+    evidenceStore: { read: async ref => records[ref] }, artifactRoot: state.metadata.planRevision.amendmentScope.artifactRoot });
+  const retry = selectAmendmentRetry(args);
+  assert.equal(retry.preservedDraft.providerFailure.submissionId, diagnostic.submissionId);
+  assert.equal(retry.preservedDraft.reviewRoundsUsed, 1);
+  assert.equal(retry.preservedDraft.openFindings.length, 2);
+  assert.equal(diagnosedAmendmentScopeEvidence(state), null);
+  assert.equal(selectAmendmentRetry({ ...args, artifactDigest: state.artifactDigest }), null);
+  assert.throws(() => selectAmendmentRetry({ ...args, request: { ...args.request, purpose: 'changed request' } }),
+    { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
+  await verify();
+  observed.terminalFailureDigest = 'wrong-receipt';
+  records[key].bytes = Buffer.from(JSON.stringify(payload));
+  await assert.rejects(verify(), { code: 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID' });
+  state.metadata.planRevision.replacesAmendment = retry;
+  assert.equal(rejectedAmendmentDraftEvidence(state), null);
+  assert.throws(() => selectAmendmentRetry(args), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
+});
+
 test('a diagnosed registered batch correction retains rejected ancestry and review allowance across another Run', () => {
   const { state, args } = scopeCorrectionFixture();
   const before = digestJson(state), ref = selectAmendmentRetry(args);
@@ -141,6 +187,92 @@ test('a diagnosed registered batch correction retains rejected ancestry and revi
   assert.throws(() => selectAmendmentRetry({ ...args, request: { target: args.intent.target,
     amendmentScope: state.metadata.planRevision.amendmentScope }, scope: state.metadata.planRevision.amendmentScope }),
   { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
+});
+
+test('a verified scope change can carry the original amendment review without an intermediate replacement', () => {
+  const { original, state: replacement, args } = scopeCorrectionFixture();
+  const revision = original.metadata.planRevision;
+  revision.parentPlan = replacement.metadata.planRevision.parentPlan;
+  revision.amendmentScope = replacement.metadata.planRevision.amendmentScope;
+  const diagnosis = original.submissions.at(-1);
+  diagnosis.result.outputs.diagnosis.value.conclusion = 'contract-change';
+  diagnosis.result.outputs.diagnosis.value.repairPaths = [];
+  diagnosis.submissionDigest = digestJson(withoutKeys(diagnosis, ['submissionDigest']));
+  const request = { ...args, states: [original], artifactDigest: original.artifactDigest };
+  const before = digestJson(original);
+  const ref = selectAmendmentRetry(request);
+  assert.equal(ref.preservedDraft.rejectedReview.originRunId, original.runId);
+  assert.equal(ref.preservedDraft.reviewRoundsUsed, 1);
+  assert.deepEqual(ref.preservedDraft.openFindings, original.findings);
+  assert.equal(ref.preservedDraft.scopeCorrection.submissionId, diagnosis.submissionId);
+  const plan = { intent: { ...args.intent, planRevision: { ...revision, amendmentScope: args.scope,
+    changeRequestDigest: digestJson(args.request), replacesAmendment: ref } } };
+  assert(matchesAmendmentRetry(original, plan));
+  assert.equal(digestJson(original), before);
+  assert.throws(() => selectAmendmentRetry({ ...request, request: args.request,
+    scope: revision.amendmentScope, artifactDigest: '3'.repeat(64) }), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
+});
+
+const reviewedAgainFixture = () => {
+  const { original, state: prior, args: priorArgs } = scopeCorrectionFixture();
+  const state = structuredClone(original);
+  state.runId = 'reviewed-again';
+  const revision = state.metadata.planRevision;
+  revision.replacesAmendment = prior.metadata.planRevision.replacesAmendment;
+  revision.amendmentScope = structuredClone(priorArgs.scope);
+  revision.parentPlan = structuredClone(prior.metadata.planRevision.parentPlan);
+  revision.parentPlan.proposedFeatures[0].deliveryBatches[0].checks = [{ command: ['runner', 'compile'] }];
+  revision.parentPlan.proposedFeatures[0].deliveryBatches[0].verification = ['runner compile'];
+  state.findings = structuredClone(prior.findings);
+  const [planner, review, , diagnostic] = state.submissions;
+  const rehash = row => { row.submissionDigest = digestJson(withoutKeys(row, ['submissionDigest'])); };
+  const baseRequest = { target: priorArgs.intent.target, amendmentScope: structuredClone(revision.amendmentScope) };
+  revision.changeRequestDigest = digestJson(baseRequest);
+  planner.result.outputs.amendment.value.changeRequestDigest = revision.changeRequestDigest;
+  planner.result.outputs.amendment.value.deltaRef.path = 'docs/amend/second-candidate.json';
+  review.result.outputs['plan-review'].value.reviewedFeatureIds = revision.amendmentScope.featureIds;
+  review.result.checkpoints = [{ id: 'mapping', status: 'open', summary: 'New distinction required', evidence: ['command'] }];
+  delete review.result.findings;
+  Object.assign(diagnostic.result.outputs.diagnosis.value, { conclusion: 'contract-change', repairPaths: [] });
+  [planner, review, diagnostic].forEach(rehash);
+  const scope = structuredClone(revision.amendmentScope);
+  const batch = '/proposedFeatures/0/deliveryBatches/0';
+  const added = [`${batch}/checks/0/command/2`, `${batch}/verification/0`];
+  scope.planPointers.push(...added);
+  scope.documents[0].allowedPointers.push(...added);
+  return { state, original, review, rehash, args: { ...priorArgs, states: [state],
+    scope, request: { ...baseRequest, amendmentScope: scope } } };
+};
+
+test('a later rejected candidate can append one check argument and its matching verification text', () => {
+  const { state, original, review, args } = reviewedAgainFixture();
+  const before = digestJson(state);
+  const ref = selectAmendmentRetry(args);
+  assert.equal(ref.preservedDraft.deltaRef.path, 'docs/amend/second-candidate.json');
+  assert.equal(ref.preservedDraft.reviewRoundsUsed, 2);
+  assert.equal(ref.preservedDraft.rejectedReview.originRunId, original.runId);
+  assert.deepEqual(ref.preservedDraft.rejectedReview.submission, original.submissions[1]);
+  assert.deepEqual(ref.preservedDraft.latestRejectedReview.checkpoints, review.result.checkpoints);
+  assert.deepEqual(ref.preservedDraft.openFindings, state.findings);
+  assert(matchesAmendmentRetry(state, { harness: { artifactDigest: args.artifactDigest }, intent: {
+    ...args.intent, planRevision: { ...state.metadata.planRevision, amendmentScope: args.scope,
+      changeRequestDigest: digestJson(args.request), replacesAmendment: ref } } }));
+  assert.equal(digestJson(state), before);
+});
+
+test('later review correction rejects changed Findings, argument replacements and mismatched mirrors', () => {
+  for (const mutate of [
+    ({state}) => { state.findings[0].summary = 'Changed claim'; },
+    ({review, rehash}) => { review.result.outputs['plan-review'].value.findings.pop(); rehash(review); },
+    ({args}) => { args.scope.planPointers.splice(-2, 1, '/proposedFeatures/0/deliveryBatches/0/checks/0/command/1');
+      args.scope.documents[0].allowedPointers.splice(-2, 1, args.scope.planPointers.at(-2)); },
+    ({args}) => { args.scope.planPointers.splice(-1, 1, '/proposedFeatures/0/deliveryBatches/0/verification/1');
+      args.scope.documents[0].allowedPointers.splice(-1, 1, args.scope.planPointers.at(-1)); },
+    ({args}) => { args.scope.documents[0].allowedPointers.pop(); },
+  ]) {
+    const row = reviewedAgainFixture(); mutate(row);
+    assert.throws(() => selectAmendmentRetry(row.args), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
+  }
 });
 
 test('diagnosed batch corrections reject unbound claims, scope drift, completed work and allowance resets', () => {

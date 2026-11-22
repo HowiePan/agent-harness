@@ -77,9 +77,15 @@ export const validateAmendmentScope = scope => {
     && new Set(scope.featureIds).size === scope.featureIds.length
     && scope.featureIds.every(id => typeof id === 'string' && id.trim())
     && Array.isArray(scope.planPointers) && Array.isArray(scope.documents) && scope.documents.length <= 16
-    && Object.keys(scope).every(key => ['version', 'artifactRoot', 'featureIds', 'planPointers', 'documents', 'baselineCompatibilityPaths', 'featureSplits', 'batchPolicy'].includes(key))
+    && Object.keys(scope).every(key => ['version', 'artifactRoot', 'featureIds', 'planPointers', 'documents', 'baselineCompatibilityPaths', 'featureSplits', 'batchPolicy', 'completedFeatureRevalidations'].includes(key))
     && (scope.baselineCompatibilityPaths ?? []).every(safePath),
   'PLAN_AMENDMENT_SCOPE_REQUIRED', 'Amend requires an explicit registered, bounded amendmentScope.');
+  const revalidations = scope.completedFeatureRevalidations ?? [];
+  assert(Array.isArray(revalidations) && new Set(revalidations.map(row => row?.featureId)).size === revalidations.length
+    && revalidations.every(row => row && Object.keys(row).sort().join(',') === 'featureId,proposalDigest,submissionId'
+      && scope.featureIds.includes(row.featureId) && hash(row.proposalDigest)
+      && typeof row.submissionId === 'string' && row.submissionId.trim()),
+  'PLAN_AMENDMENT_REVALIDATION_INVALID', 'Explicit revalidation requires the original proposal digest and completed Submission.');
   validateFeatureSplitScope(scope);
   for (const path of scope.planPointers) {
     tokens(path);
@@ -178,6 +184,14 @@ export const applyPlanAmendment = (revision, patch, options) => {
     return { ...doc, ...matches[0] };
   });
   const base = revision.parentPlan;
+  for (const entry of scope.completedFeatureRevalidations ?? []) {
+    const original = base.proposedFeatures.find(row => row.id === entry.featureId);
+    const completions = (revision.implementationBaselines ?? []).flatMap(row => row.completed ?? [])
+      .filter(row => row.proposalId === entry.featureId);
+    assert(original && digestJson(original) === entry.proposalDigest && completions.length === 1
+      && completions[0].proposalDigest === entry.proposalDigest && completions[0].submissionId === entry.submissionId,
+    'PLAN_AMENDMENT_REVALIDATION_INVALID', 'Revalidation must bind the verified original completion; it cannot grant inherited completion.');
+  }
   assert(scope.featureIds.every(id => base.proposedFeatures.some(item => item.id === id)),
     'PLAN_AMENDMENT_SCOPE_VIOLATION', 'An affected Feature is absent from the approved base.');
   let next = applyAmendmentChanges(base, patch.changes, scope.planPointers, options);

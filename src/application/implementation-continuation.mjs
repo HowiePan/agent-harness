@@ -8,6 +8,7 @@ import { buildImplementationWorkBatch } from './implementation-work-batch.mjs';
 import { validateDeliveryBatches, DELIVERY_BATCH_POLICY } from '../flows/delivery-lifecycle/delivery-batches.mjs';
 import { deliveryBatchFeedback } from '../flows/delivery-lifecycle/delivery-feedback.mjs';
 import { bindContinuationVerificationInputs } from './verification-input-bindings.mjs';
+import { registeredVerificationOutputs } from './registered-verification-outputs.mjs';
 import { fingerprintDeliveryPaths } from './delivery-verification.mjs';
 import { mergeImplementationObligations } from './implementation-obligations.mjs';
 import {submissionAttempt} from '../kernel/attempt-budget.mjs';
@@ -18,7 +19,7 @@ const obligation = (kind, key, detail) => ({ id: `obligation:${digestJson({ kind
 const completed = checkpoint => checkpoint.status === 'completed' && checkpoint.evidence?.length > 0;
 
 /** Resolve only hash-pinned local plan data, never a conversational replacement plan. */
-export const buildImplementationContinuation = async (state, feature, workspaceRoot, { readPinnedBytes = null, excluded = [], requiredEvidenceInputs = [] } = {}) => {
+export const buildImplementationContinuation = async (state, feature, workspaceRoot, { readPinnedBytes = null, excluded = [], requiredEvidenceInputs = [], project = null } = {}) => {
   const proposal = feature.metadata?.deliveryOwnerProposal ?? feature.metadata?.approvedProposal;
   if (feature.metadata?.stage !== 'implementation' || !proposal) return null;
   const typed = feature.metadata.approvedDeliveryPlan;
@@ -216,7 +217,8 @@ export const buildImplementationContinuation = async (state, feature, workspaceR
   const additionalChecks = batch?.phase === 'convergence' ? state.features.filter(item => item.logicalRoot === feature.logicalRoot
     && item.id !== feature.id && item.state === 'completed').flatMap(item => item.metadata?.deliveryBatch?.checks ?? []) : [];
   return bindContinuationVerificationInputs({ continuation, feature, workspaceRoot, excluded, additionalChecks,
-    projectFilePolicy:state.metadata?.projectFilePolicy,continuousExecution:state.metadata?.continuousExecution });
+    projectFilePolicy:state.metadata?.projectFilePolicy, continuousExecution:state.metadata?.continuousExecution,
+    effectiveCheck: registeredVerificationOutputs(state, project) });
 };
 
 /** A partial milestone report is continuation evidence, never final acceptance. */

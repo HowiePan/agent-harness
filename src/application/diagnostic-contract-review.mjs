@@ -18,7 +18,7 @@ export const contractReviewSchema = {type:'object',additionalProperties:false,
         requiredDecision:text,missingInputs:{type:'array',maxItems:32,items:text},nextAction:text}}
   }};
 
-export const assessContractReview = ({value,parent,sourceSubmissionId,submissions=[],required=false,blocked=false}) => {
+export const assessContractReview = ({value,parent,sourceSubmissionId,submissions=[],required=false,blocked=false,dependencyRepairPending=false}) => {
   if(!required)return {};
   const review=value.contractReview;
   const issue=instruction=>({contractReviewVerified:false,issue:{code:'CONTRACT_APPLICABILITY_REVIEW_REQUIRED',instruction}});
@@ -26,8 +26,12 @@ export const assessContractReview = ({value,parent,sourceSubmissionId,submission
   const criteria=parent.acceptance??[];
   if(review.version!=='contract-applicability/1'||review.criteria.length!==criteria.length
     ||review.criteria.some((c,i)=>c.index!==i||c.criterion!==criteria[i]||!c.interpretation?.trim()
-      ||!c.evidencePaths.length||c.evidencePaths.some(p=>!value.evidence.some(e=>e.path===p))))
+      ||!c.evidencePaths.length))
     return issue('Bind each criterion once, in original order and verbatim, with current source evidence and a version-aware interpretation. Do not combine independent obligations into stronger historical requirements.');
+  for(const criterion of review.criteria){
+    const missing=criterion.evidencePaths.filter(path=>!value.evidence.some(entry=>entry.path===path));
+    if(missing.length)return issue(`Criterion ${criterion.index} references paths absent from diagnosis.value.evidence: ${JSON.stringify(missing)}. Bind each current source file there with its required source digest; observations alone do not bind criterion evidence. Keep non-authoritative external observations separate and preserve the original criterion.`);
+  }
   const alternatives=review.alternatives??[],actions=value.resolutionActions??[];
   // A review can also explain rejected or remaining strategies. Those entries
   // carry no execution authority: only resolutionActions are prepared below.
@@ -42,7 +46,8 @@ export const assessContractReview = ({value,parent,sourceSubmissionId,submission
     return issue('Complete bounded read-only interpretation and baseline applicability analysis inside this diagnosis before escalating. If evidence cannot resolve it, identify the exact conflicting readings and necessary human contract decision as contract-change.');
   if(review.criteria.some(c=>c.applicability==='contract-change')&&value.conclusion!=='contract-change')
     return issue('A material acceptance difference requires conclusion contract-change and an exact minimal decision; it cannot become an in-scope waiver.');
-  if(blocked&&(alternatives.some(a=>a.state==='remaining')||!review.escalation?.requiredDecision?.trim()
+  // While a verified dependency return is pending, this assessment cannot stop the workflow.
+  if(blocked&&!dependencyRepairPending&&(alternatives.some(a=>a.state==='remaining')||!review.escalation?.requiredDecision?.trim()
     ||!review.escalation?.nextAction?.trim()))
     return issue('Execute or schedule feasible authorized actions before stopping. For a genuine boundary, identify the precise missing input/decision and concrete next action; do not stop on a proposed but unattempted local resolution.');
   return {contractReviewVerified:true,contractReview:structuredClone(review)};

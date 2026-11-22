@@ -140,7 +140,7 @@ const parseTerminalResult = (task, agentId) => {
   throw Object.assign(new Error(`Codex collaboration task has no terminal result: ${agentId}`), { code: 'CODEX_COLLABORATION_RESULT_UNAVAILABLE' });
 };
 
-export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dataRoot, sessionId = `codex_collaboration_${randomUUID()}`, now = () => new Date().toISOString(), waitTimeoutMs = 60000, readSettledObservation = null } = {}) => {
+export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dataRoot, sessionId = `codex_collaboration_${randomUUID()}`, now = () => new Date().toISOString(), waitTimeoutMs = 60000, observeAfterLocalWait = false, readSettledObservation = null } = {}) => {
   if (typeof exchange !== 'function') throw Object.assign(new Error('Codex collaboration Host Adapter requires a trusted host exchange.'), { code: 'CODEX_COLLABORATION_EXCHANGE_REQUIRED' });
   nonEmpty(controlRoot, 'CODEX_COLLABORATION_CONTROL_ROOT_REQUIRED', 'Codex collaboration Host Adapter requires the Control Root.');
   nonEmpty(dataRoot, 'CODEX_COLLABORATION_DATA_ROOT_REQUIRED', 'Codex collaboration Host Adapter requires the data root.');
@@ -328,6 +328,13 @@ export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dat
       return { contained: true, effectId: contained.effectId, outcome: contained.outcome };
     },
     waitVisibleAgent: async input => {
+      if (observeAfterLocalWait) {
+        // Native completion notifications may wake wait_agent without a durable
+        // wait call in the rollout. Only a fresh bound inspection proves status.
+        await new Promise(resolveWait => setTimeout(resolveWait, waitTimeoutMs));
+        const observed = await inspect({ agentId: input.agentId, expected: { dispatchId: input.dispatchId } });
+        return { status: observed.status, progress: observed.status, receipt: { provider: 'codex-host', operation: 'wait', inspectRequestDigest: observed.request.requestDigest } };
+      }
       const waited = await hostRequest({ operation: 'wait', tool: 'collaboration.wait_agent', arguments: { timeout_ms: waitTimeoutMs }, binding: { agentId: input.agentId, dispatchId: input.dispatchId } });
       exactKeys(waited.result, ['message', 'timed_out'], 'CODEX_COLLABORATION_WAIT_RESULT_INVALID', 'Codex collaboration wait_agent result has an invalid envelope.');
       if (typeof waited.result.message !== 'string' || typeof waited.result.timed_out !== 'boolean') throw Object.assign(new Error('Codex collaboration wait_agent result is invalid.'), { code: 'CODEX_COLLABORATION_WAIT_RESULT_INVALID' });

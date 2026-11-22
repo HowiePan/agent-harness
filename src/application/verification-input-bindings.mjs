@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { digestJson, sha256 } from '../common/canonical.mjs';
 import { assert } from '../common/errors.mjs';
 import { assertNoLinkPath } from '../common/paths.mjs';
+import { pathWithin } from '../common/verification-output-contract.mjs';
 import { cargoTestInputCandidate } from '../platform/workflow/gates/cargo-input-binding.mjs';
 
 const safePath = path => typeof path === 'string' && path.length > 0 && !/[\\:*?\u0000]/.test(path)
@@ -21,15 +22,18 @@ const fileStat = async (root, path) => {
 };
 
 /** Resolve logical build-target inputs, not commands, contracts or write scope. */
-export const resolveVerificationInputs = async ({ check, workspaceRoot, allowedPaths = [], forbiddenPaths = [], excluded = [], projectFilePolicy = null, continuousExecution = null }) => {
+export const resolveVerificationInputs = async ({ check, approvedCheck = check, deferGeneratedInputs = false,
+  workspaceRoot, allowedPaths = [], forbiddenPaths = [], excluded = [], projectFilePolicy = null, continuousExecution = null }) => {
   if(projectFilePolicy) {allowedPaths=projectFilePolicy.roots;forbiddenPaths=['.git','.agent-harness-data',...projectFilePolicy.protectedPaths];}
   const denied = [...forbiddenPaths, ...excluded];
   const missingInputs = [];
   const bindings = [];
   const effectiveCheck = structuredClone(check);
+  const deferred = new Set(deferGeneratedInputs ? (check.generatedInputs ?? []).flatMap(ref => ref.paths) : []);
   const manifests = check.inputs.filter(path => path === 'Cargo.toml' || path.endsWith('/Cargo.toml'));
   for (const [index, declaredPath] of check.inputs.entries()) {
-    if (await fileStat(workspaceRoot, declaredPath)) continue;
+    if (deferred.has(declaredPath) || [...deferred].some(leaf => pathWithin(leaf, declaredPath))
+      || await fileStat(workspaceRoot, declaredPath)) continue;
     const candidates = [];
     if (allowed(declaredPath, allowedPaths, denied)) for (const manifestPath of manifests) {
       if (!allowed(manifestPath, allowedPaths, denied)) continue;
@@ -47,15 +51,20 @@ export const resolveVerificationInputs = async ({ check, workspaceRoot, allowedP
     bindings.push(binding);
   }
   return { kind: 'verification-input-binding', version: '1.0.0', checkId: check.id,
-    approvedCheckDigest: digestJson(check), effectiveCheckDigest: digestJson(effectiveCheck),
+    approvedCheckDigest: digestJson(approvedCheck), effectiveCheckDigest: digestJson(effectiveCheck),
     bindings, missingInputs, effectiveCheck };
 };
 
-export const bindContinuationVerificationInputs = async ({ continuation, feature, workspaceRoot, excluded = [], additionalChecks = [], projectFilePolicy = null, continuousExecution = null }) => {
+export const bindContinuationVerificationInputs = async ({ continuation, feature, workspaceRoot, excluded = [], additionalChecks = [], projectFilePolicy = null, continuousExecution = null, effectiveCheck = check => check }) => {
   if (!continuation?.workBatch?.checks) return continuation;
   const checks = [...new Map([...continuation.workBatch.checks, ...additionalChecks].map(check => [digestJson(check), check])).values()];
-  const resolutions = await Promise.all(checks.map(check => resolveVerificationInputs({ check,
-    workspaceRoot, allowedPaths: feature.allowedPaths, forbiddenPaths: feature.forbiddenPaths, excluded,projectFilePolicy,continuousExecution })));
+  const resolutions = await Promise.all(checks.map(async check => {
+    const registered = effectiveCheck(check);
+    const resolution = await resolveVerificationInputs({ check: registered, approvedCheck: check,
+      workspaceRoot, allowedPaths: feature.allowedPaths, forbiddenPaths: feature.forbiddenPaths, excluded, projectFilePolicy,
+      continuousExecution, deferGeneratedInputs: true });
+    return registered === check ? resolution : { ...resolution, registeredOutputBindingDigest: digestJson(registered) };
+  }));
   const missing = resolutions.filter(item => item.missingInputs.length);
   return { ...continuation, workBatch: { ...continuation.workBatch,
     approvedChecks: structuredClone(continuation.workBatch.checks),
@@ -63,7 +72,9 @@ export const bindContinuationVerificationInputs = async ({ continuation, feature
     verificationInputBindings: resolutions,
     verificationInputBlockers: missing.map(({ checkId, missingInputs }) => ({ checkId, missingInputs })) },
     instructions: [...continuation.instructions,
-      'Host resolved verification input bindings are sealed in workBatch.verificationInputBindings. Use workBatch.checks; retain the approved checks unchanged. These bindings only correct a manifest-proven logical input path, never commands, obligations, scope or budget. Missing unresolved check inputs block that check, not independent feasible implementation in this batch. Do not fabricate placeholder files; preserve the exact missing-input prerequisite while completing feasible local work.'] };
+      'Host resolved verification input bindings are sealed in workBatch.verificationInputBindings. Use workBatch.checks; retain the approved checks unchanged. These bindings only correct a manifest-proven logical input path, never commands, obligations, scope or budget. Missing unresolved check inputs block that check, not independent feasible implementation in this batch. Do not fabricate placeholder files; preserve the exact missing-input prerequisite while completing feasible local work.',
+      ...(resolutions.some(({ effectiveCheck }) => effectiveCheck.outputGeneration || effectiveCheck.generatedInputs)
+        ? ['Use the verification-ready handoff for generation-bound checks. The Host allocates fresh proof directories and binds generated inputs from accepted receipts. Existing logical proof paths do not block this handoff, and future logical proof paths may be absent. Implement any required project adapter changes within the batch before handing off.'] : [])] };
 };
 
 export const assertVerificationBindingStable = (pinned, current) => {

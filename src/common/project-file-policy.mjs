@@ -1,10 +1,9 @@
 import { resolve } from 'node:path';
 import { assert } from './errors.mjs';
 import { assertNoLinkPath } from './paths.mjs';
+import { executionAccessOf, executionAccessConflict, safeProjectFile } from './execution-access.mjs';
+export { safeProjectFile } from './execution-access.mjs';
 
-export const safeProjectFile = value => typeof value === 'string' && value.length > 0
-  && !/[\\:*?\x00-\x1f]/.test(value) && !value.startsWith('/')
-  && value.split('/').every(part => part && part !== '.' && part !== '..' && !/[. ]$/.test(part));
 const comparable = value => process.platform === 'win32' ? value.toLowerCase() : value;
 const within = (root, path) => root === '.' || comparable(path) === comparable(root)
   || comparable(path).startsWith(`${comparable(root)}/`);
@@ -54,7 +53,11 @@ export const projectPathAdjustments = ({ feature, policy, changedFiles, result }
   });
 };
 
-// The native Host has no pre-write per-file claim API. Acquire a project writer
-// slot conservatively; do not pretend post-hoc changedFiles prevent collisions.
-export const projectWritersConflict = (left, right, policy) => Boolean(policy
-  && !readOnlyFeature(left) && !readOnlyFeature(right));
+// Dispatch-bound reservations coordinate native tasks; they are not OS ACLs.
+// Legacy or incomplete declarations retain the conservative project writer slot.
+export const projectWritersConflict = (left, right, policy) => {
+  if (!policy) return false;
+  const a = executionAccessOf(left), b = executionAccessOf(right);
+  if (a && b) return executionAccessConflict(a, b);
+  return !readOnlyFeature(left) || !readOnlyFeature(right);
+};

@@ -6,8 +6,10 @@ import { resolve } from 'node:path';
 import { planApprovalSnapshot, reviewedPlanProposal } from '../flows/delivery-lifecycle/plan-approval.mjs';
 import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
 import { readInterruptedWorkspaceDraft } from './interrupted-workspace-recovery.mjs';
+import { readVerifiedRegistrationHold } from '../kernel/verified-registration-hold.mjs';
 import { completionCarryoverDigest, implementationGraphDigest } from '../kernel/completion-carryover.mjs';
 import {readConfigurationSourceBridge} from './development-configuration-rebase.mjs';
+import { readVerificationOutputSourceRecovery } from './verification-output-source-recovery.mjs';
 
 const excludedPath = (path, excluded) => excluded.some(entry => {
   const normalized = String(entry).replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/$/, '');
@@ -204,18 +206,25 @@ export const assessRecoveredImplementationContinuation = async ({ planRun, planA
   }
   for (const origin of priorRuns ?? []) {
     const binding = origin.metadata?.approvedPlan;
-    if (!origin.metadata?.interruptedWorkspaceDraft || origin.projectId !== planRun.projectId
+    if (origin.projectId !== planRun.projectId
       || binding?.runId !== planRun.runId || binding.planDigest !== planArtifact.planDigest
       || binding.artifactDigest !== planArtifact.artifactDigest
       || resolve(origin.metadata?.workspace?.root ?? '') !== resolve(workspaceRoot)) continue;
-    verifiedSourceRecoveries.push(await readInterruptedWorkspaceDraft({ state: origin, evidenceStore,
-      controlRoot, dataRoot, readHostEffect }));
+    if (origin.metadata.verificationOutputSourceRecovery)
+      verifiedSourceRecoveries.push(await readVerificationOutputSourceRecovery(origin, evidenceStore));
+    if (origin.metadata.interruptedWorkspaceDraft)
+      verifiedSourceRecoveries.push(await readInterruptedWorkspaceDraft({ state: origin, evidenceStore,
+        controlRoot, dataRoot, readHostEffect }));
+    if (origin.metadata.verifiedRegistrationHold)
+      verifiedSourceRecoveries.push((await readVerifiedRegistrationHold(origin, evidenceStore)).claim);
   }
   if (verifiedSourceRecoveries.length) {
     const verified = assessVerifiedImplementationContinuation({ planRun, planArtifact, priorRuns,
       currentSourceDigest: currentSnapshot.digest, workspaceRoot, implementationFeatures, verifiedSourceRecoveries, projectFilePolicy });
-    if (verified) return { ...verified, mode: verifiedSourceRecoveries.some(item=>item.kind==='configuration-only')
-      ? 'verified-implementation-with-configuration-rebase' : 'verified-implementation-with-interrupted-draft',
+    if (verified) return { ...verified, mode: verifiedSourceRecoveries.some(item => item.kind === 'verification-output-source-recovery')
+      ? 'verified-implementation-with-verification-output-recovery'
+      : verifiedSourceRecoveries.some(item => item.kind === 'configuration-only')
+        ? 'verified-implementation-with-configuration-rebase' : 'verified-implementation-with-interrupted-draft',
       draftEvidenceRefs: verifiedSourceRecoveries.map(item => item.evidenceRef) };
   }
   for (const run of priorRuns ?? []) {

@@ -19,6 +19,7 @@ import { resolveProbeSessionId, runLocalSourceHostProbe } from '../integrations/
 import { createLocalSourceLifecycleCommand } from '../integrations/codex/agent-harness-codex/scripts/local-source-lifecycle-intent.mjs';
 import { decodeVisibleLifecycleIntent } from '../integrations/codex/agent-harness-codex/lib/visible-lifecycle-intent.mjs';
 import { resolveVisibleLifecycleIntentArgument } from '../integrations/codex/agent-harness-codex/lib/visible-lifecycle-intent-reference.mjs';
+import { monitorVisibleCoordination } from '../integrations/codex/agent-harness-codex/lib/visible-coordination-monitor.mjs';
 
 
 test('source-linked project hooks route native tool evidence without a packaged plugin binding', async t => {
@@ -50,6 +51,25 @@ test('source-linked project hooks route native tool evidence without a packaged 
   assert.match(hooks.hooks.UserPromptSubmit[0].hooks[0].command, /local-source-hook\.mjs/);
   assert.equal(hooks.hooks.UserPromptSubmit[0].hooks[0].timeout, 120);
   assert.equal(hooks.hooks.UserPromptSubmit[0].hooks[0].additionalContextLimit, 8000);
+  assert.equal(hooks.hooks.Stop[0].hooks[0].command, hooks.hooks.UserPromptSubmit[0].hooks[0].command);
+  const commandEvent = { hook_event_name: 'UserPromptSubmit', prompt: 'h:local local-debug implement fixture-v1',
+    cwd: projectRoot, session_id: 'local-source-session', turn_id: 'implement-turn' };
+  const { hookSpecificOutput } = await handleLocalSourceHook(commandEvent, { bindingsDir });
+  const monitorIntent = await resolveVisibleLifecycleIntentArgument(JSON.parse(hookSpecificOutput.additionalContext.split('解析结果：').at(-1)).coordinationIntent);
+  const stopEvent = { ...commandEvent, hook_event_name: 'Stop' };
+  const stop = (overrides = {}) => handleLocalSourceHook({ ...stopEvent, ...overrides }, { bindingsDir });
+  assert.deepEqual(await stop(), {});
+  await assert.rejects(monitorVisibleCoordination(monitorIntent, async () => {
+    const continuation = await stop();
+    assert.equal(continuation.decision, 'block');
+    assert.match(continuation.reason, new RegExp(monitorIntent.commandId));
+    assert.deepEqual(await stop({ turn_id: 'unrelated-turn' }), {});
+    assert.deepEqual(await stop({ session_id: 'unrelated-session' }), {});
+    assert.deepEqual(await stop({ cwd: dataRoot }), {});
+    assert.deepEqual(await stop({ stop_hook_active: true }), {});
+    throw new Error('coordinator exit');
+  }), /coordinator exit/);
+  assert.deepEqual(await stop(), {});
   if (process.platform === 'win32') {
     const command = hooks.hooks.UserPromptSubmit[0].hooks[0].commandWindows;
     assert.match(command, /^& "/);

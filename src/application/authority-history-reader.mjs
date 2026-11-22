@@ -23,10 +23,21 @@ export const readVerifiedRunRecord = async (store, projectId, runId, { required 
   return state;
 };
 
+/** Read-only planning context, not a replacement Authority record. The entire
+ * original is verified first. Retain approval inputs, original identities and
+ * canonical planRevision, without command receipts or its duplicate in Intent. */
+export const readVerifiedPlanContext = async (store, projectId, runId) => {
+  const state = await readVerifiedRunRecord(store, projectId, runId);
+  const { commands: _commands, ...context } = state;
+  if (state.metadata?.commandIntent) context.metadata = { ...state.metadata,
+    commandIntent: historyCommandIdentity(state.metadata.commandIntent) };
+  return context;
+};
+
 /** Preserve every verified value; share only identical immutable string bytes.
  * Full history remains available without retaining repeated large contracts and
  * prompts in a separate string allocation for each archived Run. */
-export const readVerifiedRunHistory = async (store, projectId, { include = () => true } = {}) => {
+export const createHistoryStringInterner = () => {
   const strings = new Map();
   const intern = value => {
     if (typeof value === 'string' && value.length >= 128) {
@@ -38,15 +49,24 @@ export const readVerifiedRunHistory = async (store, projectId, { include = () =>
     }
     return value;
   };
+  return intern;
+};
+
+export const readVerifiedRunHistory = async (store, projectId, { include = () => true } = {}) => {
+  const intern = createHistoryStringInterner();
   if (!store.root || !store.runFile) return (await store.list(projectId)).filter(include).map(intern);
   const path = resolve(store.root, 'authority', safeSegment(projectId, 'projectId'));
   let entries;
   try { entries = await readdir(path, { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   const states = [];
+  const consume = async runId => {
+    const state = await readVerifiedRunRecord(store, projectId, runId, { required: false });
+    return state && include(state) ? intern(state) : null;
+  };
   for (const entry of entries.filter(item => item.isDirectory())) {
-    const state = await readVerifiedRunRecord(store, projectId, entry.name, { required: false });
-    if (state && include(state)) states.push(intern(state));
+    const selected = await consume(entry.name);
+    if (selected) states.push(selected);
   }
   return states.sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)));
 };

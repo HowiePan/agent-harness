@@ -62,6 +62,7 @@ test('a maintenance execution freeze preserves progress and prevents any new dis
   assert.deepEqual(frozen.state.attempts, before.attempts);
   assert.deepEqual(frozen.state.submissions, before.submissions);
   assert.equal(frozen.state.sourceDigest, before.sourceDigest);
-  await assert.rejects(dispatchAndBind(f, before.runId), { code: 'RUN_EXECUTION_FROZEN' });
+  // The application recovery boundary treats an approved freeze as a user stop.
+  await assert.rejects(dispatchAndBind(f, before.runId), { code: 'OPERATOR_EXECUTION_STOPPED' });
   assert.equal((await f.harness.authorityStore.list(f.projectId)).length, 1);
 });

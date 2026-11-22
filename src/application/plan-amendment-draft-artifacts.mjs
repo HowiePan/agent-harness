@@ -10,6 +10,22 @@ const within = (root, path) => path === root || path.startsWith(`${root}/`);
 
 const invalidDraft = 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID';
 
+const verifyNativeDiagnosticFailure = (draft, dispatch, value) => {
+  const receipt = value.runtimeEvidence?.hostTerminalFailure;
+  const observed = value.runtimeEvidence?.hostResultReceipt;
+  const lease = draft.leases.find(row => row.dispatchId === dispatch.dispatchId && row.status === 'committed');
+  return Boolean(lease && receipt?.kind === 'host-terminal-failure-receipt' && receipt.version === '1.0'
+    && receipt.receiptDigest === digestJson(withoutKeys(receipt, ['receiptDigest']))
+    && receipt.agentId === lease.agentId && receipt.dispatchId === dispatch.dispatchId
+    && receipt.packetDigest === dispatch.packetDigest && receipt.promptDigest === lease.runtimeReceipt?.prompt?.promptDigest
+    && receipt.resultContractDigest === dispatch.execution?.result?.contractDigest
+    && receipt.code === value.result.blocker.code && receipt.resultDigest === digestJson(value.result)
+    && observed?.provider === 'codex-host' && observed.operation === 'result'
+    && observed.agentId === receipt.agentId && observed.dispatchId === receipt.dispatchId
+    && observed.terminalFailureDigest === receipt.receiptDigest && observed.resultDigest === receipt.resultDigest
+    && observed.observationRequestDigest === receipt.observationRequestDigest);
+};
+
 const verifySubmissionArtifacts = async ({ draft, submission, dispatch, snapshot, output, evidenceStore }) => {
   const records = await Promise.all(submission.evidenceRefs.map(ref => evidenceStore.read(ref)));
   assert(records.some(record => {
@@ -150,7 +166,7 @@ export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceSt
   for (const draft of drafts) {
     const rejected = rejectedAmendmentDraftEvidence(draft);
     if (!rejected) continue;
-    for (const submission of [rejected.review, rejected.externalDiagnosis].filter(Boolean)) {
+    for (const submission of [rejected.review, rejected.externalDiagnosis, rejected.providerFailure].filter(Boolean)) {
       const dispatch = draft.dispatches.find(row => row.dispatchId === submission.dispatchId);
       const records = await Promise.all(submission.evidenceRefs.map(ref => evidenceStore.read(ref)));
       assert(submission.changedFiles?.length === 0 && submission.inputSourceDigest === submission.outputSourceDigest
@@ -161,8 +177,9 @@ export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceSt
             && record.metadata.featureId === submission.featureId && record.metadata.dispatchId === submission.dispatchId
             && value.sourceSnapshotRef === dispatch.sourceSnapshotRef
             && value.inputSourceDigest === submission.inputSourceDigest && value.outputSourceDigest === submission.outputSourceDigest
-            && digestJson(value.result) === digestJson(submission.result);
-        }), 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID', 'Rejected review and prerequisite diagnosis require their exact committed read-only Evidence.');
+            && digestJson(value.result) === digestJson(submission.result)
+            && (submission !== rejected.providerFailure || verifyNativeDiagnosticFailure(draft, dispatch, value));
+        }), invalidDraft, 'Rejected review and diagnostic attempts require their exact committed read-only Evidence.');
     }
   }
   for (const draft of drafts.filter(item => item.metadata?.unacceptedPlanningResult)) {
@@ -285,7 +302,8 @@ export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceSt
     const dispatch = draft.dispatches.find(row => row.dispatchId === submission.dispatchId);
     const invalid = 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID';
     const rejected = rejectedAmendmentDraftEvidence(draft);
-    const rejectedResult = rejected && [rejected.planner.submissionId, rejected.blocked.submissionId].includes(submission.submissionId);
+    const rejectedResult = rejected && (submission === rejected.planner || submission === rejected.blocked
+      || rejected.earlierPlanners?.includes(submission));
     const interrupted = reviewDrafts.get(draft)?.planner === submission;
     const incomplete = (partialDrafts.has(draft) || reviewDrafts.has(draft) && historicalOutputs.has(submission))
       && ['planning-incomplete', 'incomplete-planning'].includes(submission.result?.failureClass)

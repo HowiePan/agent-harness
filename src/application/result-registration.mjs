@@ -6,6 +6,7 @@ import {atomicWriteJson,readJson,withDirectoryLock} from '../kernel/atomic-io.mj
 import {executionFault} from './execution-fault.mjs';
 import {coordinationStage} from '../common/coordination-stage.mjs';
 import {assertDeliverySealsMatch} from './delivery-sealed-inputs.mjs';
+import {fingerprintDeliveryPaths} from './delivery-paths.mjs';
 
 const stages=['observed','prechecked','verified','submitted'];
 /** A progress journal, never an alternative Authority or an acceptance label. */
@@ -86,6 +87,12 @@ export const readVerifiedRegistration = async ({registration,resultingSourceDige
    'RESULT_REGISTRATION_EVIDENCE_INVALID','Checkpoints require original Host receipts and unchanged inputs.');
    if(body.status==='passed') await assertDeliverySealsMatch(workspaceRoot,
      [...(body.sealedFiles??[]),...(body.verifiedSealedFiles??[])],onProgress);
+   if(body.status==='passed'&&body.generatedOutput) {
+     const pins=new Map(body.generatedOutput.files.map(file=>[file.path,null]));
+     assert(body.outputDigest===await fingerprintDeliveryPaths(workspaceRoot,body.check.outputs,onProgress,pins)
+       &&body.generatedOutput.files.every(file=>pins.get(file.path)===file.sha256),
+     'RESULT_REGISTRATION_EVIDENCE_INVALID','An output generation changed after Host verification.');
+   }
  }
  return saved.deliveryVerification;
 };

@@ -3,6 +3,7 @@ import { assert } from '../common/errors.mjs';
 import { planApprovalSnapshot, planApprovalSatisfied, reviewedPlanProposal } from '../flows/delivery-lifecycle/plan-approval.mjs';
 import { validateAmendmentScope } from '../flows/delivery-lifecycle/plan-amendment.mjs';
 import { rejectedAmendmentDraftEvidence, returnedAmendmentDraft, selectAmendmentRetry } from './plan-amendment-retry.mjs';
+import { pendingImplementationReplacement } from './pending-implementation-revision.mjs';
 export { diffPlanFeatures } from '../flows/delivery-lifecycle/plan-diff.mjs';
 
 const planOutput = state => {
@@ -77,7 +78,8 @@ export const preparePlanRevisionIntent = ({ intent, project, states, sourceDiges
       authorityDigest: parent.authorityDigest, findingsDigest: digestJson([...parent.submissions].reverse().find(submission => submission.result?.outputs?.['plan-review'])?.result.outputs['plan-review'].value.findings ?? []) }] : []),
     ...(sourceChanges ? [{ kind: 'verified-source-delta', ...structuredClone(sourceChanges) }] : []),
   ];
-  const implementationRuns = states.filter(state => !['closed', 'superseded'].includes(state.status)
+  const implementationRuns = states.filter(state => (!['closed', 'superseded'].includes(state.status)
+    || intent.action === 'amend' && pendingImplementationReplacement(state, states))
     && state.metadata?.commandIntent?.target === intent.target
     && state.metadata?.workflow?.id === intent.workflowId
     && state.features.some(feature => feature.metadata?.stage === 'implementation'));
@@ -112,7 +114,8 @@ export const preparePlanRevisionIntent = ({ intent, project, states, sourceDiges
         changeRequestDigest: changeRequest.digest } : {}),
       ...(replacesAmendment ? { replacesAmendment } : {}),
       revisionBasis,
-      affectedImplementationRuns: implementationRuns.map(state => ({ runId: state.runId, revision: state.revision, authorityDigest: state.authorityDigest })),
+      affectedImplementationRuns: implementationRuns.map(state => ({ runId: state.runId, revision: state.revision, authorityDigest: state.authorityDigest,
+        ...(state.status === 'superseded' ? { pendingReplacement: pendingImplementationReplacement(state, states) } : {}) })),
     },
   };
 };

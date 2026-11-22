@@ -58,9 +58,9 @@ export const readCarryoverApprovalSnapshot = async ({ input, prior, currentSnaps
 export const resolveCarryoverApproval = ({ input, currentApproval, prior }) => {
   assertCarryoverClaim(input, prior);
   const original = prior.metadata.approvedPlan;
-  // Source compatibility is re-assessed at every start. It is provenance, not
-  // a new approval or permission to rewrite the sealed implementation graph.
-  const identity = value => withoutKeys(value, ['sourceDigest', 'sourceCompatibility']);
+  // Source compatibility and verification routing are rederived at startup.
+  // The user approval and amendment baseline must still match exactly.
+  const identity = value => withoutKeys(value, ['sourceDigest', 'sourceCompatibility', 'verificationOutputBindingRebase']);
   assert(original && currentApproval && digestJson(identity(original)) === digestJson(identity(currentApproval)),
     'CARRYOVER_APPROVAL_IDENTITY_CHANGED', 'Current approval differs from the original approved plan or user Decision.');
   return structuredClone(original);

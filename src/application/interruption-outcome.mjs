@@ -3,6 +3,7 @@ import { interruptionContext } from './interruption-review.mjs';
 import { isExecutionComplete } from '../kernel/intervention.mjs';
 import { coordinationRecoveryDirective } from './coordination-recovery.mjs';
 import {executionFault} from './execution-fault.mjs';
+import { inspectBlockedVerificationOutput } from './verification-output-recovery.mjs';
 
 // These are trusted control-plane exit families, not worker failure labels.
 export const INTERRUPTION_EXIT_COVERAGE = Object.freeze({
@@ -17,14 +18,24 @@ const approvalReasons = new Set(['implementation-plan-user-approval-required', '
 const budgetReasons = new Set(['quality-review-limit-reached', 'visible-coordinator-round-limit']);
 
 /** All public lifecycle exits use one evidence-bearing decision envelope. */
-export const sealInterruptionOutcome = async (context, api, plan, result) => {
+export const sealInterruptionOutcome = async (context, api, plan, result, onProgress) => {
   if (result?.status !== 'attention-required' && !['idle', 'all-remaining-blocked', 'failed-budget'].includes(result?.status)) return result;
   const state = result.state;
   const feature = state?.features.find(item => ['blocked', 'failed-budget'].includes(item.state) && item.kind !== 'execution-diagnostic');
   const input = feature ? interruptionContext(state, feature) : { problem: { logicalRoot: plan?.logicalTaskKey ?? null,
     sourceDigest: state?.sourceDigest ?? plan?.run?.sourceDigest ?? null, contractDigest: plan?.planDigest ?? null,
     summary: result.reason ?? result.status }, facts: { identityTrusted: Boolean(state), evidenceRefs: [] }, history: interventionHistory(state ?? {}) };
+  const evidenceStore = context.evidenceStore ?? api.evidenceStore;
+  const outputInspection = !state?.metadata?.operatorStop?.requested && input.facts.recordedPrerequisite
+    ? await inspectBlockedVerificationOutput({ state, feature, evidenceStore, authorityStore: context.authorityStore,
+      lineageStore: context.lineageStore, onProgress }) : null;
+  const inspectionEvidence = outputInspection && await evidenceStore.put(outputInspection, {
+    projectId: state.projectId, runId: state.runId, featureId: feature.id, sourceDigest: state.sourceDigest,
+    epoch: state.epoch, generation: state.generation, createdAt: state.updatedAt,
+    mediaType: 'application/json', labels: ['verification-output-inspection'],
+  });
   const decision = decideInterruption({ ...input, capabilities: [], facts: { ...input.facts,
+    evidenceRefs: [...(input.facts.evidenceRefs ?? []), ...(inspectionEvidence ? [inspectionEvidence.ref] : [])],
     userStopped: state?.metadata?.operatorStop?.requested === true,
     authorizationRequired: approvalReasons.has(result.reason) || Boolean(state?.features.every(isExecutionComplete)
       && state.profile.config.requiredDecisions?.some(id => !state.decisions.some(item => item.id === id && item.decision === 'approved'))),
@@ -33,6 +44,8 @@ export const sealInterruptionOutcome = async (context, api, plan, result) => {
   const diagnosis = { phase: 'terminal-control-review', policy: decision.policy,
     observedReason: result.reason ?? result.execution?.reason ?? result.status,
     attempted: [...input.history.map(item => ({ action: item.action, id: item.id, evidenceRefs: item.evidenceRefs })),
+      ...(inspectionEvidence ? [{ action: 'inspect-verification-output', evidenceRefs: [inspectionEvidence.ref],
+        status: outputInspection.status }] : []),
       ...(state?.submissions??[]).filter(s=>s.featureId===feature?.id).map(s=>({action:s.changedFiles?.length?'implementation':'execution-observation',
         id:s.submissionId,changedFiles:s.changedFiles??[],status:s.result.status,evidenceRefs:s.evidenceRefs})),
       ...(state?.metadata?.dependencyRepairs??[]).filter(r=>r.sourceFeatureId===feature?.id).map(r=>({action:'dependency-return',
@@ -40,6 +53,7 @@ export const sealInterruptionOutcome = async (context, api, plan, result) => {
     remainingCapability: assessment?.disposition==='correction-required'?'Diagnostic validation remains unresolved; business repair is not represented as attempted.':
       assessment?.disposition==='blocked'?'The current source-bound assessment retains the listed prerequisites.':'No verified next action is scheduled in the current state.',
     validationIssues:assessment?.assessment.issues??[],unresolvedBoundaries:assessment?.assessment.boundaries??[],
+    ...(outputInspection ? { outputInspection } : {}),
     preserved: { sourceDigest: state?.sourceDigest ?? null, featureId: feature?.id ?? null,
       submissionIds: state?.submissions.filter(item => item.featureId === feature?.id).map(item => item.submissionId) ?? [] },
     requiredDecision: decision.requiredDecision };

@@ -75,7 +75,8 @@ export const previewDevelopmentH4Migration = async ({ plan, manifest, runId, for
       releaseIdentity: { version: manifest.release.version, artifactDigest: plan.after.runtimeDigest,
         verified: true, development: true }, extensions, strictProjectIdentity: false });
     await harness.projectRegistry.register(descriptor, { expectedRevision: 0, commandId: 'h4-preview-project' });
-    const copy = structuredClone(prior);
+    // AuthorityStore.create isolates the nested JSON before persisting it.
+    const copy = { ...prior };
     delete copy.authorityDigest; delete copy.commands; delete copy.revision;
     await harness.authorityStore.create(copy, { commandId: 'h4-preview-prior' });
     if (reviewedPlan) {

@@ -7,7 +7,7 @@ import { digestJson } from '../../common/canonical.mjs';
 import { approvedImplementationValueSchema } from './contracts/index.mjs';
 import { compileDeliveryBatches } from './compile-delivery-batches.mjs';
 import { DELIVERY_BATCH_POLICY } from './delivery-batches.mjs';
-import { createDeliveryMilestoneGraph } from './staged-delivery.mjs';
+import { createDeliveryMilestoneGraph, isStagedDelivery } from './staged-delivery.mjs';
 
 const packageId = (parent, proposal) => `${parent.id}/${proposal.id}`;
 
@@ -23,7 +23,10 @@ export const expandApprovedImplementation = ({ features, typedPlan, projectId, a
       && /^[a-f0-9]{64}$/.test(approvalBinding.artifactDigest ?? '')
       && digestJson(approvalBinding.typedPlan) === digestJson(typedPlan),
     'IMPLEMENTATION_APPROVAL_BINDING_MISMATCH', 'Approval context does not bind the exact project-owned typed plan.');
-    const { typedPlan: _typedPlan, amendmentBaseline: _amendmentBaseline, ...identity } = approvalBinding;
+    // Run-level verification routing can be recorded after graph compilation.
+    // Keep the projected approval stable when recovering that same graph.
+    const { typedPlan: _typedPlan, amendmentBaseline: _amendmentBaseline,
+      verificationOutputBindingRebase: _verificationOutputBindingRebase, ...identity } = approvalBinding;
     approvedPlanBinding = { ...cloneJson(identity), typedPlanDigest: digestJson(typedPlan) };
   }
   const proposed = typedPlan?.proposedFeatures;
@@ -38,7 +41,12 @@ export const expandApprovedImplementation = ({ features, typedPlan, projectId, a
     let current = proposal;
     while (current.splitFrom) {
       const source = byId.get(current.splitFrom);
-      assert(typedPlan.amendment && source && !seen.has(current.id) && source.dependsOn.includes(current.id),
+      // Approved staged plans express the convergence owner through the executable
+      // milestone graph; requiring a proposal edge can create a false cycle.
+      const converges = source && (source.dependsOn.includes(current.id)
+        || (isStagedDelivery(source) && isStagedDelivery(current)
+          && milestoneGraph?.before(milestoneGraph.convergence(current), milestoneGraph.convergence(source))));
+      assert(typedPlan.amendment && source && !seen.has(current.id) && converges,
         'IMPLEMENTATION_SPLIT_LINEAGE_INVALID', 'Split ancestry must bind an amended convergence owner.');
       seen.add(current.id); current = source;
     }

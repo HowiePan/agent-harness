@@ -18,11 +18,14 @@ export const hasSourceProgress = (state, feature, submission) => {
 };
 
 export const selectAttemptBudget = ({ state, feature, submission, profile }) => {
+  if (feature.kind === 'execution-diagnostic') {
+    return { key: `${feature.logicalRoot}:${feature.id}:failure`, budgetKind: 'failure', limit: feature.attemptLimit };
+  }
   const result = submission.result;
   const policy = profile.attemptBudget?.({ state, feature, result });
   const progress = policy?.kind === 'progress' && result.status === 'blocked' && hasSourceProgress(state, feature, submission);
   const budgetKind = progress ? 'progress' : 'failure';
-  if (continuousPolicy(state) && feature.kind !== 'execution-diagnostic') {
+  if (continuousPolicy(state)) {
     const problemId=executionProblemId(feature);
     return {key:`${feature.logicalRoot}:task:${problemId}:${budgetKind}`,problemId,budgetKind,
       limit:null}; // history is accounting, not a lifetime or window allowance

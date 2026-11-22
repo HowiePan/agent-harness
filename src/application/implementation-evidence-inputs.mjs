@@ -6,6 +6,7 @@ import { atomicWrite } from '../kernel/atomic-io.mjs';
 import { readVerifiedRunRecord } from './authority-history-reader.mjs';
 import { assessInputDiscovery } from './diagnostic-input-discovery.mjs';
 import {featureContractDigest} from '../common/interruption-contract.mjs';
+import { collectAmendedDependencyRepairInputs } from './amended-dependency-repair-inputs.mjs';
 
 /** Follow declared Authority ancestry only, one Run at a time; never scan a data root. */
 export const collectImplementationDraftInputs = async ({ state, feature, authorityStore, evidenceStore }) => {
@@ -62,6 +63,7 @@ export const collectImplementationDraftInputs = async ({ state, feature, authori
 export const prepareImplementationEvidenceInputs = async options => {
   const { state, evidenceStore } = options;
   const values = await collectImplementationDraftInputs(options);
+  values.push(...await collectAmendedDependencyRepairInputs(options));
   const accepted=state.decisions.findLast(d=>d.kind==='execution-intervention'&&d.featureId===options.feature.id
     &&d.sourceDigest===state.sourceDigest&&d.assessmentRef);
   if(accepted){
@@ -97,9 +99,11 @@ export const prepareImplementationEvidenceInputs = async options => {
     const review=state.submissions.find(s=>s.submissionId===repair.reviewSubmissionId);
     const source=state.submissions.find(s=>s.submissionId===repair.sourceSubmissionId);
     assert(review&&source,'DEPENDENCY_REPAIR_INPUT_MISSING','Dependency return must retain its original diagnosis and blocker.');
+    const draft = state.metadata.pendingDependencyRepairDrafts?.[repair.id];
     values.push({kind:'dependency-repair-input',version:'1.0',projectId:state.projectId,originRunId:repair.originRunId,
       evidenceRef:repair.assessmentRef,completionCredit:false,status:'unaccepted',repair,
-      blocker:source.result,diagnosis:review.result.outputs.diagnosis.value});
+      blocker:source.result,diagnosis:review.result.outputs.diagnosis.value,
+      ...(draft ? { draft, instructions: 'Inspect the preserved draft against the original repair and acceptance criteria. Report only new edits and request all original checks. The draft carries no completion credit.' } : {}) });
   }
   if(options.feature.metadata?.deliveryBatch&&(state.metadata?.completionCarryover||state.metadata?.attemptCarryover)){
     const original=state.submissions.findLast(s=>s.featureId===options.feature.id&&!s.supersededAt

@@ -38,6 +38,8 @@ test('fresh source assessment preserves the sealed approval and exact expanded F
   const expand = approvalBinding => expandApprovedImplementation({ features: [parent],
     typedPlan: f.original.typedPlan, projectId: 'project', approvalBinding });
   const sealed = implementationGraphDigest(expand(f.original));
+  const routing = { mappings: [{ beforeCheckDigest: 'old-check', afterCheckDigest: 'new-check' }] };
+  assert.equal(implementationGraphDigest(expand({ ...f.original, verificationOutputBindingRebase: routing })), sealed);
   assert.notEqual(implementationGraphDigest(expand(f.currentApproval)), sealed);
   const resolved = resolveCarryoverApproval(f);
   assert.equal(implementationGraphDigest(expand(resolved)), sealed);
@@ -51,7 +53,7 @@ test('fresh source assessment preserves the sealed approval and exact expanded F
 
 test('carry-over rejects changed approval identity, user Decision and typed proposal bytes', () => {
   for (const field of ['projectId', 'runId', 'planDigest', 'artifactDigest', 'originalSourceDigest',
-    'approvalDecision', 'typedPlan']) {
+    'approvalDecision', 'typedPlan', 'amendmentBaseline']) {
     const f = fixture();
     f.currentApproval[field] = { changed: field };
     assert.throws(() => resolveCarryoverApproval(f), error => error.code === 'CARRYOVER_APPROVAL_IDENTITY_CHANGED');
@@ -59,6 +61,16 @@ test('carry-over rejects changed approval identity, user Decision and typed prop
   const f = fixture();
   delete f.currentApproval.approvalDecision;
   assert.throws(() => resolveCarryoverApproval(f), error => error.code === 'CARRYOVER_APPROVAL_IDENTITY_CHANGED');
+});
+
+test('the current approval matches a carry-over with previously resolved output routing', () => {
+  const f = fixture();
+  const routing = { mappings: [{ beforeCheckDigest: 'old-check', afterCheckDigest: 'new-check' }] };
+  f.prior.metadata.approvedPlan.verificationOutputBindingRebase = routing;
+  assert.deepEqual(resolveCarryoverApproval(f), f.prior.metadata.approvedPlan);
+
+  f.currentApproval.approvalDecision = { ...f.currentApproval.approvalDecision, actor: 'other-user' };
+  assert.throws(() => resolveCarryoverApproval(f), { code: 'CARRYOVER_APPROVAL_IDENTITY_CHANGED' });
 });
 
 test('carry-over approval requires the exact retired claim and unchanged authoritative source', () => {

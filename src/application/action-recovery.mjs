@@ -165,7 +165,7 @@ export const createActionRecovery=({context,api,plan,onProgress=null})=>{
 /** Operation declarations describe effects, not enumerated error codes. */
 export const recoveryAwareApi=(api,recovery,authorityStore)=>{
   const atomic=new Set(['reopenFeature','closeRun','scheduleGateDiagnosticReview','recordDecision','recordHeartbeat','dispatch','recordVerifiedGate']);
-  const checkpoint=new Set(['scheduleInterruptionReview','applyInterruptionReview','repairVerificationInputBlocker','recordInterruptionDecision']);
+  const checkpoint=new Set(['scheduleInterruptionReview','applyInterruptionReview','repairVerificationInputBlocker','retryHistoricalSealBlocker','recordInterruptionDecision']);
   const reads=new Set(['readDispatchPacket','canRecoverNativeInterruption']);
   const wrap=(object,isKernel=false)=>new Proxy(object,{get(target,key){
     if(key==='recoverExecutionAction'&&!isKernel)return recovery.run;

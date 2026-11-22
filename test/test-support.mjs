@@ -104,10 +104,12 @@ export const dispatchAndBind = async (fixture, runId, { maxConcurrency = 1, inde
 export const recordResult = async (fixture, runId, dispatch, result = { status: 'completed', summary: 'done', changedFiles: [] }) => fixture.harness.recordResult(fixture.projectId, runId, dispatch.dispatchId, { changedFiles: [], ...result }, { commandId: command().commandId });
 
 export const createMockVisibleHostAdapter = ({
+  observedStatus = 'running',
   provider = 'test-host',
   adapterVersion = '1.0.0',
   onSpawn = null,
   onResult = null,
+  onResultReceipt = null,
   onReconcile = null,
   onConfirm = null,
   onContain = null,
@@ -116,7 +118,7 @@ export const createMockVisibleHostAdapter = ({
   adapterVersion,
   inspectVisibleAgent: async input => ({
     verified: true,
-    status: 'running',
+    status: observedStatus,
     assertionId: `${provider}-assertion-${input.agentId}`,
     observedAt: new Date().toISOString(),
     agentId: input.agentId,
@@ -138,11 +140,11 @@ export const createMockVisibleHostAdapter = ({
     progress: '100%',
     receipt: { host: provider, waitedAt: new Date().toISOString() },
   }),
-  readVisibleResult: async input => ({
-    result: onResult ? await onResult(input) : { status: 'completed', summary: `${provider} task completed`, changedFiles: [] },
-    receipt: { host: provider, resultAt: new Date().toISOString() },
-    runtimeEvidence: { hostWaitReceipt: { host: provider }, hostResultReceipt: { host: provider } },
-  }),
+  readVisibleResult: async input => {
+    const result = onResult ? await onResult(input) : { status: 'completed', summary: `${provider} task completed`, changedFiles: [] };
+    return { result, receipt: onResultReceipt?.(input, result) ?? { host: provider, resultAt: new Date().toISOString() },
+      runtimeEvidence: { hostWaitReceipt: { host: provider }, hostResultReceipt: { host: provider } } };
+  },
   reconcileVisibleHostEffects: async input => onReconcile ? onReconcile(input) : ({ reconciled: true }),
   confirmVisibleLease: async input => onConfirm ? onConfirm(input) : ({ confirmed: true }),
   containVisibleAgent: async input => onContain ? onContain(input) : ({ contained: true }),

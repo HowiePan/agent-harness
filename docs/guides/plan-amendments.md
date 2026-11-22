@@ -63,6 +63,8 @@ Agent 和 Kernel 提交的 `outputs` 均保持紧凑 `deltaRef`，保留 256 KiB
 
 规划因登记范围缺项返回 scope-blocker 且没有已完成规划或复审结果时，可先补正变更登记及 scope hash，再由用户发起同一 selector 的新 amend。新 Plan 固定旧草稿的 revision/Authority/Plan/source 摘要，保留原批准基线、原受影响 Feature、制品根、固定输入和既有 pointer 上界。若旧草稿无任何制品输出，可在原受影响 Feature 列表末尾追加批准基线中本项目尚未完成的 Feature，沿用原批次策略和拆分限制。活动 Lease、已接收规划输出、未解决 Finding、范围缩减或身份改变均阻断替换。通过新命令预检后，Kernel 才退役旧草稿并创建新 Run。此前已封存的实施成果按完整退役链、原 Submission/Evidence 和当前源码重新核验后承接。登记补正与只读 inspect 本身不创建或退役任何 Run。
 
+已完成原 owner 的必要后续修订不能冒充未完成范围补正。先向用户展示精确 owner、原 proposalDigest、原完成 submissionId、拟追加的 deliveryBatches 指针及重新验收影响，取得准确范围批准，再登记 `completedFeatureRevalidations: [{featureId, proposalDigest, submissionId}]`。该标记是新审查范围，不是执行授权或完成信用。仅限未接收规划/审查成果的闲置 scope-blocked 草稿，最新已提交只读诊断须绑定该阻断、原合同及当前源码并确认 contract-change；诊断所列 repairPaths 只能是原登记的准备文件。新增 owner 必须是原批准基底中的本项目唯一已完成提案，原完成摘要和提交身份逐一匹配；只能同步追加 typed/expanded 的原 deliveryBatches 指针。既有范围、制品、输入、策略、拆分及批次限制保持不变，不允许身份、源码路径或合同顶层扩权。原完成记录与 Evidence 保留，但受影响 owner 不再继承为新计划的已完成前置，后续实施须按新批准合同重新验收；其他完成项继续逐项核验承接。禁止改写旧批准/完成状态、伪造免费额度、把旧结果直接当新验收或自动发命令。新用户 Amend 才能正式替换，仍须独立审查及精确新批准。
+
 另一条窄恢复分支处理已接收候选、独立审查拒绝、随后修订被 `PLAN_AMENDMENT_TOO_LARGE` 阻断的闲置 Amend：仅当绑定 Runtime 经修复发生变化、登记请求与范围完全相同、没有批准时，下一次用户命令可固定替换旧 Run。候选、被拒审查及修订 Submission 必须有原摘要、已提交 Dispatch/Evidence 和精确文件快照；审查结果仍为未通过，修订稿只作待核验输入。仅这次被拒审查原样登记的 open Findings 可承接：Application 核验原封存审查，经 Kernel 在新 Run 保持 open；其他未解决 Finding 阻断替换。新独立只读审查须逐 ID 返回 resolvedFindings、具体 checkpoint 及证据，核验原审查与新审查封存字节后才由 Kernel 关闭新 Run 中对应问题；approved 本身不能关闭问题，旧 Run 的原问题和拒绝结论不修改。新 Run 重新规划与独立审查，不继承规划完成或批准；原实施完成项、预算记录及整条退役链继续逐项复验。候选/草稿漂移、额外未声明制品、活动工作、不同请求或任何已通过审查均拒绝此分支。
 
 启动前必须无活动实施 Lease/Dispatch 和未解决 Finding；旧实施 Run 经 Kernel 安全退役，原完成状态、Submission、Evidence 及计数历史保留。未受影响的已完成提案只有在提案内容、原 Submission/Evidence 和可信源码快照均核验通过后，才作为新实施图的已满足前置，避免重复开发。受影响项重新验证，未完成项的历史检查点与计数只作基线，不冒充新鲜认证。
@@ -86,5 +88,7 @@ Agent 和 Kernel 提交的 `outputs` 均保持紧凑 `deltaRef`，保留 256 KiB
 若上述替换 Run 的首轮规划已完成消费者/成本对账并被 scope-blocker 阻断，最新正式只读诊断确认 `contract-change`，用户可先批准最小登记补正，再用同一 selector 的新 Amend 正式续接。该分支只允许追加原批准基底中本项目未完成 Feature 的 `/proposedFeatures/<index>/deliveryBatches` 指针，typed 与每份固定 expanded 同步；原 scope 身份顺序、指针、输入、制品根、兼容路径、拆分限制和批次策略不缩减或更改。不能据此调整 Feature 路径、前置、合同或创建新身份。必须无活动工作、无新接收的规划/通过审查/用户批准，且尚有原审查额度。诊断须绑定本次 blocked Submission、原合同及当前源码，零写入且 repairPaths 为空；按原封存 Evidence 再验字节，不能用诊断擅授写权。旧候选、原始审查及其原 Run、未关闭问题、当前对账制品和累计审查轮次跨代保留；额外 Finding、证据/源码漂移或预算耗尽仍阻断。补正与 inspect 不修改 Run，下一条用户命令通过预检后才退役和替换。新规划及独立审查必须处理原问题，再由用户批准新摘要。
 
 ## 验证
+
+已按精确原完成身份登记重新验收的生产方，若同一范围阻断经本次零写入、源码及原合同绑定的正式诊断确认为 `contract-change`，可由用户批准补入原提案尚不存在的 `/proposedFeatures/<index>/executionStrategy`。typed 与每份 expanded 指针必须同步追加，原有 deliveryBatches 指针、Feature 列表、完成身份、政策及其他范围保持原样。该分支只补登记，不生成策略、不授予完成信用，也不发起命令；后续新 Amend 仍需规划、独立审查与新批准。没有上述精确诊断及完成绑定时，同一 Feature 列表不能作为扩大已完成项指针的通道。
 
 `node --test --test-isolation=none --test-concurrency=1 test/plan-amendment-e2e.test.mjs` 使用合成项目，分别覆盖内存 Runtime 和 Codex 原生可见宿主适配协议：解析、Plan/预检、Dispatch/Submission、独立审查退回和修订、新批准、closed Receipt、连续两次选择性实施承接，以及原生紧凑引用的解析 Receipt。不启动真实业务或 CLI Agent。专项单测覆盖越界、原值漂移、依赖环、身份变化、制品篡改和批准重放；真实业务仍须原生宿主预检和新的用户批准。

@@ -15,6 +15,9 @@ import { fingerprintDeliveryPaths, fingerprintSealedFiles, inspectDeliveryPaths 
 import { assertDeliverySealsMatch, bindDeliverySeals, isDeliverySealFailure } from './delivery-sealed-inputs.mjs';
 import { resolveVerificationInputs, assertVerificationBindingStable } from './verification-input-bindings.mjs';
 import {processFailureRecovery} from './execution-fault.mjs';
+import { bindDeliveryOutputPaths, logicalVerificationFailure, orderGeneratedChecks, outputCheckKey } from './delivery-output-bindings.mjs';
+import { registeredVerificationOutputs } from './registered-verification-outputs.mjs';
+import { createVerificationSnapshotWindow } from './verification-snapshot-window.mjs';
 export { fingerprintDeliveryPaths } from './delivery-paths.mjs';
 
 const manifest = { id: 'delivery-process-verification', kind: 'gate-executor', version: '1.0.0',
@@ -28,8 +31,12 @@ const checkRecipe = check => ({ id: `delivery-check-${digestJson(check)}`, comma
 export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot, excluded = [], dataRoot, controlRoot,
   evidenceStore, sourceContext = {}, forceFresh = false, onProgress = () => {},
   inputScope = null, pinnedInputBinding = null, executionPolicy = null,
-  expectedSealedFiles = [], sealingPlanDigest = null, sealError = null }) => {
-  const inputBinding = await resolveVerificationInputs({ check: approvedCheck, workspaceRoot,
+  expectedSealedFiles = [], sealingPlanDigest = null, sealError = null, outputBinding = null, snapshotWindow = null }) => {
+  const timingStarted = performance.now();
+  assert(sealError || outputBinding || !(approvedCheck.outputGeneration || approvedCheck.generatedInputs),
+    'DELIVERY_OUTPUT_BINDING_INVALID', 'The Host must resolve approved generation bindings before executing a check.');
+  const inputBinding = await resolveVerificationInputs({ check: outputBinding?.check ?? approvedCheck, approvedCheck, workspaceRoot,
+    deferGeneratedInputs: Boolean(sealError && !outputBinding),
     allowedPaths: inputScope?.allowedPaths ?? [], forbiddenPaths: inputScope?.forbiddenPaths ?? [], excluded,
     projectFilePolicy:inputScope?.projectFilePolicy,continuousExecution:executionPolicy });
   let bindingError = null;
@@ -39,9 +46,10 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
     bindingError = { code: error.code, message: error.message };
   }
   const check = inputBinding.effectiveCheck;
+  expectedSealedFiles = [...expectedSealedFiles, ...(outputBinding?.verifiedInputs ?? [])];
   const recipe = checkRecipe(check);
   await inspectDeliveryPaths(workspaceRoot, check.outputs, onProgress);
-  const before = await captureWorkspace(workspaceRoot, { excluded });
+  const before = snapshotWindow ? await snapshotWindow.before(workspaceRoot) : await captureWorkspace(workspaceRoot, { excluded });
   const rejectInput = async error => {
     const body = { kind: 'delivery-verification-receipt', version: '1.0', check: structuredClone(check),
       approvedCheck: structuredClone(approvedCheck), inputBinding, status: 'environment-failed', sourceDrift: false,
@@ -98,6 +106,7 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
   const candidate = await cache.get(key, { forceFresh: forceFresh || !reuse || Boolean(toolError) });
   let receipt = null;
   let cacheOriginRef = null;
+  let processStarted, processFinished;
   if (candidate.hit) {
     const origin = await evidenceStore.read(candidate.value.result.evidenceRefs[0]);
     const body = JSON.parse(origin.bytes.toString('utf8'));
@@ -115,18 +124,33 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
     }
     const executor = createProcessGateExecutor({ manifest, workspaceRoot, temporaryRoot: `${dataRoot}/tmp/delivery-checks`, controlRoot, executionPolicy,
       allowlist: [{ ...recipe, executable: recipe.command[0], args: recipe.command.slice(1) }], onProgress });
+    processStarted = performance.now();
     receipt = await executor.execute({ id: recipe.id, commandId: recipe.id, args: [], recipe, ...sourceContext });
+    processFinished = performance.now();
   }
-  const after = await captureWorkspace(workspaceRoot, { excluded });
+  const after = snapshotWindow ? await snapshotWindow.after(workspaceRoot) : await captureWorkspace(workspaceRoot, { excluded });
   const stable = before.digest === after.digest && inputDigest === await fingerprintDeliveryPaths(workspaceRoot, check.inputs, onProgress);
+  const generated = outputBinding?.generatedOutput;
+  const generatedDigests = generated ? new Map(generated.files.map(file => [file.path, null])) : null;
+  const currentOutputDigest = await fingerprintDeliveryPaths(workspaceRoot, check.outputs, onProgress, generatedDigests);
+  if (generated && receipt.payload.status === 'passed' && generated.files.some(file => !generatedDigests.get(file.path))) {
+    receipt = envelope(manifest, 'receipt', { ...receipt.payload, status: 'failed',
+      stderr: 'The approved producer did not publish every required proof file to its generated directory.' });
+  }
   const body = { kind: 'delivery-verification-receipt', version: '1.0', check: structuredClone(check),
     approvedCheck: structuredClone(approvedCheck), inputBinding, key,
     status: stable ? receipt.payload.status : 'failed', sourceDrift: !stable,
-    inputDigest, outputDigest: await fingerprintDeliveryPaths(workspaceRoot, check.outputs, onProgress),
+    inputDigest, outputDigest: currentOutputDigest,
+    ...(generated && receipt.payload.status === 'passed' && stable ? { generatedOutput: { ...generated,
+      files: generated.files.map(file => ({ ...file, sha256: generatedDigests.get(file.path) })) } } : {}),
     ...(sealedFiles.length ? { sealedFiles, sealingPlanDigest } : {}),
     ...(expectedSealedFiles.length ? { verifiedSealedFiles: expectedSealedFiles } : {}),
     executorReceipt: receipt, cacheHit: Boolean(cacheOriginRef), cacheOriginRef,
-    sourceBefore: before.digest, sourceAfter: after.digest };
+    sourceBefore: before.digest, sourceAfter: after.digest,
+    timing: { totalMs: Math.round(performance.now() - timingStarted),
+      preflightMs: Math.round((processStarted ?? performance.now()) - timingStarted),
+      processMs: Math.round((processFinished ?? 0) - (processStarted ?? 0)),
+      postflightMs: Math.round(processFinished === undefined ? 0 : performance.now() - processFinished) } };
   if(body.status!=='passed')body.recovery={version:'verification-recovery/1',operation:processFailureRecovery(body)};
   const evidence = await evidenceStore.put(body, { ...sourceContext, sourceDigest: before.digest,
     mediaType: 'application/json', labels: ['delivery-verification'] });
@@ -151,6 +175,7 @@ export const verifyDeliveryBatchResult = async ({ state, feature, dispatch, resu
   assert(batch.obligationIds.every(id => claims.get(id)?.status === (ready ? 'implemented' : 'completed') && claims.get(id).evidence?.length),
     'DELIVERY_BATCH_ACCEPTANCE_INCOMPLETE', 'A completed batch requires evidence checkpoints for every assigned obligation.');
   const checks = [...batch.checks];
+  const originalOwners = new Map(checks.map(check => [check, feature]));
   const sealOwners = new Map();
   if (batch.phase === 'convergence') {
     const owner = feature.metadata.deliveryOwnerProposal;
@@ -160,6 +185,7 @@ export const verifyDeliveryBatchResult = async ({ state, feature, dispatch, resu
     const producers = state.features.filter(item => item.logicalRoot === feature.logicalRoot
       && item.metadata?.deliveryBatch && item.id !== feature.id && item.state === 'completed');
     for (const producer of producers) {
+      for (const check of producer.metadata.deliveryBatch.checks) originalOwners.set(check, producer);
       for (const check of producer.metadata.deliveryBatch.checks.filter(check => check.sealInputs?.length)) {
         const digest = digestJson(check);
         assert(!sealOwners.has(digest), 'DELIVERY_SEALED_INPUT_UNAVAILABLE', 'An inherited sealing check must have one original producer.');
@@ -173,37 +199,57 @@ export const verifyDeliveryBatchResult = async ({ state, feature, dispatch, resu
     assert([...scopeIds].every(id => covered.has(id)), 'DELIVERY_BATCH_CONVERGENCE_COVERAGE', 'Original acceptance cannot be replaced by child completion.');
   }
   const receipts = [];
-  const approvedChecks = [...new Map(checks.map(item => [digestJson(item), item])).values()];
+  const uniqueChecks = [...new Map(checks.map(item => [digestJson(item), item])).values()];
+  const effectiveCheck = registeredVerificationOutputs(state, project);
+  const snapshotWindow = batch.verificationWindow?.version === 'verification-window/1'
+    ? createVerificationSnapshotWindow({ workspaceRoot, excluded: project.workspace.excluded }) : null;
+  const approvedByEffective = new Map(uniqueChecks.map(check => [effectiveCheck(check), check]));
+  const byKey = new Map(uniqueChecks.map(check => [outputCheckKey(originalOwners.get(check), check), effectiveCheck(check)]));
+  const approvedChecks = orderGeneratedChecks([...approvedByEffective.keys()], byKey).map(check => approvedByEffective.get(check));
+  const generatedReceipts = new Map();
   for (const check of approvedChecks) {
     const outputs = [...feature.allowedPaths, ...(feature.metadata.verificationOutputPaths ?? []), ...(project.policy?.qualityVerificationOutputs ?? [])];
     assert(check.outputs.every(path => outputs.some(root => path === root || path.startsWith(`${root}/`))),
       'DELIVERY_CHECK_OUTPUT_SCOPE', 'Verification outputs require the current Feature or declared transient-output authority.');
     const inheritedFrom = sealOwners.get(digestJson(check));
-    let expectedSealedFiles = [], sealError = null;
-    try { expectedSealedFiles = await bindDeliverySeals({ state, feature, check, inheritedFrom, evidenceStore }); }
+    const effective = effectiveCheck(check);
+    const pinnedInputBinding = context.workBatch?.verificationInputBindings?.find(item => item.approvedCheckDigest === digestJson(check));
+    assert(pinnedInputBinding?.registeredOutputBindingDigest === (effective === check ? undefined : digestJson(effective)),
+      'DELIVERY_OUTPUT_BINDING_DRIFT', 'Project output bindings changed after Dispatch; obtain a fresh binding.');
+    let expectedSealedFiles = [], sealError = null, outputBinding = null;
+    try {
+      expectedSealedFiles = await bindDeliverySeals({ state, feature, check, inheritedFrom, evidenceStore });
+      outputBinding = await bindDeliveryOutputPaths({ state, feature: originalOwners.get(check), check: effective,
+        approvedCheck: check, effectiveCheck, project, workspaceRoot, evidenceStore, verified: generatedReceipts });
+    }
     catch (error) {
-      if (!isDeliverySealFailure(error)) throw error;
+      if (!isDeliverySealFailure(error) && error.code !== 'DELIVERY_GENERATED_INPUT_UNAVAILABLE') throw error;
       sealError = { code: error.code, message: error.message };
     }
-    const receipt = await executeCheck({ check, workspaceRoot, excluded: project.workspace.excluded,
-      expectedSealedFiles, sealError,
+    const receipt = await executeCheck({ check, workspaceRoot, excluded: project.workspace.excluded, snapshotWindow,
+      expectedSealedFiles, sealError, outputBinding,
       sealingPlanDigest: check.sealInputs?.length && !inheritedFrom ? feature.metadata.deliveryPlanBinding?.planDigest : null,
       inputScope: { allowedPaths: feature.allowedPaths, forbiddenPaths: feature.forbiddenPaths,projectFilePolicy:state.metadata?.projectFilePolicy },
-      pinnedInputBinding: context.workBatch?.verificationInputBindings?.find(item => item.approvedCheckDigest === digestJson(check)),
+      pinnedInputBinding,
       evidenceStore, dataRoot, controlRoot, executionPolicy:state.metadata?.continuousExecution, forceFresh: batch.checks.includes(check) && batch.phase === 'convergence'
-        ||Boolean(state.metadata?.dependencyRepairs?.some(r=>r.revalidation?.some(x=>x.featureId===feature.id&&!x.verifiedSubmissionId))),
+        ||Boolean(state.metadata?.dependencyRepairs?.some(r=>r.status==='pending'&&r.ownerFeatureId===feature.id
+          &&(state.metadata.pendingDependencyRepairDrafts?.[r.id] || r.sourceDigest===dispatch.sourceDigest&&!result.changedFiles.length)
+          ||r.revalidation?.some(x=>x.featureId===feature.id&&!x.verifiedSubmissionId))),
       onProgress: event => onProgress?.({ ...event, deliveryBatchId: batch.id, checkId: check.id }),
       sourceContext: { projectId: state.projectId, runId: state.runId, featureId: feature.id, dispatchId: dispatch.dispatchId,
         epoch: state.epoch, generation: state.generation, artifactDigest: state.artifactDigest, policyDigest: state.policyDigest } });
     receipts.push(receipt);
+    if (receipt.status === 'passed' && receipt.generatedOutput)
+      generatedReceipts.set(outputCheckKey(originalOwners.get(check), check), receipt);
     if (receipt.status !== 'passed') {
       const external = receipt.status === 'environment-failed' || receipt.status === 'budget-exceeded';
       const failedIds = new Set(receipt.check.covers);
+      const failure = logicalVerificationFailure(receipt.executorReceipt.payload.stderr ?? '', outputBinding, check);
       const { verificationRequest: _request, ...failedResult } = result;
       return { receipts, nativeResult: result, result: { ...failedResult, status: 'blocked', outputs: {},
         summary: `Delivery ${batch.id} verification failed: ${check.id}. ${result.summary}`,
         failureClass: external ? 'environment' : 'implementation-incomplete',
-        blocker: { kind: external ? 'environment' : 'implementation', summary: `Host check ${check.id}: ${receipt.status}. ${(receipt.executorReceipt.payload.stderr ?? '').slice(-1500)}`,
+        blocker: { kind: external ? 'environment' : 'implementation', summary: `Host check ${check.id}: ${receipt.status}. ${failure.slice(-1500)}`,
           resumeWhen: `Repair the observed check failure and complete batch ${batch.id}; proof: ${receipt.evidenceRef}` },
         checkpoints: (result.checkpoints ?? []).filter(item => !failedIds.has(item.id)),
         observations: [...(result.observations ?? []), `Host verification evidence: ${receipt.evidenceRef}`] } };

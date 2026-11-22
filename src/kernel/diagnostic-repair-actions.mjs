@@ -14,6 +14,10 @@ export const diagnosticRepairActions=(state,source,submission,result)=>{
 export const actionOwns=(feature,action)=>action.explicit
   ? action.ownerFeatureId===feature.id&&action.ownerContractDigest===featureContractDigest(feature)
   : action.paths.every(path=>feature.allowedPaths.some(root=>inside(root,path))&&!feature.forbiddenPaths.some(root=>inside(root,path)));
+export const hasProtectedRemainder = diagnosis => ['contract-change', 'unresolved'].includes(diagnosis.conclusion)
+  || diagnosis.contractReview?.criteria.some(criterion => criterion.applicability === 'contract-change')
+  || diagnosis.remainingWork.some(work => work.unknowns.some(question =>
+    typeof question === 'object' && ['contract-change', 'unresolved'].includes(question.classification)));
 export const remainingPrerequisites=(diagnosis,result,action)=>{
   if(action.legacyScope)return [];
   if(action.legacyPrerequisite)return (result.deliveryPrerequisites??[]).filter(p=>p.id!==action.id).map(p=>({id:p.id,summary:p.summary}));
@@ -23,5 +27,8 @@ export const remainingPrerequisites=(diagnosis,result,action)=>{
     if(typeof q==='object'&&!['in-scope-work','verification-pending'].includes(q.classification)&&q.actionId!==action.id
       &&!(q.classification==='external-prerequisite'&&diagnosis.resolutionActions?.some(a=>a.id===q.actionId&&a.kind==='input-discovery'&&a.discovery?.status==='found')))
       if(!unresolved.some(a=>a.id===q.actionId))unresolved.push({id:q.actionId??'unresolved-input',summary:q.question});
+  if (hasProtectedRemainder(diagnosis) && !unresolved.length) {
+    unresolved.push({id:'protected-contract', summary:diagnosis.contractReview?.escalation?.requiredDecision ?? diagnosis.reason});
+  }
   return unresolved;
 };

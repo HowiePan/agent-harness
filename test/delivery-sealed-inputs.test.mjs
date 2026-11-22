@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { sha256 } from '../src/common/canonical.mjs';
-import { bindDeliverySeals } from '../src/application/delivery-sealed-inputs.mjs';
+import { sha256, digestJson } from '../src/common/canonical.mjs';
+import { bindDeliverySeals, readAcceptedDeliveryCheck, readRepairOriginalDeliverySeals,
+  assertDeliverySealsMatch } from '../src/application/delivery-sealed-inputs.mjs';
+import { featureContractDigest } from '../src/common/interruption-contract.mjs';
 import { validateAmendmentGraph } from '../src/flows/delivery-lifecycle/plan-amendment.mjs';
 import { compile, completion, proposal } from './delivery-batch-support.mjs';
 import { dispatchAndBind, makeFixture, recordResult, startRun } from './test-support.mjs';
@@ -122,4 +124,99 @@ test('a missing sealed input blocks a downstream proposal without executing its 
   const [receipt] = await f.receipts(state);
   assert.equal(receipt.executorReceipt.payload.environmentError.code, 'DELIVERY_VERIFICATION_INPUT_MISSING');
   assert.deepEqual(await f.launched(), ['F01/receiver', 'F01/receiver', 'F01/close']);
+});
+
+const reopenForRepair = accepted => {
+  const state = structuredClone(accepted);
+  const producer = state.features.find(feature => feature.id.endsWith('/F01/delivery/receiver'));
+  const source = state.features.find(feature => feature.id.endsWith('/F02/delivery/receiver'));
+  const originalId = producer.submissionId;
+  producer.state = 'running';
+  producer.submissionId = 'failed-repair';
+  source.state = 'blocked';
+  const repair = { id: 'reserved-repair', status: 'pending', ownerFeatureId: producer.id,
+    ownerSubmissionId: originalId, ownerContractDigest: featureContractDigest(producer),
+    sourceFeatureId: source.id, sourceSubmissionId: 'blocked-consumer', sourceContractDigest: featureContractDigest(source),
+    reviewSubmissionId: 'diagnosis', reviewFeatureId: 'diagnostic' };
+  state.metadata.dependencyRepairs = [repair];
+  state.submissions.push({ submissionId: 'failed-repair', featureId: producer.id, result: { status: 'blocked' } },
+    { submissionId: repair.sourceSubmissionId, featureId: source.id, result: { status: 'blocked' } },
+    { submissionId: repair.reviewSubmissionId, featureId: 'diagnostic', result: { status: 'completed' } });
+  const dispatch = { dispatchId: 'repair-dispatch', featureId: producer.id, status: 'assigned',
+    epoch: state.epoch, generation: state.generation, packetDigest: 'repair-packet' };
+  state.dispatches.push(dispatch);
+  state.leases.push({ ...dispatch, status: 'active' });
+  return { state, producer, repair, check: producer.metadata.deliveryBatch.checks[0] };
+};
+
+test('reserved dependency repair reads original seals without accepting the reopened owner', async t => {
+  const f = await fixture(t);
+  const data = reopenForRepair(await f.advance());
+  const read = () => readRepairOriginalDeliverySeals({ ...data, evidenceStore: f.harness.evidenceStore, repairId: data.repair.id });
+  const before = structuredClone(data.state);
+  const files = await read();
+  assert.deepEqual(files.map(file => file.path), paths);
+  assert(files.every(file => file.submissionId === data.repair.ownerSubmissionId));
+  await assertDeliverySealsMatch(f.workspace, files);
+  assert.deepEqual(data.state, before);
+  await assert.rejects(readAcceptedDeliveryCheck({ ...data, evidenceStore: f.harness.evidenceStore }),
+    { code: 'DELIVERY_SEALED_INPUT_UNAVAILABLE' });
+  await writeSeal(f.workspace, 'tampered');
+  await assert.rejects(assertDeliverySealsMatch(f.workspace, files), { code: 'DELIVERY_SEALED_INPUT_MISMATCH' });
+});
+
+test('repair seal admission rejects unreserved, changed, ambiguous and inactive repair identities', async t => {
+  const f = await fixture(t);
+  const accepted = await f.advance();
+  for (const mutate of [
+    data => { data.state.metadata.dependencyRepairs = []; },
+    data => { data.state.metadata.dependencyRepairs.push({ ...data.repair }); },
+    data => { data.repair.status = 'completed'; },
+    data => { data.repair.ownerSubmissionId = 'failed-repair'; },
+    data => { data.repair.ownerContractDigest = 'changed'; },
+    data => { data.repair.sourceContractDigest = 'changed'; },
+    data => { data.repair.reviewSubmissionId = 'missing'; },
+    data => { data.producer.state = 'pending'; },
+    data => { data.state.leases.at(-1).status = 'released'; },
+    data => { data.state.leases.at(-1).packetDigest = 'changed'; },
+    data => { data.state.metadata.operatorStop = { requested: true }; },
+    data => { data.check = { ...data.check, command: ['different'] }; },
+  ]) {
+    const data = reopenForRepair(accepted);
+    mutate(data);
+    await assert.rejects(readRepairOriginalDeliverySeals({ ...data, evidenceStore: f.harness.evidenceStore, repairId: data.repair.id }),
+      { code: 'DELIVERY_SEALED_INPUT_UNAVAILABLE' });
+  }
+});
+
+test('repair original seals survive a verified replacement without carrying completion credit', async t => {
+  const f = await fixture(t);
+  const data = reopenForRepair(await f.advance());
+  const parent = structuredClone(data.state);
+  const current = data.state;
+  current.runId = 'replacement';
+  current.metadata.lifecyclePlanDigest = digestJson('replacement');
+  current.metadata.logicalTaskKey = 'same-task';
+  parent.metadata.logicalTaskKey = 'same-task';
+  parent.status = 'superseded';
+  const plan = { projectId: parent.projectId, priorRunId: parent.runId, replacementRunId: current.runId,
+    replacementPlanDigest: current.metadata.lifecyclePlanDigest, completedSubmissions: [] };
+  plan.carryoverDigest = digestJson(plan);
+  parent.metadata.completionCarryover = { plan };
+  parent.metadata.supersededByRunId = current.runId;
+  parent.metadata.supersedePlanDigest = plan.replacementPlanDigest;
+  parent.authorityDigest = digestJson('verified-parent');
+  current.metadata.completionCarryover = { priorRunId: parent.runId, priorAuthorityDigest: parent.authorityDigest,
+    carryoverDigest: plan.carryoverDigest };
+  current.events.push({ type: 'feature.completion-carried-over', priorRunId: parent.runId,
+    carryoverDigest: plan.carryoverDigest, completedFeatureIds: [] });
+  current.dispatches = current.dispatches.filter(row => row.dispatchId === 'repair-dispatch');
+  const read = () => readRepairOriginalDeliverySeals({ ...data, evidenceStore: f.harness.evidenceStore,
+    repairId: data.repair.id, readPriorRun: async id => { assert.equal(id, parent.runId); return parent; } });
+  const files = await read();
+  assert(files.every(row => row.originalRunId === parent.runId));
+  assert.equal(data.producer.state, 'running');
+  await assertDeliverySealsMatch(f.workspace, files);
+  parent.metadata.dependencyRepairs[0].ownerSubmissionId = 'another';
+  await assert.rejects(read(), { code: 'DELIVERY_SEALED_INPUT_UNAVAILABLE' });
 });

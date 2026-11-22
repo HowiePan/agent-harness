@@ -27,7 +27,9 @@ export const resolveAttemptCarryover = async (input, features, store) => {
       && !prior.leases.some(item => ['requested', 'active'].includes(item.status))
       && !prior.dispatches.some(item => ['requested', 'assigned'].includes(item.status)),
     'ATTEMPT_CARRYOVER_SOURCE_CHANGED', 'Counter transfer requires the exact idle prior Authority.');
-    sources.push(prior);
+    sources.push({ runId: prior.runId,
+      submissions: prior.submissions.map(item => ({ featureId: item.featureId, attemptBudgetKey: item.attemptBudgetKey })),
+      metadata: { attemptBudgetExtensions: structuredClone(prior.metadata?.attemptBudgetExtensions ?? []) } });
     if (prior.metadata?.operatorStop) operatorStops.push(prior.metadata.operatorStop);
     for (const item of prior.metadata?.interruptionLedger ?? []) if (roots.has(item.logicalRoot)) {
       const existing = interventions.get(item.id);
@@ -51,7 +53,15 @@ export const resolveAttemptCarryover = async (input, features, store) => {
   }
   // Follow the actual transfer lineage. A different explicit task may reuse a
   // root name; its unrelated historical allowance is not this ledger's budget.
-  const all = await store.list(input.projectId);
+  const index = run => ({ runId: run.runId,
+      attempts: Object.fromEntries(Object.entries(run.attempts ?? {}).filter(([, item]) => roots.has(item.logicalRoot))),
+      metadata: { attemptCarryover: run.metadata?.attemptCarryover,
+        completionCarryover: { priorRunId: run.metadata?.completionCarryover?.priorRunId },
+        interruptionLedger: (run.metadata?.interruptionLedger ?? []).filter(item => roots.has(item.logicalRoot)) } });
+  const all = [];
+  for await (const run of store.scan ? store.scan(input.projectId, { select: index }) : await store.list(input.projectId)) {
+    all.push(index(run));
+  }
   const family = new Set(sources.map(item => item.runId));
   let changed;
   do {

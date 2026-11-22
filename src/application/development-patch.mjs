@@ -48,25 +48,22 @@ const activeRunSummary = async ({ dataRoot, controlRoot }) => {
     try { return (await readdir(path, { withFileTypes: true })).filter(item => item.isDirectory()); }
     catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   };
+  const summarize = async (projectId, runId) => {
+    const run = await readVerifiedRunRecord(store, projectId, runId, { required: false });
+    if (!run || terminalRunStates.has(run.status)) return null;
+    return { projectId: run.projectId, runId: run.runId, status: run.status, revision: run.revision,
+      authorityDigest: run.authorityDigest, sourceDigest: run.sourceDigest ?? null,
+      eventSequence: run.events?.at(-1)?.sequence ?? 0, epoch: run.epoch, generation: run.generation,
+      activeLeaseIds: (run.leases ?? []).filter(lease => lease.status === 'active').map(lease => lease.leaseId).sort(),
+      activeDispatchIds: (run.dispatches ?? []).filter(dispatch => ['requested', 'assigned'].includes(dispatch.status)).map(dispatch => dispatch.dispatchId).sort() };
+  };
   // Patch classification needs only live identities. Verify one Authority at a
   // time and discard terminal histories instead of retaining every full Run.
   for (const project of await directories(resolve(dataRoot, 'authority'))) {
     for (const directory of await directories(resolve(dataRoot, 'authority', project.name))) {
-      const run = await readVerifiedRunRecord(store, project.name, directory.name, { required: false });
-      if (!run || terminalRunStates.has(run.status)) continue;
-      summaries.push({
-        projectId: run.projectId,
-        runId: run.runId,
-        status: run.status,
-        revision: run.revision,
-        authorityDigest: run.authorityDigest,
-        sourceDigest: run.sourceDigest ?? null,
-        eventSequence: run.events?.at(-1)?.sequence ?? 0,
-        epoch: run.epoch,
-        generation: run.generation,
-        activeLeaseIds: (run.leases ?? []).filter(lease => lease.status === 'active').map(lease => lease.leaseId).sort(),
-        activeDispatchIds: (run.dispatches ?? []).filter(dispatch => ['requested', 'assigned'].includes(dispatch.status)).map(dispatch => dispatch.dispatchId).sort(),
-      });
+      // Do not retain the previous complete record across the next async read.
+      const summary = await summarize(project.name, directory.name);
+      if (summary) summaries.push(summary);
     }
   }
   return summaries.sort((left, right) => `${left.projectId}/${left.runId}`.localeCompare(`${right.projectId}/${right.runId}`));

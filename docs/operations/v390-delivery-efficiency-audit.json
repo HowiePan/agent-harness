@@ -1,0 +1,930 @@
+{
+  "version": "delivery-efficiency-audit/1",
+  "projectId": "cardworld-engine",
+  "runId": "v3.9.0-implement-b2ea1aa0874ca73a",
+  "sourceDigest": "3f2b7b5186939841710f16a8c34eb0b67ecd6c22da6e9f44f3ec8212a8945298",
+  "authorityDigest": "aeb78a7e62f42d915a9edae08960ef285c00ad8db6dde1aa6df4c4806963b04e",
+  "advisoryOnly": true,
+  "acceptanceCredit": false,
+  "counts": {
+    "development": {
+      "total": 133,
+      "completed": 14,
+      "remaining": 119
+    },
+    "acceptance": {
+      "total": 39,
+      "completed": 0,
+      "remaining": 39
+    },
+    "convergence": {
+      "total": 63,
+      "completed": 0,
+      "remaining": 63
+    },
+    "source-exit": {
+      "total": 15,
+      "completed": 0,
+      "remaining": 15
+    },
+    "verification": {
+      "total": 13,
+      "completed": 0,
+      "remaining": 13
+    },
+    "scope": {
+      "total": 1,
+      "completed": 0,
+      "remaining": 1
+    },
+    "docs": {
+      "total": 1,
+      "completed": 0,
+      "remaining": 1
+    },
+    "quality": {
+      "total": 1,
+      "completed": 0,
+      "remaining": 1
+    },
+    "execution-diagnostic": {
+      "total": 3,
+      "completed": 3,
+      "remaining": 0
+    }
+  },
+  "remainingDevelopment": 119,
+  "readyFeatureIds": [],
+  "mergeReviews": [
+    {
+      "owner": "V3.9.0/A-07-time-world",
+      "featureIds": [
+        "implement/V3.9.0/V3.9.0/A-07-time-world/delivery/public-fixtures",
+        "implement/V3.9.0/V3.9.0/A-07-time-world/delivery/time-world-consumers"
+      ],
+      "estimatedUnits": 32,
+      "capacityUnits": 36,
+      "remainingCapacityUnits": 4,
+      "acceptanceCredit": false,
+      "reason": "same-owner-and-combined-size-fits",
+      "requiredReview": [
+        "current-source remaining work",
+        "cohesion and repair reserve",
+        "external milestone consumers",
+        "all original obligations and checks"
+      ]
+    }
+  ],
+  "retainSeparate": [],
+  "parallelReviews": [],
+  "preparationReviews": [
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-lexicon/delivery/historical-player-receivers",
+      "objective": "Convert the 30 pinned Player tests and all 68 original assertion locations in core_suite using the final public RulePack/Session ports and shared test_util. Add real v390_error_contract assertions in the existing v390_runtime_adapter_suite, preserve error codes, zero mutation and nonzero discovery, and keep independent Collection receipts for concrete rules.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-retirement/delivery/retirement-proof-routing",
+      "objective": "Extend the existing TCG dispatcher with exact development, source-independent replacement, catalog, aggregate-native-compile and post-exit selectors. Preserve original A-06/TCG default checks and proof bindings. Develop the actual focused build boundary and invocation receipts before first use.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-time-world/delivery/time-world-consumers",
+      "objective": "Migrate exactly F-01/F-02/F-03 and the two existing Criterion workloads to final public ports.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-social-memory/delivery/historical-social-memory-receiving",
+      "objective": "Prepare the exact 27 Societas and 34 Memoria historical assertions for the original A-07 dimensions_v3_suite receiver using the completed native public relationship and memory Session APIs. Preserve every original source-line hash, test function identity, replay/restore/malformed/private/no-write expectation and the existing explicit Cargo target; final historical verification belongs to A-07. Replace obsolete Game setup in shared test_util using one public support module, ordered after Time/World fixtures. No independent executable reimplements the historical assertion matrix.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-genetic-environment/delivery/historical-genetic-environment-receiving",
+      "objective": "Prepare all 56 exact historical Genos/Ecology assertion locations through typed public Session/RulePack fixture support while retaining original A-07 dimensions_v3_suite target and final owner. Remove private Game/Router fixture use from the two original module paths. Extend shared test_util after the Social/Memory owner. Preserve invalid/rollback/replay and authorized output assertions, original test discovery and exact frozen source-line hashes.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-knowledge-persona/delivery/historical-knowledge-persona-receiving",
+      "objective": "Prepare 68 exact F07 Logos and F09 Persona assertion locations in their existing dimensions_v3_suite modules using the native RulePack/Session fixture. Preserve original function identities, all version, rollback, private, tick, resource and migration cases, explicit Cargo registration and immutable A-07 final owner. Extend the shared test_util only after Genos/Ecology prep and remove private Game test setup from the two original module paths.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-cross-dimension/delivery/historical-schedule-social-composition",
+      "objective": "Prepare the 86 original F10/F11/F12 assertions and every actual fixture path through existing Session public receiving, ordered after original Clock/World/relationship/knowledge authority. Preserve schedule/repeat/cancel, batched ticks, versioned ResultRef, viewer isolation, all five new choice guards, 32 choices, nonempty Ecology WASM fixture, retention and the original separate release WASM command. Retain the original A-07 target and final proof owner.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-cross-dimension/delivery/historical-staged-transaction",
+      "objective": "Prepare the 99 original F13 core/final assertions in the same original suite, using the single Session prepared transaction rather than reconstructing a test-only old Router. Preserve phase/rank order, idempotency, version seal, derived later stages, off/replacement, authorized view, invalid wire, rollback and replay exactness. Track every source-line hash and keep all original claims test-discoverable.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-cross-dimension/delivery/production-architecture-ready",
+      "objective": "Record the executable production cutover after final-path producers and migrated receiving call sites. Use locked/offline Cargo metadata and native and wasm32-unknown-unknown --lib checks on the five actual production libraries (facade and four implementation crates) and a compile-only exact public positive receiver on each target. Inspect active Cargo edges, module/cfg/include and rustc dep-info for both targets, require the declared five zones and ten participating owners, a single Runtime Session/transaction/commit owner, the actual public facade and Native/WASM entry wiring, and exclude every frozen retired old production path or oracle from active dependencies. Compile only the selected libraries and receiver; no tests, benches, examples, package/compatibility, historical execution, certificate, measurement or release matrix. Treat retained frozen old source as hash-bound evidence only, without deleting it, and use an isolated target. Preserve exact source/tool/cfg and selected target evidence in proof.json and command.log. The original proof and all later exit obligations stay independently executable.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/historical-registration",
+      "objective": "Migrate and compile historical-registration public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/core-public",
+      "objective": "Migrate and compile core-public public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/game-public",
+      "objective": "Migrate and compile game-public public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/session-public",
+      "objective": "Migrate and compile session-public public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/table-public",
+      "objective": "Migrate and compile table-public public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/deterministic-public",
+      "objective": "Migrate and compile deterministic-public public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/configured-rulepack",
+      "objective": "Migrate and compile configured-rulepack public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/legacy-effects",
+      "objective": "Migrate and compile legacy-effects public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/legacy-layers",
+      "objective": "Migrate and compile legacy-layers public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/dimension-config",
+      "objective": "Migrate and compile dimension-config public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/dimension-invariants",
+      "objective": "Migrate and compile dimension-invariants public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/runtime-protocol",
+      "objective": "Migrate and compile runtime-protocol public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07/delivery/runtime-tools",
+      "objective": "Migrate and compile runtime-tools public consumers",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-04-matrix-assemblies/delivery/matrix-artifact-routing",
+      "objective": "Implement strict vertical --delivery/--complete-matrix selectors with exact per-selector result paths and PR-VO-01 fingerprints. Add the focused engine input boundary for known matrix, performance, migration and final routes and register their finite per-task reader/report catalogs for their own producers. Run existing proof-failure and unknown-selector negatives. Preserve original vertical entry points.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-04-matrix-assemblies/delivery/compile-preoptimization-receivers",
+      "objective": "Build all four real preoptimization minimal/resource/spatial/full release products, matching independent public native/WASM receivers and trace modes from one locked offline engine identity. Bind a separately verified V3.8.5 artifact and public common-case receiver only for old comparable behavior. Publish only exact executable/binding/fixture leaves and a manifest binding source closure, tools, flags, workload inputs, product hashes and optional capability absence. This compile milestone does not measure or certify behavior.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-04-matrix-assemblies/delivery/released-comparison-input",
+      "objective": "Prepare only the V3.8.5 release package and a finite comparability manifest for A-04, from the tag harness/cardworld-engine/V3.8.5 at commit 00466c9edc7e90b58d3e3ea4788986d1138cb97f and package tree 6f5f9ad214b1667c3a120bf43536b038f2f11033. Resolve and fingerprint the actual Git tool and used runtime files; require exact regular blob object IDs, raw bytes and SHA-256 for the six listed package leaves against the pinned historical evidence, cross-check the tracked worktree package, validate the manifest and emit provenance and the finite archive with a strict member allowlist. Carry forward only corresponding public release behavior, with case/old transport/artifact/workload/observable mapping. Preserve the preoptimization Native/WASM comparator and original public-case thresholds, absolute budgets where no historical public counterpart exists, fixture sizes, seeds and sample counts. No old source build, replay, benchmark, download, or release operation in this prep. If an originally required comparable old input is absent, fail its admission and cite the missing source, rather than manufacturing evidence.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-04-matrix-queries/delivery/query-fixture-selector",
+      "objective": "Implement the query workload selector on the fixed fixture and public consumer protocol. Validate strict cardinality/seed/cache/viewer definitions and JSONL reporting. Compile the receiver surface and import-check the focused runner, without executing a benchmark.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-04-matrix-recovery/delivery/cold-process-harness",
+      "objective": "Implement the fixed baseline loading/recovery selector for independent public process launches, exact append-only archive/checkpoint inputs and sealed outputs. Validate no inherited execution state, strict plan/feature/seed IDs and finite JSONL/manifest I/O. Import/compile the selected route without running recovery measurements.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-11-transactions/delivery/performance-routing-and-copy-receiver",
+      "objective": "Implement strict performance task selectors and the external measurement schema, binding the genuine preoptimization matrix and independently frozen thresholds. Prepare existing fixed consumer reuse, copy/allocation/peak-memory witnesses, and a focused owner compile. Preserve output isolation and reject old or changed sample identities.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-11-measurement/delivery/measurement-comparator",
+      "objective": "Implement reproducible five-group comparator with complete raw matched baseline and optimized sample identities, exact memory/copy/scan/budget semantics and four physical artifacts. Validate completeness, units, runtime/version/config and frozen threshold hash; strict omissions and identity-mismatch negatives. Import-check runner and compile the four exact candidate products and public receivers.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-08-compatibility/delivery/supported-version-consumers",
+      "objective": "Implement current neutral native/API/ABI/Schema and error compatibility witnesses on the actual supported surface and prepare the independent Rust consumer shared by F-14. Preserve the old exact assertions against the old candidate identity and test all new 4.0.0 facade/npm, 1.0.0 four implementation crates, v3 session/checkpoint, v4 system events and ten_dimensions/2 identities. Compile the genuine public receiver with Cargo locked/offline.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-08-compatibility/delivery/lexicon-and-error-compatibility",
+      "objective": "Bind exact required lexicon, weights, serialization, locale/error and rejected authority wire fixtures, neutral identity aliases and removed game-only API absence. Preserve the audited earlier legacy cases, stable messages and full negative behavior. Import-check matrix and compile the current consumer without executing the suite.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-08-documentation/delivery/current-architecture-documentation",
+      "objective": "Synchronize current facade, four crates, single Session, five responsibility zones, ten owners, seven skills, authority, package/compatibility, downstream boundary and version records. Preserve all normative lexicon/weight and schemas; document actual migration and build/test entries and build evidence lifetime.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-08-closure/delivery/closure-audit-routing",
+      "objective": "Prepare strict final five-zone architecture and source-exit auditor on the existing architecture/mixed-type runners. Bind original frozen inventory and exact source/consumer/check identities for 292 aggregates, 2393 members and 530 nodes, original expected failures, removed APIs and no oracle/include/cfg execution routes. Import-check the route and validate the closure input manifest only.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/F-14-candidate/delivery/candidate-artifact-routing",
+      "objective": "Implement exact final Task selector proof/input catalog with strict candidate IDs, separate clean-room and gate routes, and a finite release manifest. Register distinct package output leaves; compare real registry/schema generator, local package release-boundary, README and four implementation crates. Import-check and compile metadata without packaging behavior.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/F-14-candidate/delivery/compile-release-artifacts",
+      "objective": "Construct exact 4.0.0 facade/native and npm/WASM release artifacts plus the four 1.0.0 implementations from one current locked/offline source and tool identity. Generate actual capability/TS/Schema outputs from registry, construct bounded package bytes and exact manifest; isolate package/Cargo/npm temporary paths and run metadata/compile only.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/F-14-consumers/delivery/independent-consumer-harness",
+      "objective": "Implement clean-room engine-owned Rust/npm/WASM receipt runner using the exact candidate bytes and earlier independent Rust source. Use local package archives only, exact package locks and absolute tool resolution, reject project source imports or environment/target/cache inheritance. Prepare current public contract/secret twin/replay inputs. Import-check JS/Python and compile Rust consumer without running behavior.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/F-14-gates/delivery/gate-evidence-admission",
+      "objective": "Implement exact C-01–08, N-01–17, SRC-01–08 and original F gate ledger admission. Index named proof outputs, expected negatives, input/tool/artifact identities and release authorities. Wire to existing engine-verify and engine-wasm-release-check without weakening any check or sending publication commands. Import-check gate orchestrator and validate expected ID registration only.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-card-authoring/delivery/authored-command-bridge",
+      "objective": "Implement complete CardTable command/state authoring bridge as project-local test authoring data and neutral public RulePack receiver, using the frozen85 command-member map and every original contract. Reuse certified mechanisms/schema/expression products. No game-specific engine command, session, schema, default registry or route. The single shared test_util observation helper owns authored-program data, parameter/state inverses, expected observations and public native/WASM receiver. Development runs only four production library and independent receiver library compilation; no behavior credit.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-tile-lifecycle/delivery/neutral-lifecycle-authoring",
+      "objective": "Prepare the complete neutral tile lifecycle authoring and public receiving chain: conserved physical ownership, bound authored phase/declaration policy, typed event/audience provenance and checkpoint inputs. Reuse certified upstream mechanisms and card-authoring helper. Strict delivery dispatch and isolated production/receiver compile run before any behavior use. No source retirement, game-specific production branch, copied legacy judge, local replacement of historical A07 tests or certification credit from development.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-tile-window/delivery/authored-window-programs",
+      "objective": "Prepare authored tile response-window programs and the independent public receiving chain using existing generic expressions, transactions, logical time and conserved ownership. Cover admitted window state, bound ranking/deadline policy and interrupted recovery. Strict staged dispatch and isolated production/receiver library compilation precede behavior checks. No new production game rule or source retirement; development is implementation availability only.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-tile-session/delivery/authored-session-bridge",
+      "objective": "Author the complete tile command/action and round/match integration on the unique public Session using upstream lifecycle/window/scoring rulepack programs, authority-owned identity, seeded RNG, transaction, budget and legal-action APIs. Implement exact inverse fixtures and isolated receiver compilation. No game-specific production session, route or enum.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-tile-session/delivery/session-recovery-preparation",
+      "objective": "Prepare complete command-context, failure-zero-commit and interrupted replay/restore receiving cases, pinned historical public artifact observations and strict staged/final dispatch after the authored command bridge. Preserve all original histories and old version policy distinctions; preparation is not behavior certification.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-tile-view/delivery/authored-view-disclosure",
+      "objective": "Prepare authored tile field/event disclosure and exact old/new view inverse through the unique public Session, independent native/WASM receivers and pinned historical artifacts. Preserve ownership, private control flow, legal-action and viewer cursor/hash semantics with existing generic audience/security/projection primitives; no game-specific production view endpoint.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-board-combat/delivery/authored-combat-outcomes",
+      "objective": "Author rank-table outcomes and checked old/new observations through unique generic Session actions, typed fields and registered events; prepare independent native/WASM receivers and exact historical capability checks. Preserve raw helper and session semantics separately; no production board combat endpoint, game-specific command branch or copied old execution tree.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-board-movement/delivery/authored-movement-capture",
+      "objective": "Author board movement, capture and stable position/history observations using existing bounded spatial/entity primitives and typed rule programs; prepare isolated independent receiver and strict compile selector. Keep specific move/capture/ko/territory/score/roster policies as authored fixtures, no new production game branches or duplicated Board Session.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-board-movement/delivery/authored-pass-score-recovery",
+      "objective": "Complete pass/terminal/scoring authored programs and checked old/new replay/checkpoint observations, preserving exact original events, integer boundaries, legacy empty map compatibility and authority metadata. Share prepared movement helpers; development is compilation only.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-board-view/delivery/authored-view-boundaries",
+      "objective": "Author complete Board fog/reveal and event-time disclosure receiving fixtures using upstream movement/combat programs and the unique generic Session. Preserve old observation shapes with checked inverses; no production Board view or viewer route.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-board-session/delivery/authored-session-commands",
+      "objective": "Prepare the complete Board command/action/event/checkpoint bridge over the unique generic Session, preserving actor/caller/context/idempotency and all old authoritative state through explicit observation inverses. No production BoardSession or family-specific dispatch.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-board-session/delivery/session-recovery-preparation",
+      "objective": "Prepare complete interrupted recovery, metadata and exact historical receiving observations after the authored command bridge; compilation alone does not certify compatibility.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-retirement/delivery/retirement-verification-producers",
+      "objective": "Implement the original --producer-stage routes in both architecture and non-TCG dispatch before the parent A-05 proof. Bind actual nested route, retained input/tool receipts, targeted production compile and real negative cases. Preserve original default complete behavior. Add independent bounded-collections/grid-state-line/spatial-config replacement receiver routing for retirement, so it never compiles expired legacy files or labels a full test suite as compile. Implement the eight bounded proof-report receivers and integrity checks for the existing joint exit route.",
+      "reason": "No planned production-source write; inspect whether receiving preparation blocks architecture unnecessarily."
+    }
+  ],
+  "convergenceReviews": [
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-locus",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-geometry-native-locus",
+        "final-traversal-native-locus",
+        "final-movement-native-locus",
+        "final-consumer-native-locus"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-chronos",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-temporal-native-chronos",
+        "final-workflow-native-chronos",
+        "final-scheduling-native-chronos",
+        "final-consumers-native-chronos"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-choices",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-authority-native-choices",
+        "final-pending-native-choices",
+        "final-transactions-native-choices",
+        "final-consumers-native-choices"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-lexicon",
+      "checkIds": [
+        "focused-public-behavior",
+        "nonzero-error-contract",
+        "final-compile-lexicon-declarations",
+        "final-compile-lexicon-mechanism",
+        "final-compile-lexicon-receiving-api"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-continuation",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-authority-native-continuation",
+        "final-fifo-native-continuation",
+        "final-scheduled-native-continuation",
+        "final-persistence-native-continuation"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-world",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-identity-native-world",
+        "final-lifecycle-native-world",
+        "final-projection-native-world",
+        "final-persistence-native-world"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-persona",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-ports-native-persona",
+        "final-state-native-persona",
+        "final-observations-native-persona",
+        "final-recovery-native-persona"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-config",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-fragments-native-config",
+        "final-ports-native-config",
+        "final-consumers-native-config"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-game",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-authority-native-game",
+        "final-commands-native-game",
+        "final-recovery-native-game",
+        "final-consumers-native-game"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06-retirement",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-retirement-proof-routing-compile",
+        "final-lexicon-native-wire-types-compile",
+        "final-lexicon-native-container-state-compile",
+        "final-lexicon-native-combat-effects-compile",
+        "final-lexicon-native-resolution-authoring-compile",
+        "final-lexicon-native-ordinary-effects-compile",
+        "final-lexicon-native-conditional-effects-compile",
+        "final-native-workflow-spatial-resource-receivers-compile",
+        "final-native-error-compatibility-receivers-compile",
+        "final-native-session-retirement-receivers-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-06",
+      "checkIds": [
+        "original-0-0",
+        "original-1-0",
+        "original-1-1",
+        "original-2-0",
+        "original-3-0",
+        "original-4-0"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-09-boundaries",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-compile-revalidation"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-09-assembly",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-compile-revalidation"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-09-packaging",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-compile-revalidation"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-09",
+      "checkIds": [
+        "original-0-0"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-time-world",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-fixture-compile",
+        "revalidate-consumer-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-social-memory",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-relationship-compile",
+        "final-records-compile",
+        "final-social-memory-receiver-compile",
+        "final-historical-receiver-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-genetic-environment",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-genos-inheritance-compile",
+        "final-ecology-environment-compile",
+        "final-genetic-environment-receiver-compile",
+        "final-historical-genetic-environment-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-knowledge-persona",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-logos-owner-compile",
+        "final-persona-visible-cognition-compile",
+        "final-knowledge-persona-receiver-compile",
+        "final-historical-knowledge-persona-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07-cross-dimension",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-native-topology-presets-compile",
+        "final-native-polis-settlement-compile",
+        "final-persona-authored-configuration-compile",
+        "final-persona-cognition-algorithms-compile",
+        "final-persona-trace-emotion-receivers-compile",
+        "final-cross-dimension-receiving-ports-compile",
+        "final-historical-schedule-social-composition-compile",
+        "final-historical-staged-transaction-compile",
+        "revalidate-production-architecture-ready"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-07",
+      "checkIds": [
+        "original-0-0",
+        "original-1-0",
+        "original-2-0",
+        "a06-original-error-after-consumers",
+        "full-targets-after-consumers",
+        "revalidate-compile-historical-registration",
+        "revalidate-compile-core-public",
+        "revalidate-compile-game-public",
+        "revalidate-compile-session-public",
+        "revalidate-compile-table-public",
+        "revalidate-compile-deterministic-public",
+        "revalidate-compile-configured-rulepack",
+        "revalidate-compile-legacy-effects",
+        "revalidate-compile-legacy-layers",
+        "revalidate-compile-dimension-config",
+        "revalidate-compile-dimension-invariants",
+        "revalidate-compile-runtime-protocol",
+        "revalidate-compile-runtime-tools",
+        "historical-new-dimensions-behavior"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-04-matrix-assemblies",
+      "checkIds": [
+        "seal-first-assemblies-report",
+        "revalidate-matrix-artifact-routing",
+        "revalidate-compile-preoptimization-receivers"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-04-matrix-queries",
+      "checkIds": [
+        "seal-first-queries-report",
+        "revalidate-query-fixture-selector"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-04-matrix-recovery",
+      "checkIds": [
+        "seal-first-recovery-report",
+        "revalidate-cold-process-harness"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-04-matrix",
+      "checkIds": [
+        "original-0-0"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-11-transactions",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-performance-routing-and-copy-receiver",
+        "revalidate-bounded-owner-prepare-commit"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-11-indexes",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-query-owner-index-and-cache",
+        "revalidate-stable-semantic-query-accounting"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-11-measurement",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-measurement-comparator"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-08-offline",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-offline-migration-routing",
+        "revalidate-historical-replay-identity-and-inverse"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-08-compatibility",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-supported-version-consumers",
+        "revalidate-lexicon-and-error-compatibility"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-08-documentation",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-current-architecture-documentation"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-08-closure",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-closure-audit-routing"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/F-14-candidate",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-candidate-artifact-routing",
+        "revalidate-compile-release-artifacts"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/F-14-consumers",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-independent-consumer-harness"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/F-14-gates",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-gate-evidence-admission"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-spatial",
+      "checkIds": [
+        "focused-public-behavior",
+        "diagnostics-after-collections",
+        "revalidate-bounded-collections-compile",
+        "revalidate-grid-state-line-compile",
+        "revalidate-spatial-config-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-dice",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-independent-dice-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-transfer",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-independent-transfer-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-selection",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-independent-selection-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-comparison",
+      "checkIds": [
+        "focused-public-behavior",
+        "migrated-evaluator-consumer",
+        "revalidate-independent-comparison-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-auction",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-auction-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-turns",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-turns-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-card-expressions",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-expressions-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-card-schema",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-schema-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-card-authoring",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-command-state-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-tile-lifecycle",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-tile-lifecycle-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-tile-window",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-window-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-tile-scoring",
+      "checkIds": [
+        "focused-public-behavior",
+        "revalidate-scoring-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-tile-session",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-session-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-tile-view",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-view-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-board-combat",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-combat-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-board-movement",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-isolated-movement-compile",
+        "final-isolated-recovery-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-board-view",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-isolated-board-view-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-board-session",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-isolated-board-session-compile",
+        "final-isolated-recovery-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05-retirement",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-producer-route-compile"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-05",
+      "checkIds": [
+        "original-0-0",
+        "original-1-0",
+        "original-2-0"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-10-diagnostics",
+      "checkIds": [
+        "focused-public-behavior"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-10-trace",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-compile-revalidation"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-10-differences",
+      "checkIds": [
+        "focused-public-behavior",
+        "final-compile-revalidation"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-10",
+      "checkIds": [
+        "original-0-0"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-11",
+      "checkIds": [
+        "original-0-0"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/A-08",
+      "checkIds": [
+        "original-0-0",
+        "original-1-0"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    },
+    {
+      "featureId": "implement/V3.9.0/V3.9.0/F-14",
+      "checkIds": [
+        "original-0-0",
+        "original-1-0",
+        "original-2-0"
+      ],
+      "reason": "Review mechanical aggregation separately from independent reasoning; preserve final acceptance."
+    }
+  ],
+  "auditDigest": "9bdcf45ce3e7f30fc4dfb22244e3a02193fb69e9947843886f8de23c4981c331",
+  "input": {
+    "runId": "v3.9.0-implement-b2ea1aa0874ca73a",
+    "projectId": "cardworld-engine",
+    "inputSha256": "fe95a7ca7ec500858f386d3a0e1fd6c31b39b908c9007763b7468039b89d01a6",
+    "inputFile": "F:\\agent-harness\\.agent-harness-data\\cardworld-readiness\\2026-09-25-h4\\authority\\cardworld-engine\\v3.9.0-implement-b2ea1aa0874ca73a\\run.json",
+    "sourceDigest": "3f2b7b5186939841710f16a8c34eb0b67ecd6c22da6e9f44f3ec8212a8945298",
+    "authorityDigest": "aeb78a7e62f42d915a9edae08960ef285c00ad8db6dde1aa6df4c4806963b04e"
+  }
+}

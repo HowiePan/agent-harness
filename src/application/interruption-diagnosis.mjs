@@ -41,7 +41,7 @@ const inScope = (feature, path) => projectPath(path)
   && !feature.forbiddenPaths.some(root => path === root || path.startsWith(`${root}/`));
 
 /** Model recommendation defects are feedback, never evidence of lost Authority. */
-export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, evidenceStore, evidenceContext, projectFilePolicy = null, requireContractReview=false, sourceSubmissionId=null, submissions=[], planningDeliveryPrerequisites=[] }) => {
+export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, evidenceStore, evidenceContext, projectFilePolicy = null, requireContractReview=false, dependencyRepairPending=false, sourceSubmissionId=null, submissions=[], planningDeliveryPrerequisites=[] }) => {
   const issues = [], observations = [], boundaries = [];
   const inputDiscoveries = [];
   const inputAdmissions = [];
@@ -148,7 +148,7 @@ export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, 
     && value.remainingWork.some(w=>w.unknowns.some(q=>typeof q==='object'&&q.classification==='external-prerequisite'&&q.actionId));
   const blocked=value.conclusion!=='in-scope'&&!resolvedExternal||boundaries.length>0;
   const contractAssessment=assessContractReview({value,parent,sourceSubmissionId,submissions,
-    required:requireContractReview&&(blocked||Boolean(value.contractReview)),blocked});
+    required:requireContractReview&&(blocked||Boolean(value.contractReview)),blocked,dependencyRepairPending});
   if(contractAssessment.issue)issues.push(contractAssessment.issue);
   return { disposition: issues.length ? 'correction-required' : blocked ? 'blocked' : 'accepted',
     ...contractAssessment,

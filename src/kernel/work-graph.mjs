@@ -4,6 +4,7 @@ import { slash } from '../common/paths.mjs';
 import { defineNodeTaskContract } from '../common/task-contract.mjs';
 import { projectWritersConflict } from '../common/project-file-policy.mjs';
 import { cloneJson } from '../common/clone-json.mjs';
+import { executionAccessOf, executionAccessConflict } from '../common/execution-access.mjs';
 
 const unique = values => [...new Set(values ?? [])];
 const list = value => unique(Array.isArray(value) ? value.map(String) : []);
@@ -75,6 +76,11 @@ export const featuresConflict = (left, right) => {
   if (intersects(left.conflictKeys, right.conflictKeys)) return true;
   if (intersects(left.symbols, right.symbols) || intersects(left.contracts, right.contracts)) return true;
   if (intersects(left.artifactOutputs, [...right.artifactInputs, ...right.artifactOutputs]) || intersects(right.artifactOutputs, left.artifactInputs)) return true;
+  const a = executionAccessOf(left), b = executionAccessOf(right);
+  if (Boolean(a) !== Boolean(b)) return true;
+  if (a && b) return executionAccessConflict(a, b)
+    || left.generatedOutputs.some(path => [...b.readPaths, ...b.writePaths, ...right.generatedOutputs].some(other => pathOverlap(path, other)))
+    || right.generatedOutputs.some(path => [...a.readPaths, ...a.writePaths].some(other => pathOverlap(path, other)));
   const leftPaths = [...left.allowedPaths, ...left.generatedOutputs];
   const rightPaths = [...right.allowedPaths, ...right.generatedOutputs];
   return leftPaths.some(a => rightPaths.some(b => pathOverlap(a, b)));

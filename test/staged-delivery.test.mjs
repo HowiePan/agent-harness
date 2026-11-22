@@ -58,6 +58,28 @@ test('unapproved, missing, foreign and cyclic milestone dependencies fail before
   assert.throws(()=>createDeliveryMilestoneGraph([a,b]),{code:'DELIVERY_MILESTONE_GRAPH_INVALID'});
 });
 
+test('amended split ancestry accepts exact staged convergence order and preserves its logical root', () => {
+  const owner=staged('owner'),child=staged('producer');child.splitFrom=owner.id;
+  owner.deliveryBatches[0].dependencyMilestones=[{proposalId:child.id,batchId:'receiver'}];
+  child.deliveryBatches[1].dependencyMilestones=[{proposalId:owner.id,batchId:'receiver'}];
+  owner.deliveryBatches[1].dependencyMilestones=[{proposalId:child.id,batchId:'close'}];
+  const features=compile([owner,child],{amendment:{}});
+  assert(features.every(f=>f.logicalRoot.startsWith('implement:V1:owner')));
+  const ownerFinal=features.find(f=>f.id==='implement/V1/owner');
+  const childFinal=features.find(f=>f.id==='implement/V1/producer');
+  assert(ownerFinal.dependsOn.includes(childFinal.id));
+  assert(childFinal.dependsOn.includes('implement/V1/owner/delivery/receiver'));
+  assert.throws(()=>compile([owner,child]),{code:'IMPLEMENTATION_SPLIT_LINEAGE_INVALID'});
+});
+
+test('split ancestry rejects a staged owner waiting only for child development', () => {
+  const owner=staged('owner'),child=staged('producer');child.splitFrom=owner.id;
+  owner.deliveryBatches[0].dependencyMilestones=[{proposalId:child.id,batchId:'receiver'}];
+  assert.throws(()=>compile([owner,child],{amendment:{}}),{code:'IMPLEMENTATION_SPLIT_LINEAGE_INVALID'});
+  child.splitFrom='absent';
+  assert.throws(()=>compile([owner,child],{amendment:{}}),{code:'IMPLEMENTATION_SPLIT_LINEAGE_INVALID'});
+});
+
 test('milestones replace only explicitly named prerequisites and do not erase other convergence dependencies', () => {
   const a=staged('A'),b=staged('B'),c=staged('C');b.dependsOn=['A','C'];
   b.deliveryBatches[0].dependencyMilestones=[{proposalId:'A',batchId:'receiver'}];

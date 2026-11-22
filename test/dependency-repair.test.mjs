@@ -6,38 +6,88 @@ import {makeFixture,startRun,feature,dispatchAndBind,recordResult,command} from 
 import {sha256,digestJson} from '../src/common/canonical.mjs';
 import {validateContinuousExecution,executionProblemId} from '../src/common/continuous-execution.mjs';
 import {featureContractDigest} from '../src/common/interruption-contract.mjs';
-import {inspectDependencyRepair,completeDependencyRepairs} from '../src/kernel/dependency-repair.mjs';
+import {inspectDependencyRepair,completeDependencyRepairs,previewDependencyRepairs,readDependencyRepairCarryoverHistory} from '../src/kernel/dependency-repair.mjs';
 import {carryInterventions} from '../src/kernel/intervention.mjs';
 import {prepareImplementationEvidenceInputs} from '../src/application/implementation-evidence-inputs.mjs';
 import {createCompletionCarryoverPlan} from '../src/kernel/completion-carryover.mjs';
 import {captureWorkspace} from '../src/common/workspace-snapshot.mjs';
 import {selectBlockedResumeFeature} from '../src/application/lifecycle-resume.mjs';
-import {applyPendingInterruptionReviews,hasPendingIntervention,reviewableInterruptions} from '../src/application/interruption-review.mjs';
+import {applyPendingInterruptionReviews,hasPendingIntervention,preparePendingDependencyRepair,reviewableInterruptions} from '../src/application/interruption-review.mjs';
 
-const setup=async (t,{sibling=false,mixed=false,explicit=false}={})=>{
+const setup=async (t,{sibling=false,mixed=false,explicit=false,independent=false,protectedBlocker=false}={})=>{
  const f=await makeFixture({policy:{continuousExecution:validateContinuousExecution({version:'continuous-execution/1'}),
    projectFilePolicy:{version:'project-files/1',mode:'project-owned',roots:['src','tests'],protectedPaths:['.git']}}});t.after(f.cleanup);
  await mkdir(resolve(f.workspace,'src'));await writeFile(resolve(f.workspace,'src/owner.mjs'),'export const leak=true;');
- await startRun(f,{features:[feature('owner',{stage:'implementation'},{allowedPaths:explicit?['tests']:['src']}),
+ await startRun(f,{features:[...(independent?[feature('deferred',{stage:'implementation'},{dependsOn:['consumer']})]:[]),
+   feature('owner',{stage:'implementation'},{allowedPaths:explicit?['tests']:['src']}),
    ...(sibling?[feature('sibling',{stage:'implementation'},{dependsOn:['owner'],allowedPaths:['tests']})]:[]),
+   ...(independent?[feature('independent',{stage:'implementation'})]:[]),
    feature('consumer',{stage:'implementation'},{dependsOn:['owner'],allowedPaths:['tests']})]});
  let d=await dispatchAndBind(f,'run');await recordResult(f,'run',d.dispatch);
- if(sibling){d=await dispatchAndBind(f,'run');await recordResult(f,'run',d.dispatch);}
- d=await dispatchAndBind(f,'run');await recordResult(f,'run',d.dispatch,{status:'blocked',summary:'Public consumer reproduces defect.',changedFiles:[],
+ if(sibling||independent){d=await dispatchAndBind(f,'run');await recordResult(f,'run',d.dispatch);}
+ d=await dispatchAndBind(f,'run');
+ let earlierAttemptId;
+ if(protectedBlocker&&independent){
+   const {state}=await recordResult(f,'run',d.dispatch,{status:'blocked',summary:'The first consumer attempt cannot access its prerequisite.',
+     changedFiles:[],failureClass:'scope-blocker',blocker:{kind:'scope',summary:'The current writer cannot grant this input.'}});
+   earlierAttemptId=state.features.find(item=>item.id==='consumer').submissionId;
+   await f.harness.kernel.reopenFeature(f.projectId,'run',{featureId:'consumer',reason:'Try the available bounded alternative.'},command(state));
+   d=await dispatchAndBind(f,'run');
+ }
+ await recordResult(f,'run',d.dispatch,{status:'blocked',summary:'Public consumer reproduces defect.',changedFiles:[],
    failureClass:mixed?'external-prerequisite':'scope-blocker',blocker:mixed?{kind:'external',summary:'Historical input absent; owner script also broken.'}:{kind:'scope',summary:'Production repair belongs to declared dependency.',repairCandidatePaths:['src/owner.mjs']}});
  await f.harness.scheduleInterruptionReview(f.projectId,'run','consumer','review');d=await dispatchAndBind(f,'run');
  const spec=d.dispatch.featureSnapshot.metadata.intervention;
  const owner=(await f.harness.authorityStore.read(f.projectId,'run')).features.find(f=>f.id==='owner');
+ const protectedContract = protectedBlocker && {
+   version: 'contract-applicability/1',
+   criteria: [{ index: 0, criterion: 'consumer accepted', interpretation: 'Requires a separate protected input.',
+     applicability: 'contract-change', evidencePaths: ['src/owner.mjs'] }],
+   alternatives: [
+     { actionId: 'owner-route', state: 'remaining', reason: 'The existing owner can repair its route.', attemptSubmissionIds: [] },
+     { actionId: 'historical', state: 'protected', reason: 'The original consumer cannot grant this input.',
+       attemptSubmissionIds: [spec.sourceSubmissionId,...(earlierAttemptId?[earlierAttemptId]:[])] },
+   ],
+   escalation: { requiredDecision: 'Authorize the protected input.', missingInputs: ['Original historical pack.'], nextAction: 'Bind the original pack.' },
+ };
  await recordResult(f,'run',d.dispatch,{status:'completed',summary:'Current source-bound diagnosis.',changedFiles:[],
    ...(mixed?{deliveryPrerequisites:[{id:'owner-route',summary:'Repair proof selector.',affectedPaths:['src/owner.mjs'],evidence:['src/owner.mjs'],classification:'delivery-prerequisite',reason:'Existing dependency defect.'},
      {id:'historical',summary:'Bind exact historical input.',affectedPaths:['tests/historical.json'],evidence:['src/owner.mjs'],classification:'delivery-prerequisite',reason:'Missing certified inputs.'}]}:{}),outputs:{diagnosis:{schemaId:'execution-diagnosis-v1',evidenceRefs:['src/owner.mjs'],value:{
-   sourceSubmissionId:spec.sourceSubmissionId,contractDigest:spec.contractDigest,conclusion:'external-prerequisite',reason:'Existing dependency must repair the public defect; original contract retained.',
+   sourceSubmissionId:spec.sourceSubmissionId,contractDigest:spec.contractDigest,conclusion:protectedBlocker?'contract-change':'external-prerequisite',reason:'Existing dependency must repair the public defect; original contract retained.',
    evidence:[{path:'src/owner.mjs',sha256:sha256(await readFile(resolve(f.workspace,'src/owner.mjs')))}],repairPaths:mixed?[]:['src/owner.mjs'],
    ...(explicit?{resolutionActions:[{id:'owner-route',kind:'dependency-repair',summary:'Repair existing dependency.',paths:['src/owner.mjs'],ownerFeatureId:owner.id,ownerContractDigest:featureContractDigest(owner)},
-     {id:'historical',kind:'input-discovery',summary:'Find historical input.',paths:[],discovery:{status:'pending',catalogs:[],inputs:[]}}]}:{}),
+     protectedBlocker ? {id:'historical',kind:'blocked',summary:'Bind the protected input.',paths:[]}
+       : {id:'historical',kind:'input-discovery',summary:'Find historical input.',paths:[],discovery:{status:'pending',catalogs:[],inputs:[]}}]}:{}),
+   ...(protectedBlocker ? {contractReview:protectedContract} : {}),
    remainingWork:[{work:'Dependency and receiver revalidation',existingImplementation:'Independent receiver reproduces defect.',remainingDevelopment:'Repair dependency then rerun original receiver.',verification:'Fresh complete original checks.',unknowns:[{question:'Dependency correction?',classification:'external-prerequisite',action:'Return to existing dependency.',verification:'Fresh dependency and receiver checks.',unitsIncluded:false}],units:3}]}}}});
  return {...f,reviewId:d.dispatch.featureId,state:await f.harness.authorityStore.read(f.projectId,'run')};
 };
+
+test('a protected contract remainder permits exact dependency repair and keeps the original consumer blocked', async t => {
+ const f = await setup(t, { explicit: true, protectedBlocker: true });
+ const { state: before, reviewId } = f;
+ const candidate = inspectDependencyRepair(before, reviewId);
+ assert.equal(candidate.ownerFeatureId, 'owner');
+ assert.equal(candidate.protectedRemainder, true);
+ assert(candidate.unresolvedPrerequisites.some(item => item.id === 'historical'));
+ const { state: reserved } = await f.harness.applyInterruptionReview(f.projectId, 'run', reviewId, 'protected-return');
+ assert.equal(reserved.features.find(item => item.id === 'owner').state, 'pending');
+ assert.equal(reserved.features.find(item => item.id === 'consumer').state, 'blocked');
+ assert.deepEqual(reserved.attempts, before.attempts);
+ assert.deepEqual(reserved.features.map(featureContractDigest), before.features.map(featureContractDigest));
+ const assessment = reserved.decisions.find(item => item.reviewSubmissionId === candidate.reviewSubmissionId);
+ assert.equal(assessment.assessment.dependencyRepairActionId, 'owner-route');
+ assert.equal(assessment.assessment.contractReviewVerified, true);
+ const { dispatch } = await dispatchAndBind(f, 'run');
+ assert.equal(dispatch.featureId, 'owner');
+ await writeFile(resolve(f.workspace, 'src/owner.mjs'), 'export const leak = false;');
+ const { state: completed } = await recordResult(f, 'run', dispatch, {
+   status: 'completed', summary: 'Repaired the existing route.', changedFiles: ['src/owner.mjs'],
+ });
+ assert.equal(completed.metadata.dependencyRepairs[0].status, 'completed');
+ assert.equal(completed.features.find(item => item.id === 'consumer').state, 'blocked');
+ assert.equal(reviewableInterruptions(completed)[0].feature.id, 'consumer');
+});
 
 test('source-bound dependency return preserves contracts/history/budgets and requires new implementation before consumer continuation',async t=>{
  const f=await setup(t),before=f.state,contracts=before.features.map(featureContractDigest),attempts=digestJson(before.attempts);
@@ -59,6 +109,66 @@ test('source-bound dependency return preserves contracts/history/budgets and req
  assert.equal(s.submissions.filter(x=>x.featureId==='owner').length,2);
  assert.equal(digestJson(s.attempts),attempts);assert.match(s.features[1].reopenReason,/fresh original verification/);
  assert.equal((await dispatchAndBind(f,'run')).dispatch.featureId,'consumer');
+});
+
+test('the same typed request cannot reopen an accepted owner at the same source',async t=>{
+ const f=await setup(t,{mixed:true,explicit:true}),state=f.state;
+ const candidate=inspectDependencyRepair(state,f.reviewId),owner=state.features.find(item=>item.id==='owner');
+ assert(candidate);
+ state.metadata.dependencyRepairs=[{...candidate,status:'completed',reviewSubmissionId:'prior-review',repairSubmissionId:owner.submissionId}];
+ assert.equal(inspectDependencyRepair(state,f.reviewId),null);
+ const previous=state.submissions.find(item=>item.submissionId===owner.submissionId);
+ previous.outputSourceDigest='1'.repeat(64);
+ assert.equal(inspectDependencyRepair(state,f.reviewId)?.ownerFeatureId,'owner','A different source revision requires a fresh check.');
+ previous.outputSourceDigest=candidate.sourceDigest;
+ state.metadata.dependencyRepairs[0].sourceSubmissionId='different-consumer-failure';
+ assert.equal(inspectDependencyRepair(state,f.reviewId)?.ownerFeatureId,'owner');
+ state.metadata.dependencyRepairs[0].sourceSubmissionId=candidate.sourceSubmissionId;
+ state.metadata.dependencyRepairs[0].repairPaths=['src/different.mjs'];
+ assert.equal(inspectDependencyRepair(state,f.reviewId)?.ownerFeatureId,'owner');
+});
+
+for(const sourceDrift of [false,true])test(`a reserved repeat requires fresh exact Host checks, sourceDrift=${sourceDrift}`,async t=>{
+ const f=await setup(t,{mixed:true,explicit:true}),state=f.state;
+ const owner=state.features.find(item=>item.id==='owner');
+ const check={id:'owner-check',command:['node','check.mjs']};
+ owner.metadata.deliveryBatch={checks:[check]};
+ const prior=state.submissions.find(item=>item.submissionId===owner.submissionId);
+ if(sourceDrift)prior.outputSourceDigest='1'.repeat(64);
+ const repair={status:'pending',actionId:'owner-route',ownerFeatureId:owner.id,ownerSubmissionId:prior.submissionId,
+  ownerContractDigest:featureContractDigest(owner),sourceFeatureId:'consumer',repairPaths:['src/owner.mjs'],sourceDigest:state.sourceDigest,
+  sourceSubmissionId:state.submissions.find(item=>item.featureId==='consumer').submissionId,
+  sourceContractDigest:featureContractDigest(state.features.find(item=>item.id==='consumer')),
+  unresolvedPrerequisites:[{id:'historical'}]};
+ const completedRepair={...repair,status:'completed',sourceDigest:prior.outputSourceDigest,repairSubmissionId:prior.submissionId};
+ state.metadata.dependencyRepairs=[completedRepair,repair];
+ const submission={submissionId:'new-handoff',featureId:owner.id,dispatchId:'new-dispatch',changedFiles:[],evidenceRefs:['result'],
+  inputSourceDigest:state.sourceDigest,outputSourceDigest:state.sourceDigest,result:{status:'completed'}};
+ const metadata={projectId:state.projectId,runId:state.runId,featureId:owner.id,dispatchId:submission.dispatchId,
+  epoch:state.epoch,generation:state.generation,sourceDigest:state.sourceDigest};
+ const proof={kind:'delivery-verification-receipt',status:'passed',cacheHit:false,sourceDrift:false,approvedCheck:check,
+  sourceBefore:state.sourceDigest,sourceAfter:state.sourceDigest,executorReceipt:{payload:{status:'passed',exitCode:0}}};
+ const evidenceStore={read:async ref=>({metadata,bytes:Buffer.from(JSON.stringify(ref==='proof'?proof:{result:submission.result,
+  inputSourceDigest:submission.inputSourceDigest,outputSourceDigest:submission.outputSourceDigest,
+  runtimeEvidence:{deliveryVerification:[{checkId:check.id,status:'passed',cacheHit:false,evidenceRef:'proof'}]}}))})};
+ completedRepair.actionId='different-repair';
+ await assert.rejects(previewDependencyRepairs(state,submission,()=>'',evidenceStore),{code:'DEPENDENCY_REPAIR_COMPLETION_INVALID'});
+ completedRepair.actionId=repair.actionId;
+ await previewDependencyRepairs(state,submission,()=>'',evidenceStore);
+ proof.sourceAfter='1'.repeat(64);
+ await assert.rejects(completeDependencyRepairs(state,submission,()=>'',evidenceStore),{code:'DEPENDENCY_REPAIR_COMPLETION_INVALID'});
+ proof.sourceAfter=submission.outputSourceDigest;
+ proof.cacheHit=true;
+ await assert.rejects(completeDependencyRepairs(state,submission,()=>'',evidenceStore),{code:'DEPENDENCY_REPAIR_COMPLETION_INVALID'});
+ proof.cacheHit=false;
+ metadata.dispatchId='unrelated-dispatch';
+ await assert.rejects(completeDependencyRepairs(state,submission,()=>'',evidenceStore),{code:'DEPENDENCY_REPAIR_COMPLETION_INVALID'});
+ metadata.dispatchId=submission.dispatchId;
+ await completeDependencyRepairs(state,submission,()=>'',evidenceStore);
+ assert.equal(repair.status,'completed');
+ assert.equal(repair.reconciledSubmissionId,prior.submissionId);
+ assert.equal(repair.implementationSubmissionIds,undefined);
+ assert.equal(state.features.find(item=>item.id==='consumer').state,'blocked');
 });
 
 for(const explicit of [false,true])test(`mixed blockers repair the existing dependency before unavailable input; explicit identity=${explicit}`,async t=>{
@@ -113,6 +223,95 @@ for(const explicit of [false,true])test(`mixed blockers repair the existing depe
  assert.equal((await f.harness.authorityStore.read(f.projectId,'run')).revision,revision,'A replay of the same observation must not transact again.');
 });
 
+test('approved amended consumer retains completed dependency repair as audit history without execution credit', async t => {
+ const f = await setup(t, { mixed: true, explicit: true });
+ await f.harness.applyInterruptionReview(f.projectId, 'run', f.reviewId, 'amendment-dependency-return');
+ const d = await dispatchAndBind(f, 'run');
+ await writeFile(resolve(f.workspace, 'src/owner.mjs'), 'export const leak=false;');
+ const prior = (await recordResult(f, 'run', d.dispatch, {
+  status: 'completed', summary: 'Old route repaired.', changedFiles: ['src/owner.mjs'],
+ })).state;
+ prior.status = 'superseded';
+ const repair = prior.metadata.dependencyRepairs[0];
+ assert.equal(repair.status, 'completed');
+ const replacement = () => ({
+  ...structuredClone(prior), runId: 'amended-implementation', decisions: [], submissions: [], evidenceRefs: [],
+  features: prior.features.filter(item => item.kind !== 'execution-diagnostic').map(item => ({
+   ...structuredClone(item), state: 'pending', blocker: undefined, submissionId: undefined,
+   acceptance: [...item.acceptance, 'Run the newly approved check.'],
+   metadata: { ...item.metadata, approvedProposal: { id: item.id }, amendmentProgressBaselineOwner: 'baseline-owner' },
+  })),
+  metadata: {
+   approvedPlan: {
+    typedPlan: { amendment: { affectedFeatureIds: ['consumer'] } },
+    amendmentBaseline: { progress: { 'baseline-owner': { runId: prior.runId } } },
+   },
+  },
+ });
+ const roots = new Set(prior.features.map(item => item.logicalRoot));
+ const carry = (state, origin = prior, amendmentAttemptCarryover = true) =>
+  carryInterventions({ state, prior: origin, roots, evidenceStore: f.harness.evidenceStore, amendmentAttemptCarryover });
+
+ const unapproved = replacement();
+ unapproved.metadata.approvedPlan.typedPlan.amendment.affectedFeatureIds = ['other'];
+ for (const attempt of [
+  () => carry(unapproved),
+  () => carry(replacement(), prior, false),
+  () => carry(replacement(), { ...prior, metadata: { ...prior.metadata, dependencyRepairs: [{ ...repair, status: 'pending' }] } }),
+ ]) await assert.rejects(attempt, { code: 'DEPENDENCY_REPAIR_CARRYOVER_INVALID' });
+
+ const next = replacement();
+ await carry(next);
+ assert.deepEqual(next.features.map(item => item.state), ['pending', 'pending']);
+ assert.equal(next.metadata.dependencyRepairs, undefined);
+ assert.deepEqual(next.submissions, []);
+ assert.deepEqual(next.attempts, prior.attempts);
+ assert(next.evidenceRefs.includes(repair.assessmentRef));
+ assert.deepEqual(next.metadata.amendmentDependencyRepairHistory, [{
+  priorRunId: prior.runId, priorAuthorityDigest: prior.authorityDigest, repairId: repair.id, repairDigest: digestJson(repair),
+ }]);
+});
+
+test('approved replacement of every pending repair participant preserves history without transferring old execution credit',async t=>{
+ const f=await setup(t,{sibling:true,mixed:true,explicit:true});
+ const prior=(await f.harness.applyInterruptionReview(f.projectId,'run',f.reviewId,'pending-amendment-return')).state;
+ prior.status='superseded';
+ const repair=prior.metadata.dependencyRepairs[0];assert.equal(repair.status,'pending');
+ const participants=[repair.sourceFeatureId,repair.ownerFeatureId,...repair.revalidation.map(x=>x.featureId)];
+ const replacement=()=>({...structuredClone(prior),runId:'amended-pending',sourceDigest:'f'.repeat(64),decisions:[],submissions:[],evidenceRefs:[],
+  features:prior.features.filter(x=>x.kind!=='execution-diagnostic').map(x=>({...structuredClone(x),state:'pending',
+   submissionId:undefined,blocker:undefined,acceptance:[...x.acceptance,'New approved staged verification.'],
+   metadata:{...x.metadata,approvedProposal:{id:x.id},amendmentProgressBaselineOwner:x.id}})),
+  metadata:{approvedPlan:{typedPlan:{amendment:{affectedFeatureIds:participants}},
+   amendmentBaseline:{progress:Object.fromEntries(participants.map(id=>[id,{runId:prior.runId}]))}}}});
+ const carry=(state,origin=prior)=>carryInterventions({state,prior:origin,roots:new Set(prior.features.map(x=>x.logicalRoot)),
+  evidenceStore:f.harness.evidenceStore,amendmentAttemptCarryover:true});
+ const missingApproval=replacement();missingApproval.metadata.approvedPlan.typedPlan.amendment.affectedFeatureIds=['consumer'];
+ const active=replacement();active.features.find(x=>x.id==='owner').state='running';
+ const missingLineage=replacement();delete missingLineage.metadata.approvedPlan.amendmentBaseline.progress.sibling;
+ const missingOrder=replacement();missingOrder.features.find(x=>x.id==='consumer').dependsOn=[];
+ for(const next of [missingApproval,active,missingLineage,missingOrder])
+  await assert.rejects(carry(next),{code:'DEPENDENCY_REPAIR_CARRYOVER_INVALID'});
+ const activePrior=structuredClone(prior);activePrior.features.find(x=>x.id==='owner').state='running';
+ await assert.rejects(carry(replacement(),activePrior),{code:'DEPENDENCY_REPAIR_CARRYOVER_INVALID'});
+ const next=replacement();await carry(next);
+ assert(next.features.every(x=>x.state==='pending'));
+ assert.equal(next.metadata.dependencyRepairs,undefined);assert.deepEqual(next.submissions,[]);
+ assert.deepEqual(next.attempts,prior.attempts);
+ assert.equal(next.metadata.amendmentDependencyRepairHistory[0].repairDigest,digestJson(repair));
+ for(const id of participants){
+  const refs=await prepareImplementationEvidenceInputs({state:next,feature:next.features.find(x=>x.id===id),
+   authorityStore:{read:async()=>prior},evidenceStore:f.harness.evidenceStore});
+  const history=JSON.parse(await readFile(refs.find(x=>x.kind==='amended-dependency-repair-history-input').path,'utf8'));
+  assert.equal(history.completionCredit,false);assert.equal(history.repair.status,'pending');
+  assert.deepEqual(history.repair.unresolvedPrerequisites,repair.unresolvedPrerequisites);
+  assert.equal(history.diagnosis.sourceSubmissionId,repair.sourceSubmissionId);
+ }
+ next.metadata.amendmentDependencyRepairHistory[0].repairDigest='0'.repeat(64);
+ await assert.rejects(prepareImplementationEvidenceInputs({state:next,feature:next.features[0],
+  authorityStore:{read:async()=>prior},evidenceStore:f.harness.evidenceStore}),{code:'DEPENDENCY_REPAIR_INPUT_MISSING'});
+});
+
 test('dependency return invalidates exactly its completed consumers and preserves their full contracts and old evidence',async t=>{
  const f=await setup(t,{sibling:true}),old=f.state.features.find(x=>x.id==='sibling');
  const contract=featureContractDigest(old),oldSubmission=old.submissionId;
@@ -153,22 +352,33 @@ test('explicit dependency identities cannot target a consumer, another contract 
  }
 });
 
-test('Kernel replacement restores the reviewed blocker and directly schedules its existing dependency without another diagnosis',async t=>{
- const f=await setup(t),store=f.harness.authorityStore;
+for(const protectedBlocker of [false,true])test(`Kernel replacement restores the reviewed blocker and schedules its dependency without another diagnosis, protected=${protectedBlocker}`,async t=>{
+ const f=await setup(t,{protectedBlocker,explicit:protectedBlocker,independent:protectedBlocker}),store=f.harness.authorityStore;
  const prior=(await store.transact(f.projectId,'run',{...command(f.state),payload:{}},s=>{s.metadata.commandIntent={action:'implement'};})).state;
  const replacementFeatures=prior.features.filter(f=>f.kind!=='execution-diagnostic').map(f=>{
    const x=structuredClone(f);x.state='pending';delete x.submissionId;delete x.blocker;return x;
  });
  const plan=createCompletionCarryoverPlan({prior,replacementFeatures,replacementRunId:'replacement',replacementPlanDigest:'b'.repeat(64),patchReceiptDigest:'c'.repeat(64),sourceDigest:prior.sourceDigest});
+ if(protectedBlocker)assert.equal(plan.firstPendingFeatureId,'deferred');
  await f.harness.kernel.supersedeRun(f.projectId,'run',{replacementRunId:'replacement',planDigest:plan.replacementPlanDigest,reason:'test-h4',
    completionCarryover:{plan,replacementPlan:{planDigest:plan.replacementPlanDigest,run:{runId:'replacement'}}}},command(prior));
  let s=(await f.harness.kernel.startRun({projectId:f.projectId,runId:'replacement',profileId:prior.profile.id,features:replacementFeatures,
    sourceDigest:prior.sourceDigest,pluginSetDigest:prior.pluginSetDigest,metadata:{...prior.metadata,lifecyclePlanDigest:plan.replacementPlanDigest},
    completionCarryover:{priorRunId:'run',carryoverDigest:plan.carryoverDigest}},command())).state;
  assert.equal(s.features.find(x=>x.id==='consumer').state,'blocked');assert(inspectDependencyRepair(s,f.reviewId));
+ if(protectedBlocker){
+   assert.equal(s.submissions.filter(item=>item.featureId==='consumer').length,2);
+   assert.equal(s.submissions.findLast(item=>item.featureId==='consumer').submissionId,s.features.find(item=>item.id==='consumer').submissionId);
+   const preview=await preparePendingDependencyRepair({state:s,project:await f.harness.projectRegistry.get(f.projectId),
+     kernel:f.harness.kernel,evidenceStore:f.harness.evidenceStore,authorityStore:store});
+   assert.equal(preview.state.features.find(x=>x.id==='owner').state,'pending');
+   assert.equal(preview.state.features.find(x=>x.id==='consumer').state,'blocked');
+   assert.deepEqual(await store.read(f.projectId,'replacement'),s);
+ }
  s=(await f.harness.applyInterruptionReview(f.projectId,'replacement',f.reviewId,'replacement-return')).state;
  assert.equal(s.features.find(x=>x.id==='owner').state,'pending');assert.equal(s.metadata.interruptionLedger.length,1);
  assert.deepEqual(s.attempts,prior.attempts);assert.equal(s.metadata.dependencyRepairs.length,1);
+ if(protectedBlocker)assert(s.metadata.dependencyRepairs[0].unresolvedPrerequisites.some(item=>item.id==='historical'));
 });
 
 test('dependency return refuses ambiguity, foreign paths, stale source, active work, stopped/budgeted execution and completed consumers',async t=>{
@@ -199,8 +409,8 @@ test('formal carry-over retains a blocked diagnostic frontier and pending depend
  assert.deepEqual(next.attempts,prior.attempts);
 });
 
-const prepareCorrectedHandoff=async(t,{revert=false}={})=>{
- const f=await setup(t);
+const prepareCorrectedHandoff=async(t,{revert=false,independent=false}={})=>{
+ const f=await setup(t,{independent});
  await f.harness.applyInterruptionReview(f.projectId,'run',f.reviewId,'return-corrected');
  let d=await dispatchAndBind(f,'run');
  await writeFile(resolve(f.workspace,'src/owner.mjs'),'export const leak=false;');
@@ -229,39 +439,179 @@ test('corrected no-edit handoff completes the retained implementation chain and 
  assert.equal(digestJson(s.attempts),f.accounting);assert.equal(s.submissions.find(x=>x.submissionId===f.implementation.submissionId).result.status,'failed');
 });
 
-test('formal replacement retains the implementation chain for a fresh corrected handoff',async t=>{
- const f=await prepareCorrectedHandoff(t),store=f.harness.authorityStore;
- let prior=await store.read(f.projectId,'run');
- prior=(await f.harness.kernel.recover(f.projectId,'run',{mode:'ordinary-resume'},command(prior))).state;
- prior=(await store.transact(f.projectId,'run',{...command(prior),payload:{}},s=>{s.metadata.commandIntent={action:'implement',target:'fixture-version'};})).state;
+test('corrected handoff may fix an owned check fixture while retaining the committed repair paths',async t=>{
+ const f=await prepareCorrectedHandoff(t);
+ await writeFile(resolve(f.workspace,'src/check-fixture.mjs'),'export const fixture=true;');
+ const s=(await recordResult(f,'run',f.dispatch,{status:'completed',summary:'Corrected the check fixture.',
+   changedFiles:['src/check-fixture.mjs']})).state,repair=s.metadata.dependencyRepairs[0],submission=s.submissions.at(-1);
+ assert.equal(repair.status,'completed');
+ assert.deepEqual(repair.implementationSubmissionIds,[f.implementation.submissionId]);
+ assert.equal(repair.repairSubmissionId,submission.submissionId);
+ assert.equal(submission.inputSourceDigest,f.implementation.outputSourceDigest);
+ assert.notEqual(submission.outputSourceDigest,submission.inputSourceDigest);
+ assert.equal(s.features.find(x=>x.id==='consumer').state,'pending');
+ assert.equal(digestJson(s.attempts),f.accounting);
+});
+
+const replaceRepairRun=async(f,prior,replacementRunId,replacementPlanDigest)=>{
  const features=prior.features.filter(x=>x.kind!=='execution-diagnostic').map(x=>{
    const result=structuredClone(x);result.state='pending';delete result.submissionId;delete result.blocker;return result;
  });
- const plan=createCompletionCarryoverPlan({prior,replacementFeatures:features,replacementRunId:'replacement',
-   replacementPlanDigest:'b'.repeat(64),patchReceiptDigest:'c'.repeat(64),sourceDigest:prior.sourceDigest,includeIncomplete:true});
- await f.harness.kernel.supersedeRun(f.projectId,'run',{replacementRunId:'replacement',planDigest:plan.replacementPlanDigest,reason:'test-h4',
-   completionCarryover:{plan,replacementPlan:{planDigest:plan.replacementPlanDigest,run:{runId:'replacement'}}}},command(prior));
- const next=(await f.harness.kernel.startRun({projectId:f.projectId,runId:'replacement',profileId:prior.profile.id,features,
+ const plan=createCompletionCarryoverPlan({prior,replacementFeatures:features,replacementRunId,
+   replacementPlanDigest,patchReceiptDigest:'c'.repeat(64),sourceDigest:prior.sourceDigest,includeIncomplete:true});
+ await f.harness.kernel.supersedeRun(f.projectId,prior.runId,{replacementRunId,planDigest:replacementPlanDigest,reason:'test-h4',
+   completionCarryover:{plan,replacementPlan:{planDigest:replacementPlanDigest,run:{runId:replacementRunId}}}},command(prior));
+ const next=(await f.harness.kernel.startRun({projectId:f.projectId,runId:replacementRunId,profileId:prior.profile.id,features,
    sourceDigest:prior.sourceDigest,pluginSetDigest:prior.pluginSetDigest,metadata:{...prior.metadata,lifecyclePlanDigest:plan.replacementPlanDigest},
-   completionCarryover:{priorRunId:'run',carryoverDigest:plan.carryoverDigest}},command())).state;
+   completionCarryover:{priorRunId:prior.runId,carryoverDigest:plan.carryoverDigest}},command())).state;
  assert.deepEqual(next.attempts,prior.attempts);assert.deepEqual(next.metadata.dependencyRepairs,prior.metadata.dependencyRepairs);
  assert.equal(selectBlockedResumeFeature(next),null,'Pending dependency repair must run before its blocked consumer.');
- const evidence=await f.harness.evidenceStore.put(await captureWorkspace(f.workspace),{projectId:f.projectId,runId:'replacement',
+ return {next,plan};
+};
+
+const correctAfterReplacement=async(f,next,result)=>{
+ const evidence=await f.harness.evidenceStore.put(await captureWorkspace(f.workspace),{projectId:f.projectId,runId:next.runId,
    epoch:next.epoch,generation:next.generation,sourceDigest:next.sourceDigest});
- const scheduled=await f.harness.kernel.schedule(f.projectId,'replacement',{runtimePluginId:'test-runtime',
+ const scheduled=await f.harness.kernel.schedule(f.projectId,next.runId,{runtimePluginId:'test-runtime',
    runtimeRequirements:f.dispatch.execution.runtime,sourceSnapshotRef:evidence.ref,executionByFeatureId:{owner:f.dispatch.execution}},command(next));
  const dispatch=scheduled.result.dispatches[0];assert.equal(dispatch.featureId,'owner');
- await f.harness.bindDispatch(f.projectId,'replacement',{dispatchId:dispatch.dispatchId,packetDigest:dispatch.packetDigest,
+ await f.harness.bindDispatch(f.projectId,next.runId,{dispatchId:dispatch.dispatchId,packetDigest:dispatch.packetDigest,
    agentId:`agent-${dispatch.dispatchId}`,runtimeReceipt:{runtimePluginId:'test-runtime'}},command(scheduled.state));
- const s=(await recordResult(f,'replacement',dispatch)).state;
+ if(result)await writeFile(resolve(f.workspace,'src/check-fixture.mjs'),'export const fixture=true;');
+ const s=(await recordResult(f,next.runId,dispatch,result)).state;
  assert.equal(s.metadata.dependencyRepairs[0].status,'completed');
  assert.deepEqual(s.metadata.dependencyRepairs[0].implementationSubmissionIds,[f.implementation.submissionId]);
- assert.equal(s.features.find(x=>x.id==='consumer').state,'pending');assert.deepEqual(s.attempts,prior.attempts);
+ assert.equal(s.features.find(x=>x.id==='consumer').state,'pending');assert.deepEqual(s.attempts,next.attempts);
+};
+
+const retireTestTransport=async f=>{
+ const store=f.harness.authorityStore;
+ const current=await store.read(f.projectId,'run');
+ const prior=(await f.harness.kernel.recover(f.projectId,'run',{mode:'ordinary-resume'},command(current))).state;
+ return (await store.transact(f.projectId,'run',{...command(prior),payload:{}},s=>{s.metadata.commandIntent={action:'implement',target:'fixture-version'};})).state;
+};
+
+test('formal replacement retains the implementation chain for a fresh corrected handoff',async t=>{
+ const f=await prepareCorrectedHandoff(t),prior=await retireTestTransport(f);
+ const {next,plan}=await replaceRepairRun(f,prior,'replacement','b'.repeat(64));
+ assert.equal(plan.progressOnly,true);
+ await correctAfterReplacement(f,next);
+});
+
+test('completion-bearing replacement recovers omitted pending repair history from its sealed ancestor',async t=>{
+ const f=await prepareCorrectedHandoff(t,{independent:true}),prior=await retireTestTransport(f);
+ const {next,plan}=await replaceRepairRun(f,prior,'replacement','b'.repeat(64));
+ assert.equal(plan.firstPendingFeatureId,'deferred');
+ assert.equal(plan.progressOnly,undefined);
+ assert.deepEqual(plan.completedSubmissions.map(x=>x.featureId),['independent']);
+ assert.deepEqual(next.submissions.find(x=>x.submissionId===f.implementation.submissionId),f.implementation);
+ // Reproduce a previously persisted replacement that omitted the pending owner's
+ // original Submission, without altering its separately sealed parent.
+ const store=f.harness.authorityStore;
+ const legacy=(await store.transact(f.projectId,next.runId,{...command(next),payload:{}},state=>{
+   state.submissions=state.submissions.filter(x=>x.submissionId!==f.implementation.submissionId);
+   state.evidenceRefs=state.evidenceRefs.filter(ref=>!f.implementation.evidenceRefs.includes(ref));
+ })).state;
+ const tampered=structuredClone(legacy);
+ tampered.events.find(x=>x.type==='feature.completion-carried-over').carryoverDigest='0'.repeat(64);
+ await assert.rejects(readDependencyRepairCarryoverHistory(tampered,tampered.metadata.dependencyRepairs[0],store,f.harness.evidenceStore),
+   {code:'DEPENDENCY_REPAIR_CARRYOVER_INVALID'});
+ const subsequent=(await replaceRepairRun(f,legacy,'second-replacement','d'.repeat(64))).next;
+ assert.equal(subsequent.features.find(x=>x.id==='independent').state,'completed');
+ assert.deepEqual(subsequent.submissions.find(x=>x.submissionId===f.implementation.submissionId),f.implementation);
+ await correctAfterReplacement(f,subsequent,{status:'completed',summary:'Corrected the owner check fixture.',
+   changedFiles:['src/check-fixture.mjs']});
+});
+
+test('sealed replacement resumes an abandoned owner draft and requires fresh proof before completing the repair', async t => {
+ const f = await setup(t, { independent: true });
+ const prior = (await f.harness.applyInterruptionReview(f.projectId, 'run', f.reviewId, 'return-draft')).state;
+ const [repair] = prior.metadata.dependencyRepairs;
+ const owner = prior.features.find(item => item.id === repair.ownerFeatureId);
+ const check = { id: 'draft-owner-check', command: ['node', 'check.mjs'] };
+ owner.metadata.deliveryBatch = { checks: [check] };
+ repair.ownerContractDigest = featureContractDigest(owner);
+ owner.state = 'dispatched';
+ const dispatch = { dispatchId: 'abandoned', featureId: owner.id, packetDigest: 'a'.repeat(64),
+   sourceSnapshotRef: 'baseline', status: 'superseded', supersededReason: 'run-superseded' };
+ prior.dispatches.push(dispatch);
+ await writeFile(resolve(f.workspace, 'src/owner.mjs'), 'export const leak=false;');
+ const snapshot = await captureWorkspace(f.workspace);
+ const changedFiles = ['src/owner.mjs'];
+ const claim = { dispatchId: dispatch.dispatchId, fromSourceDigest: prior.sourceDigest,
+   toSourceDigest: snapshot.digest, changedFilesDigest: digestJson(changedFiles) };
+ const evidenceStore = f.harness.evidenceStore;
+ const evidence = await evidenceStore.put({ kind: 'interrupted-workspace-draft', version: '1.0', leaseId: null,
+   projectId: prior.projectId, runId: prior.runId, featureId: owner.id, ...claim, changedFiles, snapshot,
+   packetDigest: dispatch.packetDigest, sourceSnapshotRef: dispatch.sourceSnapshotRef }, {
+   projectId: prior.projectId, runId: prior.runId, featureId: owner.id, dispatchId: dispatch.dispatchId,
+   sourceDigest: prior.sourceDigest, epoch: prior.epoch, generation: prior.generation, labels: ['interrupted-workspace-draft'],
+ });
+ claim.evidenceRef = evidence.ref;
+ prior.events.push({ type: 'workspace.interrupted-draft-preserved', ...claim });
+ prior.sourceDigest = snapshot.digest;
+ prior.metadata.commandIntent = { action: 'implement' };
+ prior.metadata.interruptedWorkspaceDraft = claim;
+ const makeNext = () => ({ ...structuredClone(prior), runId: 'next', metadata: {
+   ...structuredClone(prior.metadata), lifecyclePlanDigest: 'b'.repeat(64), dependencyRepairs: [],
+ }, features: prior.features.filter(item => item.kind !== 'execution-diagnostic').map(item => ({ ...item, state: 'pending' })),
+   decisions: [], submissions: [], dispatches: [], leases: [], evidenceRefs: [] });
+ const next = makeNext();
+ const plan = createCompletionCarryoverPlan({ prior, replacementFeatures: next.features, replacementRunId: next.runId,
+   replacementPlanDigest: next.metadata.lifecyclePlanDigest, patchReceiptDigest: 'c'.repeat(64), sourceDigest: snapshot.digest });
+ prior.status = 'superseded';
+ prior.metadata.supersededByRunId = next.runId;
+ prior.metadata.completionCarryover = { plan };
+ const roots = new Set(prior.features.map(item => item.logicalRoot));
+ const unsafe = structuredClone(prior);
+ unsafe.dispatches.at(-1).status = 'requested';
+ await assert.rejects(carryInterventions({ state: makeNext(), prior: unsafe, roots, evidenceStore }),
+   { code: 'DEPENDENCY_REPAIR_CARRYOVER_INVALID' });
+ await carryInterventions({ state: next, prior, roots, evidenceStore });
+ const resumed = next.metadata.dependencyRepairs[0];
+ assert.deepEqual(resumed, repair);
+ assert.equal(next.features.find(item => item.id === owner.id).state, 'pending');
+ assert.equal(next.features.find(item => item.id === repair.sourceFeatureId).state, 'blocked');
+ assert.equal(next.metadata.pendingDependencyRepairDrafts[repair.id].evidenceRef, evidence.ref);
+
+ await writeFile(resolve(f.workspace, 'src/independent-check.mjs'), 'export const check = true;');
+ const checked = await captureWorkspace(f.workspace);
+ const submission = { submissionId: 'new-result', dispatchId: 'new-dispatch', featureId: owner.id,
+   inputSourceDigest: snapshot.digest, outputSourceDigest: checked.digest, changedFiles: ['src/independent-check.mjs'], result: { status: 'completed' },
+   evidenceRefs: ['result'] };
+ next.dispatches.push({ dispatchId: submission.dispatchId, featureId: owner.id, sourceSnapshotRef: 'current-source', sourceDigest: snapshot.digest });
+ const context = { projectId: next.projectId, runId: next.runId, dispatchId: submission.dispatchId,
+   featureId: owner.id, epoch: next.epoch, generation: next.generation, sourceDigest: snapshot.digest };
+ let cacheHit = true, checkInputDigest = checked.digest;
+ const store = { async read(ref) {
+   if (ref === evidence.ref) return evidenceStore.read(ref);
+   const body = ref === 'current-source' ? snapshot : ref === 'result' ? { result: submission.result,
+     inputSourceDigest: snapshot.digest, outputSourceDigest: checked.digest,
+     runtimeEvidence: { deliveryVerification: [{ checkId: check.id, status: 'passed', cacheHit, evidenceRef: 'check' }] } }
+     : { kind: 'delivery-verification-receipt', status: 'passed', cacheHit, sourceDrift: false, approvedCheck: check,
+       sourceBefore: checkInputDigest, sourceAfter: checked.digest, executorReceipt: { payload: { status: 'passed', exitCode: 0 } } };
+   const metadata = ref === 'check' ? { ...context, sourceDigest: checked.digest } : context;
+   return { metadata, bytes: Buffer.from(JSON.stringify(body)) };
+ } };
+ await previewDependencyRepairs(next, submission, () => '', store);
+ await assert.rejects(completeDependencyRepairs(next, submission, () => '', store), { code: 'DEPENDENCY_REPAIR_COMPLETION_INVALID' });
+ assert.equal(resumed.status, 'pending');
+ cacheHit = false;
+  checkInputDigest = snapshot.digest;
+  await assert.rejects(completeDependencyRepairs(next, submission, () => '', store), { code: 'DEPENDENCY_REPAIR_COMPLETION_INVALID' });
+  checkInputDigest = checked.digest;
+ await completeDependencyRepairs(next, submission, () => '', store);
+ assert.equal(resumed.status, 'completed');
+ assert.equal(resumed.repairSubmissionId, submission.submissionId);
+ assert.equal(resumed.revalidatedDraftEvidenceRef, evidence.ref);
+ assert.equal(next.features.find(item => item.id === repair.sourceFeatureId).state, 'pending');
 });
 
 test('handoff correction cannot credit reverted repair paths, foreign source history or missing implementation evidence',async t=>{
  const f=await prepareCorrectedHandoff(t,{revert:true});
- await assert.rejects(recordResult(f,'run',f.dispatch),{code:'DEPENDENCY_REPAIR_COMPLETION_INVALID'});
+ await writeFile(resolve(f.workspace,'src/check-fixture.mjs'),'export const fixture=true;');
+ await assert.rejects(recordResult(f,'run',f.dispatch,{status:'completed',summary:'Corrected the check fixture.',
+   changedFiles:['src/check-fixture.mjs']}),{code:'DEPENDENCY_REPAIR_COMPLETION_INVALID'});
  const g=await prepareCorrectedHandoff(t),state=await g.harness.authorityStore.read(g.projectId,'run');
  const candidate={submissionId:'candidate',featureId:'owner',dispatchId:g.dispatch.dispatchId,inputSourceDigest:state.sourceDigest,
    outputSourceDigest:state.sourceDigest,changedFiles:[],result:{status:'completed'}};

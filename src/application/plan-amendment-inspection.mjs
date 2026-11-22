@@ -26,7 +26,7 @@ export const inspectPlanAmendment = async ({ project, selector, workflowId, work
   }
   const snapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded ?? [] });
   const baselines = await captureAmendmentBaselines({ states, revision: context.planRevision,
-    snapshot, evidenceStore, project });
+    snapshot, evidenceStore, project, authorityStore });
   // JSON.stringify silently drops undefined fields; command planning uses strict
   // canonical JSON. Readiness must exercise that same serialization boundary.
   for (const chunk of canonicalChunks(baselines)) { void chunk; }

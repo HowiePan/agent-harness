@@ -30,6 +30,16 @@
 
 ## 故障与交接
 
+本地 Codex source-link 生成的 `Stop` Hook 只检查当前 Session、Turn 和 checkout 上已进入协调器的命令。协调器尚未退出时，Hook 要求继续观察同一终端并处理原样发出的宿主请求。若进程消失且没有退出记录，Hook 要求核验原 Run 和 Host Effect 并准备恢复。每个 Turn 最多请求一次继续，提示不会获得发起新命令的权限。更新 Hook 配置后须由 Codex 信任，才会执行此检查。
+
+协调器在派发请求与 Lease 绑定之间中断时，恢复先核对原 Dispatch、packet 和唯一 Host Effect。已经观察到的原生 Agent 需要精确身份的终态或中断围栏，才可封存后续执行计划。只允许将原派发写入范围内、与原快照逐项比较过的源码差异登记为待验证草稿。草稿没有验收信用，原任务保留待办。若项目 Hook 配置属于当前源码快照，在该 Run 之外更新该配置。
+
+依赖返修的旧派发完成退役后，封存的替代计划可承接原返修预约、诊断及计数。接任 Agent 核对草稿后提交新结果，若修复路径已包含所需改动，Host 逐条核对保留字节并重新执行全部原检查。消费者和其他失效证明继续按原合同重新验收。
+
+原实现协调器退出在 `verified` 登记阶段且唯一旧 Lease 仍阻塞 H4 时，从登记项目 checkout 执行 `dev hold-registration`。入口要求精确 Run、Dispatch、Authority revision 和命令 ID，支持 `--check` 先验证。它核对已中断的原命令、终态 Host Effect、原始源码差异和全部新鲜 Host 回执，以一次 ordinary recovery 退役旧派发并保存源码来源。回执继续作为证据，未登记的 Feature 保留待办。随后按现有单 Run H4 路径迁移并验证首批准备；业务执行仍需新用户命令。
+
+源码连接模式在本地等待后通过绑定的 `list_agents` 读取 Agent 状态。Codex 完成通知可能唤醒 `wait_agent` 而没有持久化调用及回执，终态和结果仍以新鲜原生观察为准。原命令已因这类超时退出，且尚未开始结果登记时，可从原会话和项目 checkout 执行 `visible-development-recovery.mjs --manifest <manifest> --run <run> --hold-native-handoff <dispatch> <revision> <command-id>`。该入口核验超时及其旧 Lease、原生终态和完整源码差异，封存待验证的交接并退役旧派发。后续 H4 迁移承接原计划和草稿，所有原检查仍待新命令执行。
+
 `execution-fault/1` 记录控制面实际失败阶段、来源、证据、下一动作及影响范围。未知错误进入受限诊断，不凭错误名称猜权限。结果校验器以进程内能力标记可更正交接；Agent 的同名错误码或 JSON 字段不能伪造该能力。新 Host 失败回执保存结构化恢复操作；原生结果 Evidence 保存检查引用，旧文本引用只用于已登记历史的兼容读取。
 
 交接更正保留源码及完整原任务，只修正结果；不得为满足登记制造一次额外代码变化。原生结果保持不变，更正另行关联。下游义务可在 observations 说明，不产生其完成信用；本批次尚缺前置条件必须报 blocked，不能混入 verification-ready。

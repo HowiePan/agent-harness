@@ -1,7 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { digestJson } from '../src/common/canonical.mjs';
-import { terminalFailureProgress } from '../src/application/development-run-recovery.mjs';
+import { terminalFailureProgress,optionalImplementationCarryoverPlan } from '../src/application/development-run-recovery.mjs';
+
+test('idle recovery distinguishes inherited audit failures from committed partial work without relaxing graph or source integrity',()=>{
+ const feature={id:'implementation',metadata:{stage:'implementation'},logicalRoot:'implementation',dependsOn:[],state:'pending'};
+ const body={submissionId:'old',featureId:feature.id,dispatchId:'old-dispatch',result:{status:'blocked'},evidenceRefs:['proof']};
+ const submission={...body,submissionDigest:digestJson(body)};
+ const prior={projectId:'project',runId:'prior',status:'ready',sourceDigest:'source',revision:6,authorityDigest:'authority',
+  metadata:{commandIntent:{action:'implement'}},features:[feature],findings:[],submissions:[submission],dispatches:[],events:[]};
+ const input={prior,replacementFeatures:[structuredClone(feature)],replacementRunId:'next',replacementPlanDigest:'plan',
+  patchReceiptDigest:'patch',sourceDigest:prior.sourceDigest,includeIncomplete:true};
+ assert.equal(optionalImplementationCarryoverPlan(input),null);
+ const committed=structuredClone(prior);committed.dispatches.push({dispatchId:body.dispatchId,status:'committed'});
+ const partial=optionalImplementationCarryoverPlan({...input,prior:committed});
+ assert.equal(partial.progressOnly,true);assert.deepEqual(partial.partialSubmissions.map(x=>x.submissionId),['old']);
+ assert.throws(()=>optionalImplementationCarryoverPlan({...input,sourceDigest:'other'}),{code:'CARRYOVER_SOURCE_CHANGED'});
+ assert.throws(()=>optionalImplementationCarryoverPlan({...input,replacementFeatures:[{...feature,acceptance:['changed']}]}),
+  {code:'CARRYOVER_FEATURE_GRAPH_CHANGED'});
+});
 
 test('only a bound native failure Submission may advance a patch-captured Run', async () => {
   const run = { revision: 10, activeLeaseIds: ['lease-1'], activeDispatchIds: ['dispatch-1'] };
