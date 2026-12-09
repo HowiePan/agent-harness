@@ -13,9 +13,13 @@ import { loadProjectHarnessConfig } from './project-initialization.mjs';
 import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
 import { assertDevelopmentRunRecoveryEffects, assertH4QualityRestartable } from './development-run-recovery.mjs';
 import { inspectPlanAmendment } from './plan-amendment-inspection.mjs';
+import { prepareVerificationOutputSourceRecovery } from './verification-output-source-recovery.mjs';
+import { ProjectRegistry } from '../platform/registry/project-registry.mjs';
+import { inspectContinuousPolicyMigration } from './continuous-policy-migration.mjs';
 
 /** Preview the replacement graph under the future H4 source before changing its binding. */
-export const previewDevelopmentH4Migration = async ({ plan, manifest, runId, forAmendment = null }) => {
+export const previewDevelopmentH4Migration = async ({ plan, manifest, runId, forAmendment = null,
+  verificationOutputRepair = null, continuousPolicyBaselineRef = null }) => {
   assert(plan.level === 'H4' && plan.activeRuns.length === 1
     && plan.activeRuns[0].runId === runId && plan.activeRuns[0].activeLeaseIds.length === 0
     && plan.activeRuns[0].activeDispatchIds.length === 0,
@@ -35,6 +39,8 @@ export const previewDevelopmentH4Migration = async ({ plan, manifest, runId, for
     && (implementation || quality || reviewedPlan),
   'DEVELOPMENT_H4_MIGRATION_RUN_CHANGED', 'H4 preview requires an unchanged reviewed Plan, approved implementation, or quality Run.');
   if (quality) assertH4QualityRestartable(prior);
+  assert(!continuousPolicyBaselineRef || implementation && !verificationOutputRepair && !forAmendment,
+    'DEVELOPMENT_H4_POLICY_MIGRATION_SCOPE', 'An execution policy preview requires the idle implementation and its original approval.');
   if (prior.dispatches.length || prior.leases.length) {
     const contract = prior.leases.find(lease => lease.runtimeReceipt?.hostSpawnReceipt)?.runtimeReceipt.hostSpawnReceipt.contract;
     assert(contract, 'DEVELOPMENT_RUN_HOST_CONTRACT_REQUIRED', 'H4 migration requires the original Host contract.');
@@ -52,6 +58,11 @@ export const previewDevelopmentH4Migration = async ({ plan, manifest, runId, for
       assert(installed && installed.version === item.version, 'DEVELOPMENT_H4_EXTENSION_MISSING', `Future Project is missing Extension ${item.id}.`);
       return { id: item.id, version: item.version, digest: installed.digest };
     }) };
+  const outputRecovery = verificationOutputRepair ? await prepareVerificationOutputSourceRecovery({ state: prior,
+    project: descriptor, patchPlan: plan, request: verificationOutputRepair, evidenceStore, authorityStore }) : null;
+  const policyRecovery = continuousPolicyBaselineRef ? await inspectContinuousPolicyMigration({ state: prior, evidenceStore,
+    project: await new ProjectRegistry({ root: manifest.dataRoot, controlRoot, strictIdentity: false }).get(prior.projectId),
+    baselineRef: continuousPolicyBaselineRef }) : null;
   if (forAmendment) {
     assert(implementation, 'DEVELOPMENT_H4_AMENDMENT_SCOPE', 'A planning transition requires the exact idle implementation Run.');
     const workflowId = prior.metadata.commandIntent.workflowId;
@@ -95,7 +106,7 @@ export const previewDevelopmentH4Migration = async ({ plan, manifest, runId, for
       action: intent.action, target: intent.target,
       arguments: intent.preset === 'default' ? [] : [intent.preset],
       executionWorkspaceRoot: prior.metadata.workspace.root });
-    if (!reviewedPlan) assert(replacement.run.sourceDigest === prior.sourceDigest,
+    if (!reviewedPlan) assert(replacement.run.sourceDigest === (policyRecovery?.toSourceDigest ?? outputRecovery?.toSourceDigest ?? prior.sourceDigest),
       'DEVELOPMENT_H4_SOURCE_CHANGED', 'H4 migration requires the exact authoritative project source.');
     if (reviewedPlan) return { projectId: prior.projectId, priorRunId: runId,
       priorRevision: prior.revision, priorAuthorityDigest: prior.authorityDigest,
@@ -124,13 +135,16 @@ export const previewDevelopmentH4Migration = async ({ plan, manifest, runId, for
         terminalOutcome: { status: 'incomplete', reason: 'quality-review-limit-reached' } };
     }
     const replacementFeatures = expandApprovedImplementation({ features: replacement.run.features,
-      typedPlan: prior.metadata.approvedPlan.typedPlan, projectId: prior.projectId, approvalBinding: prior.metadata.approvedPlan });
-    const carryover = createCompletionCarryoverPlan({ prior, replacementFeatures,
+      typedPlan: prior.metadata.approvedPlan.typedPlan, projectId: prior.projectId, approvalBinding: prior.metadata.approvedPlan, priorRun: prior });
+    const sourceRecovery = policyRecovery ?? outputRecovery;
+    const carryoverPrior = sourceRecovery ? { ...prior, sourceDigest: sourceRecovery.toSourceDigest } : prior;
+    const carryover = createCompletionCarryoverPlan({ prior: carryoverPrior, replacementFeatures,
       replacementRunId: replacement.run.runId, replacementPlanDigest: replacement.planDigest,
       patchReceiptDigest: '0'.repeat(64), sourceDigest: replacement.run.sourceDigest, includeIncomplete: true });
-    await verifyCompletionCarryover({ plan: carryover, prior, replacementFeatures, evidenceStore, authorityStore });
+    await verifyCompletionCarryover({ plan: carryover, prior: carryoverPrior, replacementFeatures, evidenceStore, authorityStore });
     return { projectId: prior.projectId, priorRunId: runId, priorRevision: prior.revision,
       priorAuthorityDigest: prior.authorityDigest, sourceDigest: prior.sourceDigest,
+      ...(policyRecovery ? { replacementSourceDigest: policyRecovery.toSourceDigest, executionPolicy: policyRecovery.policy } : {}),
       completedFeatureIds: carryover.completedSubmissions.map(item => item.featureId),
       firstPendingFeatureId: carryover.firstPendingFeatureId,
       priorWorkflowDigest: carryover.priorWorkflowDigest,

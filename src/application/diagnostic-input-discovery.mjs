@@ -12,6 +12,10 @@ export const resolutionActionSchema = {type:'object',additionalProperties:false,
   id:{type:'string',minLength:1},kind:{enum:['dependency-repair','input-discovery','input-admission','blocked']},summary:{type:'string',minLength:1},
   paths:{type:'array',maxItems:64,uniqueItems:true,items:{type:'string',minLength:1}},
   ownerFeatureId:{type:'string',minLength:1},ownerContractDigest:{type:'string',pattern:'^[a-f0-9]{64}$'},
+  ownerProposalDigest:{type:'string',pattern:'^[a-f0-9]{64}$'},ownerSubmissionId:{type:'string',minLength:1},
+  compatibilityRepair:{type:'object',additionalProperties:false,required:['criterionIndex','verificationIndex','preservation','verification'],properties:{
+    criterionIndex:{type:'integer',minimum:0},verificationIndex:{type:'integer',minimum:0},
+    preservation:{type:'string',minLength:1},verification:{type:'string',minLength:1}}},
   admission:{type:'object',additionalProperties:false,required:['candidates','work','verification'],properties:{
     candidates:{type:'array',minItems:1,maxItems:32,items:file},work:{type:'string',minLength:1},verification:{type:'string',minLength:1}}},
   discovery:{type:'object',additionalProperties:false,required:['status','catalogs','inputs'],properties:{

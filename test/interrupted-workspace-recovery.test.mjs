@@ -80,7 +80,8 @@ test('interrupted draft is retained with source Evidence, without a completion o
     recovered.metadata.workflow = { id: 'flow' };
     recovered.metadata.approvedPlan = { runId: 'plan', planDigest: H, artifactDigest: H,
       originalSourceDigest: H, sourceDigest: H };
-    recovered.submissions = [{ featureId: 'first', inputSourceDigest: H, outputSourceDigest: f.before.digest,
+    recovered.dispatches.push({ dispatchId: 'first-dispatch', status: 'committed' });
+    recovered.submissions = [{ featureId: 'first', dispatchId: 'first-dispatch', inputSourceDigest: H, outputSourceDigest: f.before.digest,
       changedFiles: ['src/first.txt'], submissionDigest: H, evidenceRefs: ['first-evidence'] }];
     const result = await assessRecoveredImplementationContinuation({ planRun,
       planArtifact: { planDigest: H, artifactDigest: H }, priorRuns: [recovered],

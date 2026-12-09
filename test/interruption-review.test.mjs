@@ -5,8 +5,10 @@ import { resolve } from 'node:path';
 import { makeFixture, startRun, feature, dispatchAndBind, recordResult, command } from './test-support.mjs';
 import { sha256, digestJson } from '../src/common/canonical.mjs';
 import { featureContractDigest } from '../src/application/interruption-policy.mjs';
-import { reviewableInterruptions, hasPendingIntervention, applyPendingInterruptionReviews, interruptionContext } from '../src/application/interruption-review.mjs';
+import { reviewableInterruptions, hasPendingIntervention, applyPendingInterruptionReviews, interruptionContext, preparePendingDependencyRepair } from '../src/application/interruption-review.mjs';
 import { decideInterruption } from '../src/application/interruption-policy.mjs';
+import { sealInterruptionOutcome } from '../src/application/interruption-outcome.mjs';
+import { advanceIdleInterruption } from '../src/application/lifecycle-execution-service.mjs';
 import { resolveAttemptCarryover } from '../src/kernel/attempt-carryover.mjs';
 import { validateContinuousExecution } from '../src/common/continuous-execution.mjs';
 import {prepareImplementationEvidenceInputs} from '../src/application/implementation-evidence-inputs.mjs';
@@ -14,7 +16,7 @@ import {captureWorkspace} from '../src/common/workspace-snapshot.mjs';
 
 const blocked = { status: 'blocked', summary: 'Worker estimates too much remaining work.', changedFiles: [],
   failureClass: 'capacity-mismatch', blocker: { kind: 'capacity', summary: '44 estimated versus 36 capacity.' } };
-const fixture = async (t, { reserve = null, continuous = false, projectOwned=false,inputCatalog=false, planning=false } = {}) => {
+const fixture = async (t, { reserve = null, continuous = false, projectOwned=false,inputCatalog=false, planning=false, upstream=false, extraUpstream=false } = {}) => {
   const f = await makeFixture(continuous ? {policy:{continuousExecution:validateContinuousExecution({version:'continuous-execution/1',recovery:{cyclesPerProblem:4,stagnantCycles:4}}),
     ...(projectOwned?{projectFilePolicy:{version:'project-files/1',mode:'project-owned',roots:['src'],protectedPaths:['.git']}}:{})}} : {}); t.after(f.cleanup);
   await mkdir(resolve(f.workspace, 'src'));
@@ -24,10 +26,27 @@ const fixture = async (t, { reserve = null, continuous = false, projectOwned=fal
     await writeFile(resolve(f.workspace,input.path),'independent historical input');
     await writeFile(resolve(f.workspace,'src/catalog.json'),JSON.stringify({version:'verification-input-catalog/1',inputs:[{...input,version:'prior',purpose:'historical-replay'}]}));
   }
-  await startRun(f, { features: [feature('owner', { stage: planning ? 'version-planning' : 'implementation', ...(reserve === null ? {} : { deliveryOwnerProposal: { id: 'owner', contracts: [], deliveryBatchReserve: reserve } }) }, { logicalRoot: 'owner', allowedPaths: ['src'] })] });
+  await startRun(f, { features: [
+    ...(upstream ? [feature('producer', { stage: 'implementation' }, { allowedPaths: ['src/owner.mjs'] })] : []),
+    ...(extraUpstream ? [feature('earlier-producer', { stage: 'implementation' }, { allowedPaths: ['src/owner.mjs'], dependsOn: ['producer'],
+      acceptance: ['Contract 1: src/plan.json#/features/0/contracts'] })] : []),
+    feature('owner', { stage: planning ? 'version-planning' : 'implementation', ...(reserve === null ? {} : { deliveryOwnerProposal: { id: 'owner', contracts: [], deliveryBatchReserve: reserve } }) },
+      { logicalRoot: 'owner', allowedPaths: upstream ? ['src/consumer.mjs'] : ['src'], dependsOn: extraUpstream ? ['earlier-producer'] : upstream ? ['producer'] : [] }),
+  ] });
+  if (upstream) {
+    const dispatched = await dispatchAndBind(f, 'run');
+    await recordResult(f, 'run', dispatched.dispatch);
+  }
+  if (extraUpstream) {
+    const dispatched = await dispatchAndBind(f, 'run');
+    await recordResult(f, 'run', dispatched.dispatch);
+  }
   const dispatched = await dispatchAndBind(f, 'run');
   const originalResult = planning ? { ...blocked, failureClass: 'planning-incomplete',
-    blocker: { kind: 'verification', summary: 'The draft has an unresolved check order.' } } : blocked;
+    blocker: { kind: 'verification', summary: 'The draft has an unresolved check order.' } } : upstream ? {
+    ...blocked, failureClass: 'scope-blocker', blocker: { kind: 'scope', summary: 'A producer effect is unavailable.',
+      repairCandidatePaths: ['src/owner.mjs'] },
+  } : blocked;
   const state = (await recordResult(f, 'run', dispatched.dispatch, originalResult)).state;
   return { ...f, state };
 };
@@ -376,11 +395,20 @@ test('a reserved clarification and original diagnosis survive formal replacement
   const spec = next.state.features.find(item => item.kind === 'execution-diagnostic' && item.state === 'pending').metadata.intervention;
   assert(spec.correctionOf);
   assert.equal(await f.harness.scheduleInterruptionReview(f.projectId, 'replacement', 'owner', 'no-free-review'), null);
+  const second = await f.harness.kernel.startRun({ projectId: f.projectId, runId: 'second-replacement', profileId: next.state.profile.id,
+    profileConfig: next.state.profile.config, features: [f.state.features[0]], sourceDigest: next.state.sourceDigest,
+    pluginSetDigest: next.state.pluginSetDigest, policyDigest: next.state.policyDigest, metadata: next.state.metadata,
+    attemptCarryover: { logicalRoots: ['owner'], sources: [{ runId: next.state.runId, authorityDigest: next.state.authorityDigest }] } }, command());
+  assert.deepEqual(second.state.metadata.interruptionLedger, next.state.metadata.interruptionLedger);
+  assert.deepEqual(second.state.submissions.find(item => item.submissionId === spec.correctionOf),
+    prior.submissions.find(item => item.submissionId === spec.correctionOf));
+  assert.equal(second.state.features.filter(item => item.kind === 'execution-diagnostic' && item.state === 'pending').length, 1);
 });
 
 test('assessment-to-reservation crash resumes its exact clarification once, retaining the original diagnostic', async t => {
   const f = await fixture(t); await schedule(f); const first = await dispatchAndBind(f, 'run');
-  await recordResult(f, 'run', first.dispatch, await reviewResult(f, first, { repairPaths: ['outside'] }));
+  const observation = { path: 'README.md', sha256: sha256(await readFile(resolve(f.workspace, 'README.md'))) };
+  await recordResult(f, 'run', first.dispatch, await reviewResult(f, first, { repairPaths: ['outside'], observations: [observation] }));
   const scheduleIntervention = f.harness.kernel.scheduleIntervention;
   f.harness.kernel.scheduleIntervention = async () => { throw new Error('simulated process loss after assessment'); };
   await assert.rejects(f.harness.applyInterruptionReview(f.projectId, 'run', first.dispatch.featureId, 'crash'), /simulated process loss/);
@@ -458,6 +486,174 @@ test('contract changes stay blocked while unclassified questions get bounded cla
     assert.equal(state.metadata.interruptionLedger.length, name === 'unknown' ? 2 : 1);
     assert.equal(reviewableInterruptions(state).length, 0);
   }
+});
+
+test('terminal recovery reports a verified contract decision for the current blocker only', async t => {
+  const f = await fixture(t, { continuous: true, projectOwned: true });
+  await schedule(f);
+  const dispatched = await dispatchAndBind(f, 'run');
+  const result = await reviewResult(f, dispatched, { conclusion: 'contract-change', repairPaths: [],
+    resolutionActions: [{ id: 'producer-contract', kind: 'blocked', summary: 'Approve the producer obligation.', paths: [] }],
+  });
+  result.outputs.diagnosis.value.remainingWork[0].unknowns = [{
+    question: 'The producer contract does not authorize this effect.', classification: 'contract-change',
+    action: 'Approve the bounded producer obligation.', actionId: 'producer-contract',
+    verification: 'Preserve every original check.', unitsIncluded: false,
+  }];
+  const observed = await recordResult(f, 'run', dispatched.dispatch, result);
+  const finish = state => sealInterruptionOutcome(f.harness, f.harness, { planDigest: 'test-plan' }, {
+    status: 'attention-required', reason: 'blocked-dependencies', state,
+  });
+  assert.notEqual((await finish({ ...observed.state, status: 'superseded' })).interruption.category, 'contract');
+
+  const { state } = await f.harness.applyInterruptionReview(f.projectId, 'run', dispatched.dispatch.featureId, 'verified-contract');
+  const assessment = state.decisions.findLast(row => row.kind === 'execution-intervention-assessment');
+  assert.equal(assessment.assessment.contractReviewVerified, true);
+  assert.notEqual((await finish({ ...state, status: 'superseded', sourceDigest: 'different-source' })).interruption.category, 'contract');
+  const outcome = await finish(state);
+  assert.equal(outcome.interruption.category, 'contract');
+  assert(outcome.interruption.evidenceRefs.includes(assessment.evidenceRef));
+  assert.equal(outcome.coordination.userInputRequired, true);
+  assert.equal(outcome.coordination.requiredDecision, 'approve-minimal-contract-delta');
+  assert.equal(outcome.state.features[0].state, 'blocked');
+});
+
+test('a protected stop must review a completed current dependency before escalating', async t => {
+  for (const covered of [true, false]) await t.test(covered ? 'in-scope repair resumes' : 'verified boundary stops', async t => {
+    const f = await fixture(t, { continuous: true, projectOwned: true, upstream: true });
+    const sourcePath = 'src/owner.mjs';
+    const producer = f.state.features.find(item => item.id === 'producer');
+    const producerDigest = featureContractDigest(producer);
+    const escalation = { conclusion: 'contract-change', repairPaths: [],
+      resolutionActions: [{ id: 'producer-contract', kind: 'blocked', summary: 'Approve a producer obligation.', paths: [sourcePath] }],
+    };
+    const escalate = async dispatched => {
+      const result = await reviewResult(f, dispatched, escalation);
+      result.outputs.diagnosis.value.remainingWork[0].unknowns = [{
+        question: 'The producer may not cover this case.', classification: 'contract-change', actionId: 'producer-contract',
+        action: 'Review exact producer boundaries.', verification: 'Preserve original checks.', unitsIncluded: false,
+      }];
+      return result;
+    };
+    await schedule(f);
+    let dispatched = await dispatchAndBind(f, 'run');
+    const initial = await escalate(dispatched);
+    initial.outputs.diagnosis.value.resolutionActions = [{ ...escalation.resolutionActions[0], paths: [] }];
+    const observed = (await recordResult(f, 'run', dispatched.dispatch, initial)).state;
+    const projected = await preparePendingDependencyRepair({ state: observed, project: await f.harness.projectRegistry.get(f.projectId),
+      kernel: f.harness.kernel, evidenceStore: f.harness.evidenceStore, authorityStore: f.harness.authorityStore });
+    assert.equal(projected.result.clarification, true);
+    assert.deepEqual(await f.harness.authorityStore.read(f.projectId, 'run'), observed);
+    const corrected = await advanceIdleInterruption({ api: f.harness, state: observed, commandId: 'verify-stop-review' });
+    const pending = corrected.features.find(item => item.id === projected.result.featureId);
+    assert.deepEqual(pending.allowedPaths, []);
+    assert.equal(pending.metadata.intervention.subject.dependencies[0].completionSubmissionId, producer.submissionId);
+    assert.equal(pending.metadata.intervention.validationFeedback.issues.find(item => item.code === 'DEPENDENCY_STOP_REVIEW_REQUIRED')
+      .owners[0].ownerDigest, producerDigest);
+
+    const producerReview = { ownerFeatureId: producer.id, ownerDigest: producerDigest,
+      ownerSubmissionId: producer.submissionId, criterion: producer.acceptance[0],
+      reason: 'The original procedure accepts only single-audience effects; this request changes that behavior.', evidencePaths: [sourcePath] };
+    dispatched = await dispatchAndBind(f, 'run');
+    const thin = await escalate(dispatched);
+    thin.outputs.diagnosis.value.contractReview.dependencyReviews = [producerReview];
+    const previousPolicy = (await recordResult(f, 'run', dispatched.dispatch, thin)).state;
+    const proof = async state => sealInterruptionOutcome(f.harness, f.harness, { planDigest: 'test-plan' }, {
+      status: 'attention-required', reason: 'blocked-dependencies', state,
+    });
+    // A previously accepted stop with no exact change proof must not keep its terminal authority.
+    const archived = structuredClone(previousPolicy);
+    archived.decisions.push({ kind: 'execution-intervention-assessment', disposition: 'blocked',
+      featureId: 'owner', reviewSubmissionId: archived.features.find(f => f.id === dispatched.dispatch.featureId).submissionId,
+      sourceSubmissionId: thin.outputs.diagnosis.value.sourceSubmissionId, sourceDigest: archived.sourceDigest,
+      contractDigest: thin.outputs.diagnosis.value.contractDigest, evidenceRef: 'archived-assessment',
+      assessment: { contractReviewVerified: true, issues: [], boundaries: [{ classification: 'contract-change' }] } });
+    assert.notEqual((await proof(archived)).interruption.category, 'contract');
+    const clarified = await advanceIdleInterruption({ api: f.harness, state: previousPolicy, commandId: 'verify-material-change' });
+    const next = clarified.features.find(item => item.kind === 'execution-diagnostic' && item.state === 'pending');
+    assert(next.metadata.intervention.validationFeedback.issues.some(item => item.code === 'MATERIAL_CONTRACT_CHANGE_REVIEW_REQUIRED'));
+    assert.deepEqual(next.allowedPaths, []);
+
+    dispatched = await dispatchAndBind(f, 'run');
+    const result = covered ? await reviewResult(f, dispatched, { repairPaths: [],
+      resolutionActions: [{ id: 'producer-repair', kind: 'dependency-repair', summary: 'Fix the covered producer behavior.',
+        paths: [sourcePath], ownerFeatureId: producer.id, ownerContractDigest: producerDigest }],
+    }) : await escalate(dispatched);
+    const contractReview = result.outputs.diagnosis.value.contractReview;
+    if (covered) {
+      contractReview.alternatives[0].state = 'remaining';
+      contractReview.dependencyReviews = [{ ...producerReview, reason: 'The existing procedure can preserve all original effects while completing the same transaction.' }];
+    } else {
+      contractReview.dependencyReviews = [producerReview];
+      contractReview.materialChange = { featureId: producer.id, criterion: producer.acceptance[0],
+        change: 'Permit effects visible to both audiences from a single protected procedure.',
+        whyPreservationFails: 'This changes the authorized audience of the existing effect and the consumer cannot meet both requirements.',
+        evidencePaths: [sourcePath] };
+    }
+    await recordResult(f, 'run', dispatched.dispatch, result);
+    const { state } = await f.harness.applyInterruptionReview(f.projectId, 'run', dispatched.dispatch.featureId, 'finish-stop-review');
+    assert.equal(state.features.find(item => item.id === 'owner').state, 'blocked');
+    if (covered) {
+      assert.equal((await dispatchAndBind(f, 'run')).dispatch.featureId, 'producer');
+    } else {
+      assert.equal(hasPendingIntervention(state), false);
+      const outcome = await proof(state);
+      assert.equal(outcome.coordination.requiredDecision, 'approve-minimal-contract-delta');
+    }
+  });
+});
+
+test('partial dependency review progress gets a narrowly targeted correction before a protected stop', async t => {
+  const f = await fixture(t, { continuous: true, projectOwned: true, upstream: true, extraUpstream: true });
+  const sourcePath = 'src/owner.mjs';
+  const producer = f.state.features.find(item => item.id === 'producer');
+  const earlier = f.state.features.find(item => item.id === 'earlier-producer');
+  const row = (owner, criterion) => ({ ownerFeatureId: owner.id, ownerDigest: featureContractDigest(owner),
+    ownerSubmissionId: owner.submissionId, criterion, reason: 'This contract covers single-audience effects only.', evidencePaths: [sourcePath] });
+  await schedule(f);
+  let state;
+  for (const [attempt, reviews] of [[], [row(producer, producer.acceptance[0]), row(earlier, 'Expanded contract text')],
+    [row(producer, producer.acceptance[0]), row(earlier, earlier.acceptance[0])]].entries()) {
+    const dispatched = await dispatchAndBind(f, 'run');
+    const result = await reviewResult(f, dispatched, { conclusion: 'contract-change', repairPaths: [],
+      resolutionActions: [{ id: 'contract', kind: 'blocked', summary: 'Approve the producer obligation.', paths: [sourcePath] }],
+    });
+    const value = result.outputs.diagnosis.value;
+    value.remainingWork[0].unknowns = [{ question: 'Does the approved producer cover mixed audiences?',
+      classification: 'contract-change', actionId: 'contract', action: 'Resolve the exact producer scope.',
+      verification: 'Preserve original checks.', unitsIncluded: false }];
+    value.contractReview.dependencyReviews = reviews;
+    if (attempt === 2) value.contractReview.materialChange = {
+      featureId: producer.id, criterion: producer.acceptance[0], evidencePaths: [sourcePath],
+      change: 'Authorize mixed audiences within one effect.',
+      whyPreservationFails: 'Both relevant approved owners only support single-audience effects, and grouping independent commits violates consumer atomicity.',
+    };
+    await recordResult(f, 'run', dispatched.dispatch, result);
+    state = (await f.harness.applyInterruptionReview(f.projectId, 'run', dispatched.dispatch.featureId, `stop-review-${attempt}`)).state;
+    if (attempt < 2) {
+      const pending = state.features.find(item => item.kind === 'execution-diagnostic' && item.state === 'pending');
+      assert(pending, 'A strict reduction in missing reviews must allow the next correction.');
+      assert.deepEqual(pending.allowedPaths, []);
+      const owners = pending.metadata.intervention.validationFeedback.issues.find(item => item.code === 'DEPENDENCY_STOP_REVIEW_REQUIRED').owners;
+      assert.equal(owners.length, 2 - attempt);
+      assert.deepEqual(owners.find(owner => owner.ownerFeatureId === earlier.id).criteria, earlier.acceptance);
+      if (attempt === 1) {
+        const projected = await f.harness.kernel.prepareRun({ projectId: f.projectId, runId: 'review-replacement',
+          profileId: state.profile.id, profileConfig: state.profile.config, features: f.state.features,
+          sourceDigest: state.sourceDigest, pluginSetDigest: state.pluginSetDigest, policyDigest: state.policyDigest,
+          metadata: state.metadata, attemptCarryover: { logicalRoots: ['owner'], sources: [{ runId: state.runId,
+            authorityDigest: state.authorityDigest }] } });
+        assert.deepEqual(projected.decisions.filter(item => item.kind === 'execution-intervention-assessment'),
+          state.decisions.filter(item => item.kind === 'execution-intervention-assessment'));
+      }
+    }
+  }
+  assert.equal(hasPendingIntervention(state), false);
+  assert.equal(state.features.find(item => item.id === 'owner').state, 'blocked');
+  const outcome = await sealInterruptionOutcome(f.harness, f.harness, { planDigest: 'test-plan' }, {
+    status: 'attention-required', reason: 'blocked-dependencies', state,
+  });
+  assert.equal(outcome.coordination.requiredDecision, 'approve-minimal-contract-delta');
 });
 
 test('review history survives formal attempt transfer and an unchanged blocker cannot reserve another review', async t => {

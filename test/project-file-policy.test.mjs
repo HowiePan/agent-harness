@@ -31,6 +31,19 @@ test('cross-reference edits require concrete reasons linked to actual changed fi
     [{ path: 'engine/new/x', reason: 'Fix the current public API consumer.' }]);
   assert.throws(() => projectPathAdjustments({ ...input, result: { scopeAdjustments: [{ path: 'tabletop/x', reason: 'unrelated' }] } }), { code: 'PROJECT_SCOPE_ADJUSTMENT_INVALID' });
 });
+test('inherited repair permits a documented sibling inside the project boundary', () => {
+  const feature = { ...owner, metadata: { inheritedDependencyRepair: true }, allowedPaths: ['engine/container/primitives.rs'],
+    forbiddenPaths: ['engine/container/forbidden.rs'] };
+  const path = 'engine/container/transfer.rs';
+  assert.doesNotThrow(() => assertFeatureFileAccess({ feature, policy, path }));
+  for (const excluded of ['engine/container/forbidden.rs', 'engine/container/nested/transfer.rs', 'engine/chronos/transfer.rs']) {
+    assert.throws(() => assertFeatureFileAccess({ feature, policy, path: excluded }), { code: 'FEATURE_PATH_NOT_ALLOWED' });
+  }
+  assert.throws(() => assertFeatureFileAccess({ feature, path }), { code: 'FEATURE_PATH_NOT_ALLOWED' });
+  assert.throws(() => assertFeatureFileAccess({ feature, policy, path: 'tabletop/transfer.rs' }), { code: 'PROJECT_FILE_OUTSIDE_BOUNDARY' });
+  assert.throws(() => assertFeatureFileAccess({ feature, policy: { ...policy, protectedPaths: [path] }, path }),
+    { code: 'PROJECT_FILE_PROTECTED' });
+});
 test('project writers serialize across disjoint reference paths; legacy scheduling remains concurrent', () => {
   const features = [feature('a', {}, { state: 'pending' }), feature('b', {}, { state: 'pending' })].map(normalizeFeature);
   assert.equal(scheduleFeatures({ features, limit: 2 }).length, 2);

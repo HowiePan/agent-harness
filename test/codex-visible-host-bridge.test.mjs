@@ -10,6 +10,7 @@ import { createVisibleLifecycleIntent, decodeVisibleLifecycleIntent, encodeVisib
 import { digestJson } from '../src/common/canonical.mjs';
 import { harnessTemporaryRoot } from '../src/common/write-boundary.mjs';
 import { assertRecoverableNativeImplementationResult } from '../src/application/development-terminal-result.mjs';
+import { hasUnleasedNativeFence } from '../src/application/interrupted-workspace-recovery.mjs';
 
 const businessResult = {
   status: 'completed',
@@ -126,6 +127,27 @@ test('Codex collaboration adapter binds the real native envelope, canonical task
   assert.equal((await host.journal.read(spawned.receipt.effectId)).state, 'settled');
   assert.deepEqual(fixture.requests.map(request => request.operation), ['inspect', 'spawn', 'inspect', 'inspect', 'wait', 'inspect', 'inspect']);
   assert.deepEqual(Object.keys(fixture.requests.find(request => request.operation === 'spawn')).slice(0, 4), ['protocolVersion', 'kind', 'tool', 'arguments']);
+});
+
+test('a missing source-link spawn observation retries the read without repeating native spawn', async t => {
+  const fixture = await setup(t);
+  const observations = [];
+  const host = fixture.create('rollout-spawn-observation', { exchange: async request => {
+    if (request.operation === 'inspect') {
+      observations.push(request);
+      if (observations.length === 1) throw Object.assign(new Error('Reply was absent'), {
+        code: 'CODEX_ROLLOUT_RESPONSE_TIMEOUT',
+        details: { operation: 'inspect', tool: 'collaboration.list_agents', matchingNativeCalls: 0 },
+      });
+    }
+    return fixture.exchange(request);
+  } });
+  const spawned = await host.adapter.spawn(spawnInput);
+  assert.equal(fixture.requests.filter(request => request.operation === 'spawn').length, 1);
+  assert.equal(observations.length, 2);
+  assert.notEqual(observations[0].requestId, observations[1].requestId);
+  assert.deepEqual(observations[0].binding, observations[1].binding);
+  assert.equal((await host.journal.read(spawned.receipt.effectId)).state, 'agent-observed');
 });
 
 test('source-link waiting observes the exact Agent without depending on a native wait reply', async t => {
@@ -259,6 +281,31 @@ test('preflight reconciliation contains a crash-window Agent before any later sp
   assert.equal(fixture.tasks.get(`/root/${taskName}`), 'interrupted');
   assert.equal((await restarted.journal.unresolved()).length, 0);
   assert.equal(fixture.requests.filter(item => item.operation === 'interrupt').length, 1);
+});
+
+test('development recovery fences a late native spawn without inventing a spawn receipt', async t => {
+  const fixture = await setup(t);
+  for (const [status, disposition] of [['running', 'interrupted'], ['completed', 'already-terminal']]) {
+    const sessionId = `late-spawn-${status}`;
+    const host = fixture.create(sessionId);
+    const { prompt: message, ...binding } = spawnInput;
+    const taskName = `ah_${digestJson({ sessionId, ...binding }).slice(0, 20)}`;
+    const nativeName = `/root/${taskName}`;
+    const body = { protocolVersion: '1.0', kind: 'codex-visible-host-request', sessionId,
+      requestId: `host_request_late_${status}`, operation: 'spawn', tool: 'collaboration.spawn_agent',
+      arguments: { task_name: taskName, fork_turns: 'none', message }, binding, createdAt: '2026-09-15T00:00:00.000Z' };
+    const { effect } = await host.journal.prepare({ request: { ...body, requestDigest: digestJson(body) }, taskName, binding });
+    fixture.tasks.set(nativeName, status);
+    await host.adapter.contain({ effectId: effect.effectId, reason: 'development-run-recovery-unleased' });
+    const contained = await host.journal.read(effect.effectId);
+    assert.equal(contained.outcome.disposition, disposition);
+    assert.equal(contained.canonicalAgentName, nativeName);
+    assert.equal(contained.nativeTaskName, null);
+    assert.equal(contained.nativeResult, null);
+    assert.equal(hasUnleasedNativeFence(contained), true);
+    assert.equal(hasUnleasedNativeFence({ ...contained, outcome: { ...contained.outcome, observationSessionId: 'other-session' } }), false);
+  }
+  assert.equal(fixture.requests.some(request => request.operation === 'spawn'), false);
 });
 
 test('development recovery fences an absent bound Agent with native interrupt and fresh absence observation', async t => {

@@ -7,6 +7,7 @@ import { developmentRecoveryArguments, isPlanningRecovery } from '../../../../sr
 import { verifyDevelopmentSourceManifest } from '../../../../src/application/development-source.mjs';
 import { createDevelopmentPatchPlan, verifyDevelopmentPatchPlan } from '../../../../src/application/development-patch.mjs';
 import { holdDevelopmentRegistration } from '../../../../src/application/development-registration-hold.mjs';
+import { holdInterruptedHeartbeat, loadHeartbeatRecoveryExtensions } from '../../../../src/application/development-heartbeat-recovery.mjs';
 import { createLocalDevelopmentInvocation } from '../../../../src/application/local-development-invocation.mjs';
 import { loadProjectHarnessConfig } from '../../../../src/application/project-initialization.mjs';
 import { ExtensionRegistry } from '../../../../src/platform/extensions/registry.mjs';
@@ -24,14 +25,16 @@ const main = async () => {
   const tail = process.argv.slice(6);
   const retireOnly = tail[0] === '--retire-only';
   const prepareOnly = tail[0] === '--prepare-only';
-  const holdNative = tail[0] === '--hold-native-handoff' && tail.length === 4
-    && tail[1] && /^\d+$/.test(tail[2]) && tail[3];
+  const hold = tail.length === 4 && tail[1] && /^\d+$/.test(tail[2]) && tail[3];
+  const holdNative = hold && tail[0] === '--hold-native-handoff';
+  const holdHostWait = hold && tail[0] === '--hold-interrupted-host-wait';
+  const holdInterruptedTransport = holdHostWait || hold && tail[0] === '--hold-interrupted-heartbeat';
   const reviewFile = prepareOnly && tail.length === 3 && tail[1] === '--environment-review' ? tail[2] : null;
   if (process.argv[2] !== '--manifest' || !process.argv[3] || process.argv[4] !== '--run' || !process.argv[5]
-    || !(tail.length === 0 || tail.length === 1 && (retireOnly || prepareOnly) || reviewFile || holdNative))
-    fail('VISIBLE_DEVELOPMENT_RECOVERY_ARGUMENTS_INVALID', 'Usage: visible-development-recovery.mjs --manifest <source-link-manifest> --run <run-id> [--retire-only|--prepare-only [--environment-review <json>]|--hold-native-handoff <dispatch-id> <revision> <command-id>]');
+    || !(tail.length === 0 || tail.length === 1 && (retireOnly || prepareOnly) || reviewFile || holdNative || holdInterruptedTransport))
+    fail('VISIBLE_DEVELOPMENT_RECOVERY_ARGUMENTS_INVALID', 'Usage: visible-development-recovery.mjs --manifest <source-link-manifest> --run <run-id> [--retire-only|--prepare-only [--environment-review <json>]|(--hold-native-handoff|--hold-interrupted-heartbeat|--hold-interrupted-host-wait) <dispatch-id> <revision> <command-id>]');
   // Reject before manifest IO, Host effects, Run retirement, Gates or dispatch.
-  if (!retireOnly && !prepareOnly && !holdNative) fail('CURRENT_USER_COMMAND_REQUIRED',
+  if (!retireOnly && !prepareOnly && !holdNative && !holdInterruptedTransport) fail('CURRENT_USER_COMMAND_REQUIRED',
     'Independent recovery cannot initiate a lifecycle. Use --prepare-only, then await a user-issued command.');
   const environmentReview = reviewFile ? JSON.parse(await readFile(resolve(reviewFile), 'utf8')) : null;
   const onEnvironmentProgress = event => emit({ kind: 'codex-visible-development-recovery', phase: 'environment-review', event });
@@ -39,7 +42,7 @@ const main = async () => {
   const runId = process.argv[5];
   const sessionId = process.env.CODEX_SESSION_ID;
   if (!sessionId) fail('CODEX_ROLLOUT_SESSION_INVALID', 'Recovery requires the current Codex session.');
-  const { manifest, releaseIdentity } = holdNative
+  const { manifest, releaseIdentity, plan: patchPlan } = holdNative || holdInterruptedTransport
     ? await verifyDevelopmentPatchPlan(await createDevelopmentPatchPlan(manifestFile))
     : await verifyDevelopmentSourceManifest(manifestFile);
   await createLocalDevelopmentInvocation({ projectRoot: manifest.projectRoot, configPath: manifest.configPath,
@@ -47,7 +50,7 @@ const main = async () => {
   const config = await loadProjectHarnessConfig(manifest.configPath, { projectRoot: manifest.projectRoot });
   const projectId = config.request.binding.projectId;
   const registry = new ExtensionRegistry({ dataRoot: manifest.dataRoot, controlRoot: manifest.controlRoot, developmentMode: true });
-  const extensions = await registry.loadInstalled();
+  const extensions = holdInterruptedTransport ? await loadHeartbeatRecoveryExtensions(manifest, registry) : await registry.loadInstalled();
   const hostExchange = createCodexRolloutHostExchange({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
     codexSessionId: sessionId, responseTimeoutMs: 1800000,
     onRejected: createHostExchangeDiagnosticWriter({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot }) });
@@ -74,8 +77,15 @@ const main = async () => {
       return;
     }
     const harness = await createHarness({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
-      releaseIdentity, extensions, strictProjectIdentity: false,
-      agentAdapters: { 'codex-conversation-runtime': host.adapter } });
+      releaseIdentity: holdInterruptedTransport ? { ...manifest.release, verified: true, development: true } : releaseIdentity,
+      extensions, strictProjectIdentity: false,
+      ...(holdInterruptedTransport ? { initializeStorage: false } : { agentAdapters: { 'codex-conversation-runtime': host.adapter } }) });
+    if (holdInterruptedTransport) {
+      const held = await holdInterruptedHeartbeat({ harness, manifest, plan: patchPlan, projectId, runId, dispatchId: tail[1],
+        expectedRevision: Number(tail[2]), commandId: tail[3], host, sessionId, hostWait: Boolean(holdHostWait) });
+      emit({ kind: 'codex-visible-development-recovery', phase: holdHostWait ? 'host-wait-draft-held' : 'heartbeat-draft-held', ...held });
+      return;
+    }
     const old = await harness.authorityStore.read(projectId, runId);
     if (!['plan', 'replan', 'amend', 'implement', 'produce', 'quality'].includes(old.metadata?.commandIntent?.action) || !old.metadata?.lifecycleInvocationId)
       fail('VISIBLE_DEVELOPMENT_RECOVERY_SCOPE_INVALID', 'Recovery only continues an existing authorized planning, implementation, production, or quality lifecycle.');

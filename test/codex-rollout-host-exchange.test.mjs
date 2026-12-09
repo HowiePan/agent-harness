@@ -8,13 +8,34 @@ import { PassThrough } from 'node:stream';
 import { digestJson } from '../src/common/canonical.mjs';
 import { harnessTemporaryRoot } from '../src/common/write-boundary.mjs';
 import { createCodexRolloutHostExchange, locateCodexRollout } from '../integrations/codex/agent-harness-codex/lib/codex-rollout-host-exchange.mjs';
+import { createRolloutSpawnClaims } from '../integrations/codex/agent-harness-codex/lib/codex-rollout-spawn-claim.mjs';
+import { monitorVisibleCoordination } from '../integrations/codex/agent-harness-codex/lib/visible-coordination-monitor.mjs';
 
 const sessionId = 'fixture-session';
 const makeRequest = () => {
   const body = { protocolVersion: '1.0', kind: 'codex-visible-host-request', tool: 'collaboration.list_agents', arguments: {}, sessionId, requestId: `rollout_${crypto.randomUUID()}`, operation: 'inspect', binding: null, createdAt: new Date().toISOString() };
   return { ...body, requestDigest: digestJson(body) };
 };
-const line = payload => `${JSON.stringify({ timestamp: new Date().toISOString(), ordinal: 1, type: 'response_item', payload })}\n`;
+const line = (payload, time = Date.now()) => `${JSON.stringify({ timestamp: new Date(time).toISOString(), ordinal: 1, type: 'response_item', payload })}\n`;
+
+const claimFixture = ({ controlRoot, dataRoot, now }) => {
+  const intent = { commandId: 'fixture-command', intentDigest: 'c'.repeat(64), codexSessionId: sessionId,
+    harness: { controlRoot, dataRoot } };
+  const options = { controlRoot, dataRoot, sessionId, cwd: controlRoot, now };
+  const claims = createRolloutSpawnClaims({ ...options, command: { commandId: intent.commandId, intentDigest: intent.intentDigest } });
+  return { intent, claims, options };
+};
+
+const makeSpawn = () => {
+  const binding = { projectId: 'fixture', runId: 'run-1', dispatchId: 'dispatch-1',
+    packetDigest: 'a'.repeat(64), promptDigest: 'b'.repeat(64) };
+  const taskName = `ah_${digestJson({ sessionId, ...binding }).slice(0, 20)}`;
+  const { requestDigest: _digest, ...body } = makeRequest();
+  const request = { ...body, requestId: `host_request_${crypto.randomUUID()}`,
+    tool: 'collaboration.spawn_agent', operation: 'spawn', binding,
+    arguments: { task_name: taskName, fork_turns: 'none', message: 'exact prompt' } };
+  return { ...request, requestDigest: digestJson(request) };
+};
 
 const fixture = async t => {
   const controlRoot = resolve(process.cwd());
@@ -56,6 +77,32 @@ test('rollout Host exchange binds one native function output to a fresh request 
   exchange.close();
 });
 
+test('rollout Host exchange opens a fresh observation after an unanswered inspection', async t => {
+  const { controlRoot, dataRoot, codexHome, rollout } = await fixture(t);
+  const output = new PassThrough();
+  const exchange = createCodexRolloutHostExchange({ controlRoot, dataRoot, codexHome, codexSessionId: sessionId, expectedCwd: controlRoot, output, responseTimeoutMs: 200, pollMs: 5 });
+  const first = exchange.exchange(makeRequest());
+  const [firstChunk] = await once(output, 'data');
+  await assert.rejects(first, error => error.code === 'CODEX_ROLLOUT_RESPONSE_TIMEOUT' && error.details.matchingNativeCalls === 0);
+  const call = id => line({ type: 'function_call', namespace: 'collaboration', name: 'list_agents', call_id: id, arguments: '{}', internal_chat_message_metadata_passthrough: { turn_id: 'turn-1' } });
+  const result = (id, agents) => line({ type: 'function_call_output', id: `output-${id}`, call_id: id, output: JSON.stringify({ agents }), internal_chat_message_metadata_passthrough: { turn_id: 'turn-1' } });
+  await appendFile(rollout, call('expired') + result('expired', []));
+  const request = makeRequest();
+  const retry = exchange.exchange(request);
+  const [retryChunk] = await once(output, 'data');
+  assert.notEqual(JSON.parse(firstChunk.toString()).requestId, request.requestId);
+  assert.deepEqual(JSON.parse(retryChunk.toString()), request);
+  const agents = [{ agent_name: '/root', agent_status: 'running' }];
+  await appendFile(rollout, call('fresh') + result('fresh', agents));
+  assert.deepEqual(await retry, { agents });
+
+  const uncertain = exchange.exchange(makeRequest());
+  await once(output, 'data');
+  await appendFile(rollout, call('pending'));
+  await assert.rejects(uncertain, error => error.code === 'CODEX_ROLLOUT_RESPONSE_TIMEOUT' && error.details.matchingNativeCalls === 1);
+  await assert.rejects(exchange.exchange(makeRequest()), { code: 'CODEX_ROLLOUT_EXCHANGE_CLOSED' });
+});
+
 test('rollout Host exchange rejects an ambiguous native call and an unbound session', async t => {
   const { controlRoot, dataRoot, codexHome, rollout } = await fixture(t);
   const output = new PassThrough();
@@ -67,6 +114,129 @@ test('rollout Host exchange rejects an ambiguous native call and an unbound sess
   await assert.rejects(() => pending, { code: 'CODEX_ROLLOUT_CALL_AMBIGUOUS' });
   exchange.close();
   await assert.rejects(() => locateCodexRollout({ codexHome, codexSessionId: 'other-session', expectedCwd: controlRoot }), { code: 'CODEX_ROLLOUT_SESSION_NOT_BOUND' });
+});
+
+test('rollout Host exchange restores one observation window after a full polling gap', { timeout: 3000 }, async t => {
+  const { controlRoot, dataRoot, rollout } = await fixture(t);
+  const output = new PassThrough();
+  const frames = [];
+  output.on('data', chunk => frames.push(JSON.parse(chunk.toString())));
+  let elapsedMs = 0;
+  const binding = { projectId: 'fixture', runId: 'run-1', dispatchId: 'dispatch-1', packetDigest: 'a'.repeat(64), promptDigest: 'b'.repeat(64) };
+  const taskName = `ah_${digestJson({ sessionId, ...binding }).slice(0, 20)}`;
+  const args = { task_name: taskName, fork_turns: 'none', message: 'ready' };
+  const { requestDigest: _digest, ...inspectBody } = makeRequest();
+  const requestBody = { ...inspectBody, operation: 'spawn', tool: 'collaboration.spawn_agent', arguments: args, binding };
+  const request = { ...requestBody, requestDigest: digestJson(requestBody) };
+  const result = { task_name: `/root/${taskName}` };
+  const metadata = { turn_id: 'turn-1' };
+  let polls = 0;
+  const exchange = createCodexRolloutHostExchange({ controlRoot, dataRoot, codexSessionId: sessionId,
+    output, responseTimeoutMs: 100, pollMs: 1, requestReminderMs: 10, now: () => elapsedMs,
+    locate: async () => {
+      polls += 1;
+      if (polls === 2) elapsedMs = 150;
+      if (polls === 3) {
+        elapsedMs = 155;
+        await appendFile(rollout, line({ type: 'function_call', namespace: 'collaboration', name: 'spawn_agent', call_id: 'spawn-once', arguments: JSON.stringify(args), internal_chat_message_metadata_passthrough: metadata }));
+      }
+      if (polls === 4) elapsedMs = 161;
+      if (polls === 5) {
+        elapsedMs = 162;
+        await appendFile(rollout, line({ type: 'function_call_output', id: 'spawn-output', call_id: 'spawn-once', output: JSON.stringify(result), internal_chat_message_metadata_passthrough: metadata }));
+      }
+      return { path: rollout, cliVersion: 'fixture-codex' };
+    } });
+  assert.deepEqual(await exchange.exchange(request), result);
+  assert.deepEqual(frames, [request, request]);
+  const files = await readdir(resolve(dataRoot, 'host-bridge', 'rollout-receipts'));
+  assert.equal(files.length, 1);
+  const receipt = JSON.parse(await readFile(resolve(dataRoot, 'host-bridge', 'rollout-receipts', files[0]), 'utf8'));
+  assert.equal(receipt.requestDigest, request.requestDigest);
+});
+
+test('local spawn claims are single-use and bound to the live command, checkout and deadline', async t => {
+  const { controlRoot, dataRoot } = await fixture(t);
+  let time = 1000;
+  const { intent, claims, options } = claimFixture({ controlRoot, dataRoot, now: () => time });
+  const request = makeSpawn();
+  const neverClaimed = makeSpawn();
+  await monitorVisibleCoordination(intent, async () => {
+    await claims.open(request, 1100);
+    await assert.rejects(claims.claim({ ...request, requestDigest: 'f'.repeat(64) }),
+      { code: 'CODEX_ROLLOUT_SPAWN_CLAIM_MISMATCH' });
+    await assert.rejects(createRolloutSpawnClaims({ ...options, cwd: dataRoot }).claim(request),
+      { code: 'CODEX_ROLLOUT_SPAWN_CLAIM_WORKSPACE_MISMATCH' });
+    await assert.rejects(createRolloutSpawnClaims({ ...options, isAlive: () => false }).claim(request),
+      { code: 'CODEX_ROLLOUT_SPAWN_CLAIM_INACTIVE' });
+    const outcomes = await Promise.allSettled([claims.claim(request), claims.claim(request)]);
+    assert.equal(outcomes.filter(item => item.status === 'fulfilled').length, 1);
+    assert.equal(outcomes.find(item => item.status === 'rejected').reason.code, 'CODEX_ROLLOUT_SPAWN_ALREADY_CLAIMED');
+    await claims.close(request);
+    await assert.rejects(claims.claim(request), { code: 'CODEX_ROLLOUT_SPAWN_CLAIM_INACTIVE' });
+    await claims.open(neverClaimed, 1100);
+    time = 1100;
+    await assert.rejects(claims.claim(neverClaimed), { code: 'CODEX_ROLLOUT_SPAWN_CLAIM_INACTIVE' });
+  });
+  time = 1001;
+  await assert.rejects(claims.claim(neverClaimed), { code: 'CODEX_ROLLOUT_SPAWN_CLAIM_INACTIVE' });
+});
+
+test('guarded source-link spawn reconciles a delayed result on the original request', { timeout: 3000 }, async t => {
+  const { controlRoot, dataRoot, rollout } = await fixture(t);
+  const output = new PassThrough();
+  const requests = [];
+  output.on('data', bytes => requests.push(JSON.parse(bytes.toString())));
+  const start = Date.now();
+  let time = start;
+  const { intent, claims } = claimFixture({ controlRoot, dataRoot, now: () => time });
+  const request = makeSpawn();
+  const metadata = { turn_id: 'turn-1' };
+  const result = { task_name: `/root/${request.arguments.task_name}` };
+  let polls = 0;
+  const exchange = createCodexRolloutHostExchange({ controlRoot, dataRoot, codexSessionId: sessionId, output,
+    responseTimeoutMs: 100, requestReminderMs: 30, pollMs: 1, now: () => time, spawnClaims: claims,
+    locate: async () => {
+      polls += 1;
+      if (polls === 2) {
+        time = start + 90;
+        await claims.claim(request);
+        await appendFile(rollout, line({ type: 'function_call', namespace: 'collaboration', name: 'spawn_agent',
+          call_id: 'claimed-call', arguments: JSON.stringify(request.arguments), internal_chat_message_metadata_passthrough: metadata }, time + 1));
+      }
+      if (polls === 3) time = start + 101;
+      if (polls === 4) {
+        time = start + 140;
+        await appendFile(rollout, line({ type: 'function_call_output', id: 'claimed-output', call_id: 'claimed-call',
+          output: JSON.stringify(result), internal_chat_message_metadata_passthrough: metadata }, time));
+      }
+      return { path: rollout, cliVersion: 'fixture-codex' };
+    } });
+  assert.deepEqual(await monitorVisibleCoordination(intent, () => exchange.exchange(request)), result);
+  assert.equal(requests[0].kind, 'codex-visible-host-spawn-claim');
+  assert.equal(requests[0].requestDigest, request.requestDigest);
+  assert.deepEqual(requests.slice(1), [request]);
+  await assert.rejects(claims.claim(request), { code: 'CODEX_ROLLOUT_SPAWN_CLAIM_INACTIVE' });
+});
+
+test('guarded source-link spawn rejects an unclaimed native call before sealing a receipt', async t => {
+  const { controlRoot, dataRoot, codexHome, rollout } = await fixture(t);
+  const output = new PassThrough();
+  const { intent, claims } = claimFixture({ controlRoot, dataRoot });
+  const request = makeSpawn();
+  const exchange = createCodexRolloutHostExchange({ controlRoot, dataRoot, codexHome, codexSessionId: sessionId,
+    expectedCwd: controlRoot, output, responseTimeoutMs: 1000, pollMs: 5, spawnClaims: claims });
+  await monitorVisibleCoordination(intent, async () => {
+    const pending = exchange.exchange(request);
+    await once(output, 'data');
+    const metadata = { turn_id: 'turn-1' };
+    await appendFile(rollout, line({ type: 'function_call', namespace: 'collaboration', name: 'spawn_agent',
+      call_id: 'unclaimed-call', arguments: JSON.stringify(request.arguments), internal_chat_message_metadata_passthrough: metadata })
+      + line({ type: 'function_call_output', id: 'unclaimed-output', call_id: 'unclaimed-call',
+        output: JSON.stringify({ task_name: `/root/${request.arguments.task_name}` }), internal_chat_message_metadata_passthrough: metadata }));
+    await assert.rejects(pending, { code: 'CODEX_ROLLOUT_SPAWN_WITHOUT_LIVE_CLAIM' });
+  });
+  await assert.rejects(readdir(resolve(dataRoot, 'host-bridge', 'rollout-receipts')), { code: 'ENOENT' });
 });
 
 test('rollout Host exchange records the limited attestation of a redacted native spawn', async t => {

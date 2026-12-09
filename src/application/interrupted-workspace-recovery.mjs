@@ -26,7 +26,12 @@ export const requestedUnleasedImplementation = state => {
 
 export const hasUnleasedNativeFence = effect => {
   const agent = effect?.canonicalAgentName, outcome = effect?.outcome;
-  return Boolean(agent && effect.nativeTaskName === agent && effect.state === 'contained'
+  if (!agent || effect.state !== 'contained') return false;
+  const requestedName = `ah_${digestJson({ sessionId: effect.sessionId, ...effect.binding }).slice(0, 20)}`;
+  const observedWithoutSpawnReceipt = effect.nativeTaskName === null && effect.nativeResult === null
+    && effect.taskName === requestedName && agent.endsWith(`/${requestedName}`)
+    && outcome?.observationSessionId === effect.sessionId && hash(outcome.observationRequestDigest);
+  return Boolean((effect.nativeTaskName === agent || observedWithoutSpawnReceipt)
     && ['development-run-recovery-unleased', 'preflight-reconciliation'].includes(outcome?.reason)
     && (outcome.disposition === 'already-terminal' && outcome.observedAgentName === agent
       && hash(outcome.observationRequestDigest)

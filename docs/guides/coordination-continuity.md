@@ -38,7 +38,11 @@
 
 原实现协调器退出在 `verified` 登记阶段且唯一旧 Lease 仍阻塞 H4 时，从登记项目 checkout 执行 `dev hold-registration`。入口要求精确 Run、Dispatch、Authority revision 和命令 ID，支持 `--check` 先验证。它核对已中断的原命令、终态 Host Effect、原始源码差异和全部新鲜 Host 回执，以一次 ordinary recovery 退役旧派发并保存源码来源。回执继续作为证据，未登记的 Feature 保留待办。随后按现有单 Run H4 路径迁移并验证首批准备；业务执行仍需新用户命令。
 
-源码连接模式在本地等待后通过绑定的 `list_agents` 读取 Agent 状态。Codex 完成通知可能唤醒 `wait_agent` 而没有持久化调用及回执，终态和结果仍以新鲜原生观察为准。原命令已因这类超时退出，且尚未开始结果登记时，可从原会话和项目 checkout 执行 `visible-development-recovery.mjs --manifest <manifest> --run <run> --hold-native-handoff <dispatch> <revision> <command-id>`。该入口核验超时及其旧 Lease、原生终态和完整源码差异，封存待验证的交接并退役旧派发。后续 H4 迁移承接原计划和草稿，所有原检查仍待新命令执行。
+继承 owner 的返修结果也可能在 `observed` 阶段因连续源码历史核验失败而退出。修正核验后，`dev hold-registration` 可用原结果预演返修登记，核对全部实际改动和项目文件权限，再保留原生结果与源码快照。续接只用这次封存跨过与预约路径互不重叠的源码改动。接任 Agent 按原合同独立核对报告和回执，原提交仍需正式登记。
+
+源码连接模式在本地等待后通过绑定的 `list_agents` 读取 Agent 状态。Codex 完成通知可能唤醒 `wait_agent` 而没有持久化调用及回执，终态和结果仍以新鲜原生观察为准。只读状态查询未观察到匹配调用即超时时，协调器可从新的日志游标有界重试。原命令已因这类超时退出，且尚未开始结果登记时，可从原会话和项目 checkout 执行 `visible-development-recovery.mjs --manifest <manifest> --run <run> --hold-native-handoff <dispatch> <revision> <command-id>`。该入口核验超时及其旧 Lease、原生终态和完整源码差异，封存待验证的交接并退役旧派发。原 Agent 已从 Host 消失时，使用相同形参的 `--hold-interrupted-host-wait`，通过原生中断和再次观察核验旧派发已隔离，再封存原写入范围内的源码草稿。后续 H4 迁移承接原计划和草稿，所有原检查仍待新命令执行。
+
+已退出的实施命令若因心跳原子写入失败留下唯一过期租约，可在原会话和项目 checkout 执行 `visible-development-recovery.mjs --manifest <manifest> --run <run> --hold-interrupted-heartbeat <dispatch> <revision> <command-id>`。维护入口核验原退出记录、已归档的 Runtime 和扩展、原生 Host 隔离凭据及完整源码差异，再以普通恢复废止旧派发并封存未提交草稿。草稿保留零验收信用，等待 H4 迁移与用户重发实施。
 
 `execution-fault/1` 记录控制面实际失败阶段、来源、证据、下一动作及影响范围。未知错误进入受限诊断，不凭错误名称猜权限。结果校验器以进程内能力标记可更正交接；Agent 的同名错误码或 JSON 字段不能伪造该能力。新 Host 失败回执保存结构化恢复操作；原生结果 Evidence 保存检查引用，旧文本引用只用于已登记历史的兼容读取。
 

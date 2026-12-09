@@ -5,6 +5,7 @@ import { DELIVERY_STAGES } from '../../../../src/flows/delivery-lifecycle/policy
 import { validateWorkGraph } from '../../../../src/kernel/work-graph.mjs';
 import { AUTO_CONCURRENCY } from '../../../../src/common/concurrency.mjs';
 import { CARDWORLD_ACTION_PATHS } from './feature.mjs';
+import { cardWorldVerificationOutputRoutes } from './verification-routes.mjs';
 
 export const CARDWORLD_FINAL_GATE_IDS = Object.freeze([
   'context-budget',
@@ -86,7 +87,8 @@ export const createCardWorldProjectDescriptor = ({
       planSourceAutoCompatiblePaths: ['scripts/cardworld.ps1'],
       release: { documentationScopePath: 'release/docs-scope.json', versionPaths: ['card_world_engine/Cargo.toml', 'card_world_engine/Cargo.lock'], packageGateId: 'wasm-release-package', artifactRoot: 'card_world_engine/pkg', artifactIdentity: { path: 'package.json', versionField: 'version' } },
       qualityVerificationOutputs: [...qualityVerificationOutputs],
-      ...(verificationOutputBindings ? { verificationOutputBindings: structuredClone(verificationOutputBindings) } : {}),
+      ...(verificationOutputBindings ? { verificationOutputBindings: structuredClone(verificationOutputBindings),
+        verificationOutputRoutes: cardWorldVerificationOutputRoutes() } : {}),
       qualityFindingPaths: ['card_world_engine', 'scripts'],
       qualityReviewLimit: structuredClone(qualityReviewLimit),
       majorReleaseTargets: [...majorReleaseTargets],

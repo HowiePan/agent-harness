@@ -142,7 +142,8 @@ export const handleLocalSourceHook = async (event, { bindingsDir } = {}) => {
         resolved.coordinationIntent = await storeVisibleLifecycleIntentReference({ encodedIntent: resolved.coordinationIntent, dataRoot: bindings.harness.dataRoot });
         await trackVisibleTurn({ event, bindingsDir: defaultBindingsDir, intent });
       } catch (error) { return blockLocalCommand(error?.code ?? 'LOCAL_SOURCE_COMMAND_INTENT_REFERENCE_FAILED', '无法保存已验证的短意图引用。'); }
-      response.hookSpecificOutput.additionalContext = `${prefix}${JSON.stringify(resolved)}`;
+        response.hookSpecificOutput.additionalContext = 'Source-link 派发：匹配 codex-visible-host-spawn-claim 和 spawn_agent 请求的 session/ID/digest 后，在原项目目录运行通知中的入口，传入 --data-root、--request-id、--request-digest。仅凭本次 ok=true 领取结果立即执行一次原生调用。领取失败或提醒重复时继续观察原进程。\n'
+          + `${prefix}${JSON.stringify(resolved)}`;
     }
     if (synchronized && response.hookSpecificOutput?.additionalContext) response.hookSpecificOutput.additionalContext = `本地 source-link 已自动同步（${synchronized.level ?? '无源码差异'}；${synchronized.continuation ?? '已更新绑定'}）。${response.hookSpecificOutput.additionalContext}`;
     return response;

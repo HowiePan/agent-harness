@@ -43,6 +43,49 @@ test('execution indexes never retain embedded command revision plans',async()=>{
   assert.deepEqual(resolveRunLineage({plan,states:[projected],now:()=>now}),resolveRunLineage({plan,states:[original],now:()=>now}));
 });
 
+test('amendment lineage verifies archived records without retaining their plan bodies', async () => {
+  const parent = state({ runId: 'parent', status: 'closed' });
+  const intent = { ...plan.intent, action: 'amend',
+    planRevision: { parentRunId: parent.runId, parentAuthorityDigest: parent.authorityDigest } };
+  const amend = { ...plan, intent };
+  const archive = state({ runId: 'unrelated', metadata: { ...parent.metadata, logicalTaskKey: 'other',
+    planRevision: { parentRunId: 'older-base', parentPlan: { payload: 'large source inventory' } } } });
+  const rows = [parent, archive];
+  const loaded = [];
+  const store = { list: async () => structuredClone(rows), read: async (_project, runId) => {
+    loaded.push(runId);
+    return structuredClone(rows.find(row => row.runId === runId));
+  } };
+  const projected = await readExecutionLineageHistory(store, amend);
+  assert.deepEqual(loaded, []);
+  assert.equal(projected.find(row => row.runId === archive.runId).metadata.planRevision.parentPlan, undefined);
+  assert.deepEqual(resolveRunLineage({ plan: amend, states: projected, now }),
+    resolveRunLineage({ plan: amend, states: rows, now }));
+
+  intent.planRevision.replacesAmendment = { runId: archive.runId };
+  const withRetry = await readExecutionLineageHistory(store, amend);
+  assert.deepEqual(loaded, [archive.runId]);
+  assert.deepEqual(withRetry.find(row => row.runId === archive.runId), archive);
+});
+
+test('quality mode switching loads only relevant unfinished runs for the decision checks', async () => {
+  const intent = { ...plan.intent, action: 'quality', preset: 'closeout' };
+  const run = (runId, { status = 'ready', workflowId = intent.workflowId } = {}) => state({
+    runId, status, metadata: { commandIntent: { ...intent, workflowId, preset: 'repair-known' } },
+    findings: [{ id: 'prior', status: 'resolved' }],
+  });
+  const rows = [run('previous-mode'), run('closed', { status: 'closed' }), run('other', { workflowId: 'other' })];
+  const loaded = [];
+  const store = { list: async () => structuredClone(rows), read: async (_project, runId) => {
+    loaded.push(runId);
+    return structuredClone(rows.find(row => row.runId === runId));
+  } };
+  const projected = await readExecutionLineageHistory(store, { ...plan, intent });
+  assert.deepEqual(loaded, ['previous-mode']);
+  assert.deepEqual(projected.find(row => row.runId === 'previous-mode'), rows[0]);
+  assert.equal(projected.find(row => row.runId === 'closed').findings, undefined);
+});
+
 test('implementation approval selects compact candidates and keeps only its exact evidence lineage',async()=>{
   const workflow={id:plan.intent.workflowId};
   const intent=plan.intent;

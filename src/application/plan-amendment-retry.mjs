@@ -382,6 +382,18 @@ const extendsScope = (state, after) => {
     });
 };
 
+// A diagnosed repair to a registered preparation file can keep the exact
+// amendment scope. The replacement still verifies the original sealed draft.
+const diagnosedPreparationRepair = (state, scope) => {
+  const previous = state.metadata.planRevision?.amendmentScope;
+  if (!previous || !scope || !idle(state) || state.metadata.operatorStop?.requested
+    || digestJson(previous) !== digestJson(scope)) return false;
+  const diagnosis = diagnosedAmendmentScopeEvidence(state);
+  const paths = diagnosis?.blocked.result.blocker.repairCandidatePaths;
+  return Array.isArray(paths) && paths.length > 0
+    && paths.every(path => previous.baselineCompatibilityPaths?.includes(path));
+};
+
 /** A new human command may replace only a verified, idle and unaccepted draft. */
 export const selectAmendmentRetry = ({ states, intent, parentRunId, parentPlanDigest, request, scope, artifactDigest = null }) => {
   const candidates = states.filter(state => !['closed', 'failed', 'incomplete', 'superseded'].includes(state.status)
@@ -400,12 +412,15 @@ export const selectAmendmentRetry = ({ states, intent, parentRunId, parentPlanDi
   // Support-only changes keep the old immutable Plan. A verified runtime repair
   // requires a new Run, without inventing a scope edit just to unblock retry.
   if (sameRequest && !runtimeChanged && !returned) return null;
+  const preparationRepair = sameRequest && runtimeChanged && prior.status === 'ready'
+    && diagnosedPreparationRepair(prior, scope);
   assert((isBlockedAmendmentDraft(prior) || sameRequest && returned || sameRequest && runtimeChanged && repairableRejectedDraft(prior)
+    || preparationRepair
     || !sameRequest && idle(prior) && prior.status === 'ready' && diagnosedAmendmentScopeEvidence(prior))
     && prior.metadata.commandIntent.selector === intent.selector
     && revision.parentRunId === parentRunId && revision.parentPlanDigest === parentPlanDigest
     && (!providerFailure || sameRequest && runtimeChanged)
-    && extendsScope(prior, scope)
+    && (preparationRepair || extendsScope(prior, scope))
     && (!sameRequest || digestJson(revision.amendmentScope) === digestJson(scope)),
   'PLAN_AMENDMENT_RETRY_UNSAFE', 'A retry must preserve the exact base, selector and artifact identity. Scoped batch corrections require a committed contract-change diagnosis, unapproved ancestry, unchanged policy and remaining review allowance.');
   return { runId: prior.runId, revision: prior.revision, authorityDigest: prior.authorityDigest,
@@ -422,6 +437,10 @@ export const matchesAmendmentRetry = (state, plan) => {
     && ref.replacementArtifactDigest === plan.harness?.artifactDigest);
   const returned = returnedAmendmentDraft(state);
   const providerFailure = rejectedAmendmentDraftEvidence(state)?.providerFailure;
+  const currentRevision = plan.intent?.planRevision;
+  const preparationRepair = runtimeRepair && ['ready', 'superseded'].includes(state.status)
+    && state.metadata.planRevision?.changeRequestDigest === currentRevision.changeRequestDigest
+    && diagnosedPreparationRepair(state, currentRevision.amendmentScope);
   return Boolean(ref && ref.runId === state.runId && ref.revision === state.revision
     && ref.authorityDigest === state.authorityDigest && ref.lifecyclePlanDigest === state.metadata.lifecyclePlanDigest
     && ref.sourceDigest === state.sourceDigest && (isBlockedAmendmentDraft(state)
@@ -436,5 +455,5 @@ export const matchesAmendmentRetry = (state, plan) => {
     && (!ref.replacementArtifactDigest || runtimeRepair)
     && (state.metadata.planRevision.changeRequestDigest !== plan.intent.planRevision.changeRequestDigest
       || (runtimeRepair || returned) && digestJson(state.metadata.planRevision.amendmentScope) === digestJson(plan.intent.planRevision.amendmentScope))
-    && extendsScope(state, plan.intent.planRevision.amendmentScope));
+    && (preparationRepair || extendsScope(state, plan.intent.planRevision.amendmentScope)));
 };

@@ -13,6 +13,14 @@ export const contractReviewSchema = {type:'object',additionalProperties:false,
       required:['actionId','state','reason','attemptSubmissionIds'],properties:{
         actionId:text,state:{enum:['remaining','attempted','unavailable','protected']},reason:text,
         attemptSubmissionIds:{type:'array',maxItems:32,uniqueItems:true,items:text}}}},
+    dependencyReviews:{type:'array',maxItems:100,items:{type:'object',additionalProperties:false,
+      required:['ownerFeatureId','ownerDigest','ownerSubmissionId','criterion','reason','evidencePaths'],properties:{
+        ownerFeatureId:text,ownerDigest:{type:'string',pattern:'^[a-f0-9]{64}$'},ownerSubmissionId:text,
+        criterion:text,reason:text,evidencePaths:{type:'array',minItems:1,maxItems:32,uniqueItems:true,items:text}}}},
+    materialChange:{type:'object',additionalProperties:false,
+      required:['featureId','criterion','change','whyPreservationFails','evidencePaths'],properties:{
+        featureId:text,criterion:text,change:text,whyPreservationFails:text,
+        evidencePaths:{type:'array',minItems:1,maxItems:32,uniqueItems:true,items:text}}},
     escalation:{type:['object','null'],additionalProperties:false,
       required:['requiredDecision','missingInputs','nextAction'],properties:{
         requiredDecision:text,missingInputs:{type:'array',maxItems:32,items:text},nextAction:text}}

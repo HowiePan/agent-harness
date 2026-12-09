@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { digestJson } from '../src/common/canonical.mjs';
-import { RunLineageStore, resolveRunLineage, verifyRunLineageResolution } from '../src/application/lineage.mjs';
+import { RunLineageStore, resolveRunLineage, resolveRunLineageForStart, verifyRunLineageResolution } from '../src/application/lineage.mjs';
 import { leaseHealth } from '../src/kernel/kernel.mjs';
 import { harnessTemporaryRoot } from '../src/common/write-boundary.mjs';
 
@@ -67,6 +67,30 @@ test('lineage resolution is short-lived and invalidated by any candidate-set or 
   const forward = resolveRunLineage({ plan, states: [original, alternate], now: () => now });
   const reversed = resolveRunLineage({ plan, states: [alternate, original], now: () => now });
   assert.equal(forward.resolutionDigest, reversed.resolutionDigest);
+});
+
+test('startup reissues lineage after a slow verified read only if the admission and decision are still valid', () => {
+  const original = state();
+  const resolution = resolveRunLineage({ plan, states: [original], now });
+  const later = '2026-09-15T12:02:00.000Z';
+  const observed = { plan, states: [original], readinessAcceptedAt: now, now: later };
+  const refreshed = resolveRunLineageForStart(resolution, observed);
+  assert.equal(refreshed.createdAt, later);
+  assert.equal(refreshed.selectedRunId, original.runId);
+  assert.equal(verifyRunLineageResolution(refreshed, observed).action, 'continue');
+  assert.notEqual(refreshed.resolutionDigest, resolution.resolutionDigest);
+  assert.throws(() => resolveRunLineageForStart(resolution, { ...observed, readinessAcceptedAt: later }),
+    { code: 'RUN_LINEAGE_RESOLUTION_EXPIRED' });
+  assert.throws(() => resolveRunLineageForStart(resolution, { ...observed, states: [state({ revision: 2 })] }),
+    { code: 'RUN_LINEAGE_RESOLUTION_STALE' });
+  assert.throws(() => resolveRunLineageForStart({ ...resolution, action: 'start' }, observed),
+    { code: 'RUN_LINEAGE_RESOLUTION_DIGEST_MISMATCH' });
+  const running = state({ status: 'running', leases: [{ leaseId: 'lease', featureId: 'feature',
+    status: 'active', lastHeartbeatAt: now, heartbeatTimeoutMs: 90000 }] });
+  const reattach = resolveRunLineage({ plan, states: [running], now });
+  assert.equal(reattach.action, 'reattach');
+  assert.throws(() => resolveRunLineageForStart(reattach, { ...observed, states: [running] }),
+    { code: 'EXECUTION_READINESS_AUTHORITY_CHANGED' });
 });
 
 test('lineage Authority has one active Run and idempotent expected-revision updates', async t => {

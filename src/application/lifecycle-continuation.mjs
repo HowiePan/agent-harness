@@ -6,6 +6,7 @@ import {atomicWriteJson,readJson,withDirectoryLock} from '../kernel/atomic-io.mj
 import {readVerifiedRunRecord} from './authority-history-reader.mjs';
 import {opendir} from 'node:fs/promises';
 import {assertLifecycleCommandBoundary} from './lifecycle-command-context.mjs';
+import {outputBindingRecoveryPrefix,readVerificationOutputSourceRecovery} from './verification-output-source-recovery.mjs';
 
 const verifyMigration=async(root,prior,carry)=>{
  const directory=assertNoLinkPath(root,resolve(root,'development','patches'));
@@ -33,7 +34,9 @@ export const createLifecycleContinuation = async ({authorityStore,evidenceStore,
  const prior=await readVerifiedRunRecord(authorityStore,project.id,priorRunId);
  const sealed=prior.metadata?.completionCarryover;
  const intent=prior.metadata?.commandIntent;
- assert(prior.status==='superseded'&&/^development-h[234]-recovery:[a-f0-9]{64}$/.test(prior.metadata?.supersededReason??'')
+ const reason=prior.metadata?.supersededReason??'';
+ const outputBindingRecovery=reason.startsWith(outputBindingRecoveryPrefix);
+ assert(prior.status==='superseded'&&(outputBindingRecovery||/^development-h[234]-recovery:[a-f0-9]{64}$/.test(reason))
    &&intent?.action==='implement'&&intent.target===plan.intent.target&&plan.intent.action===intent.action
    &&!prior.metadata?.operatorStop?.requested&&!prior.decisions.some(d=>d.action==='freeze-execution'&&d.decision==='approved')
    &&!prior.leases.some(l=>['active','requested'].includes(l.status))&&!prior.dispatches.some(d=>['requested','assigned'].includes(d.status))
@@ -46,7 +49,13 @@ export const createLifecycleContinuation = async ({authorityStore,evidenceStore,
    &&project.id===prior.projectId&&plan.project.id===project.id&&plan.project.descriptorDigest===project.descriptorDigest
    &&plan.run.executionWorkspaceRoot===prior.metadata.workspace.root&&project.workspace.root===prior.metadata.workspace.root,
  'LIFECYCLE_CONTINUATION_SCOPE_INVALID','Continuation requires the original unstopped goal and exact sealed replacement, source and project.');
- await verifyMigration(authorityStore.root,prior,sealed.plan);
+ if(outputBindingRecovery){
+   const claim=await readVerificationOutputSourceRecovery(prior,evidenceStore);
+   assert(claim?.configurationReceiptDigest&&reason===`${outputBindingRecoveryPrefix}${claim.configurationReceiptDigest}`
+     &&claim.configurationReceiptDigest===sealed.plan.patchReceiptDigest&&claim.toSourceDigest===prior.sourceDigest
+     &&prior.artifactDigest===plan.harness.artifactDigest,
+   'LIFECYCLE_CONTINUATION_MIGRATION_INVALID','Continuation requires its exact verified output binding recovery.');
+ }else await verifyMigration(authorityStore.root,prior,sealed.plan);
  await commandBoundary.acceptSealedReplacement(plan,prior);
  const commandId=`${activeCommand.commandId}.development-continue.${prior.runId}`;
  const body={version:'lifecycle-continuation/1',projectId:project.id,priorRunId,priorAuthorityDigest:prior.authorityDigest,

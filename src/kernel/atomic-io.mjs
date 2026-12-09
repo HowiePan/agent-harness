@@ -5,6 +5,24 @@ import { HarnessError } from '../common/errors.mjs';
 import { assertInside, assertNoLinkPath } from '../common/paths.mjs';
 
 const wait = milliseconds => new Promise(resolveWait => setTimeout(resolveWait, milliseconds));
+const windowsRenameDelays = [15, 40, 100, 200, 350];
+
+const replaceAtomicFile = async (temporary, target, root) => {
+  for (let attempt = 0; ; attempt++) {
+    if (root) {
+      assertNoLinkPath(root, temporary, 'temporary path');
+      assertNoLinkPath(root, target, 'atomic write target');
+    }
+    try {
+      await rename(temporary, target);
+      return;
+    } catch (error) {
+      if (process.platform !== 'win32' || attempt >= windowsRenameDelays.length ||
+          !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+      await wait(windowsRenameDelays[attempt]);
+    }
+  }
+};
 
 export const readJson = async (file, fallback = undefined) => {
   try {
@@ -30,7 +48,7 @@ export const atomicWrite = async (file, bytes, { root } = {}) => {
     await handle.sync();
     await handle.close();
     closed = true;
-    await rename(temporary, target);
+    await replaceAtomicFile(temporary, target, root);
     renamed = true;
   } finally {
     if (!closed) await handle.close().catch(() => {});

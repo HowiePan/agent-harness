@@ -15,7 +15,8 @@ export const chooseActionRecovery=({facts,mode,history=[],limit=2,sameStrategyFa
   if(facts.strategyRepeated)return {action:'stop',reason:'no-progress'};
   if(!continuous&&facts.recoveryExhausted)return {action:'stop',reason:'recovery-budget'};
   if(!facts.commandActive)return {action:'stop',reason:'current-command-unavailable'};
-  if(!facts.authorityVerified||(!facts.sourceVerified&&mode!=='read')||facts.integrityRisk)
+  const dependencyVerified=facts.heartbeatVerified??(mode==='read'||facts.sourceVerified);
+  if(!facts.authorityVerified||!dependencyVerified||facts.integrityRisk)
     return {action:'stop',reason:'trusted-state-unresolved'};
   if(facts.committed)return {action:'reconcile',reason:'verified-committed-operation'};
   if(facts.terminal)return {action:'stop',reason:'terminal-run'};
@@ -30,6 +31,18 @@ export const chooseActionRecovery=({facts,mode,history=[],limit=2,sameStrategyFa
   if(mode==='read'||facts.operationBound&&(mode==='atomic'||mode==='checkpoint'))
     return {action:'retry',reason:'verified-operation-semantics'};
   return {action:'stop',reason:'unresolved-effect'};
+};
+
+const heartbeatBinding=(state,input)=>{
+  const dispatch=state.dispatches.find(d=>d.dispatchId===input.dispatchId&&d.status==='assigned');
+  const lease=state.leases.find(l=>l.leaseId===input.leaseId&&l.status==='active');
+  if(!dispatch||!lease||lease.dispatchId!==dispatch.dispatchId||lease.agentId!==input.agentId
+    ||lease.featureId!==dispatch.featureId||lease.packetDigest!==dispatch.packetDigest
+    ||dispatch.epoch!==state.epoch||lease.epoch!==state.epoch
+    ||dispatch.generation!==state.generation||lease.generation!==state.generation)return null;
+  return digestJson({projectId:state.projectId,runId:state.runId,epoch:state.epoch,generation:state.generation,
+    dispatchId:dispatch.dispatchId,packetDigest:dispatch.packetDigest,leaseId:lease.leaseId,agentId:lease.agentId,
+    runtimeReceipt:lease.runtimeReceipt});
 };
 
 // Observation revisions and recovery records are deliberately not progress.
@@ -50,7 +63,7 @@ export const createActionRecovery=({context,api,plan,onProgress=null})=>{
   const readState=()=>authorityStore.read(plan.project.id,plan.run.runId,{required:false});
   const inspect=async(error,spec)=>{
     const observed={version:ACTION_RECOVERY,operation:spec.name,mode:spec.mode,code:error.code??'UNKNOWN_ERROR',
-      inspected:[],facts:{commandActive:false,authorityVerified:false,sourceVerified:false}};
+      inspected:[],facts:{commandActive:false,authorityVerified:false}};
     try{
       const state=await readState();
       observed.inspected.push('current-authority');
@@ -64,10 +77,16 @@ export const createActionRecovery=({context,api,plan,onProgress=null})=>{
       try{await api.assertCurrentCommandPlan(plan);observed.facts.commandActive=true;}
       catch(boundary){observed.boundaryCode=boundary.code;}
       observed.inspected.push('current-user-command');
-      const project=await context.projectRegistry.get(state.projectId);
-      const snapshot=await captureWorkspace(state.metadata.workspace.root,{excluded:project.workspace.excluded??[]});
-      observed.facts.sourceVerified=snapshot.digest===state.sourceDigest;
-      observed.inspected.push('current-workspace-source');
+      if(spec.heartbeat){
+        observed.facts.heartbeatVerified=Boolean(spec.heartbeatBinding
+          &&heartbeatBinding(state,spec.heartbeat)===spec.heartbeatBinding);
+        observed.inspected.push('active-dispatch-lease');
+      }else{
+        const project=await context.projectRegistry.get(state.projectId);
+        const snapshot=await captureWorkspace(state.metadata.workspace.root,{excluded:project.workspace.excluded??[]});
+        observed.facts.sourceVerified=snapshot.digest===state.sourceDigest;
+        observed.inspected.push('current-workspace-source');
+      }
       observed.effects={leases:state.leases.filter(l=>['active','requested'].includes(l.status)).map(l=>l.leaseId),
         dispatches:state.dispatches.filter(d=>['requested','assigned'].includes(d.status)).map(d=>d.dispatchId)};
       observed.inspected.push('authority-effects');
@@ -87,6 +106,7 @@ export const createActionRecovery=({context,api,plan,onProgress=null})=>{
       observed.facts.outcome=digestJson({message:error.message,mode:spec.mode,effects:observed.effects});
       const receipt=spec.commandId&&state.commands?.[spec.commandId];
       const before=spec.beforeInvocation;
+      if(spec.heartbeat&&receipt&&receipt.payloadDigest!==digestJson(spec.payload))observed.facts.integrityRisk=true;
       observed.facts.committed=Boolean(spec.mode==='atomic'&&receipt
         &&(spec.payload?receipt.payloadDigest===digestJson(spec.payload):before?.receiptAbsent===true
           &&receipt.revision>before.revision&&state.sourceDigest===before.sourceDigest));
@@ -176,18 +196,26 @@ export const recoveryAwareApi=(api,recovery,authorityStore)=>{
     if(!mode)return value.bind(target);
     return (...args)=>{
       const last=args.at(-1),commandId=typeof last==='string'?last:last?.commandId;
-      const payload=mode==='atomic'&&isKernel?args[2]:null;
-      const spec={name:`${isKernel?'kernel':'application'}.${key}`,mode,commandId,payload,
+      const heartbeat=!isKernel&&key==='recordHeartbeat'?structuredClone(args[2]):null;
+      const payload=heartbeat?{leaseId:heartbeat.leaseId,agentId:heartbeat.agentId,progress:heartbeat.progress??null}
+        :mode==='atomic'&&isKernel?args[2]:null;
+      const spec={name:`${isKernel?'kernel':'application'}.${key}`,mode,commandId,payload,heartbeat,
         projectId:args[0],runId:args[1],
         target:typeof args[2]==='string'?args[2]:args[2]?.featureId??null};
       return recovery.run(spec,async retry=>{
         const next=[...args];
-        if(!retry&&mode==='atomic'&&!payload){
+        if(heartbeat)next[2]=heartbeat;
+        if(!retry&&mode==='atomic'&&(heartbeat||!payload)){
           const state=await authorityStore.read(args[0],args[1]);
-          spec.beforeInvocation={revision:state.revision,sourceDigest:state.sourceDigest,receiptAbsent:!state.commands?.[commandId]};
+          if(heartbeat){
+            spec.heartbeatBinding=heartbeatBinding(state,heartbeat);
+            spec.target=state.dispatches.find(d=>d.dispatchId===heartbeat.dispatchId)?.featureId??null;
+          }else spec.beforeInvocation={revision:state.revision,sourceDigest:state.sourceDigest,receiptAbsent:!state.commands?.[commandId]};
         }
         if(retry&&last&&typeof last==='object'&&Object.hasOwn(last,'expectedRevision')){
           const state=await authorityStore.read(args[0],args[1]);
+          if(heartbeat)assert(spec.heartbeatBinding&&heartbeatBinding(state,heartbeat)===spec.heartbeatBinding,
+            'LEASE_IDENTITY_MISMATCH','Heartbeat recovery requires the original active Agent, Dispatch and Lease.');
           next[next.length-1]={...last,expectedRevision:state.revision};
         }
         return value.apply(target,next);

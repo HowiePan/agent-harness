@@ -80,6 +80,10 @@ const assertResumableFeature = (state, feature, inputBindingRepairs, interruptio
     && item.decision.problem.sourceDigest === state.sourceDigest);
   assert(review || ['implementation', 'quality', 'quality-repair', 'quality-recheck', 'quality-closeout'].includes(feature.metadata?.stage),
     'LIFECYCLE_RESUME_BLOCKED_STAGE', 'The blocked Feature is not a resumable implementation or quality stage.');
+  // An H4 replacement can retain the original attempt counter and Feature pin
+  // while the full blocked Submission remains in its verified retired Run.
+  if (hostCheckReviews.some(item => item.kind === 'continuous-memory-recovery' && item.featureId === feature.id
+    && item.sourceDigest === state.sourceDigest && item.submissionId === feature.submissionId)) return feature.id;
   const submission = [...state.submissions].reverse().find(item => item.featureId === feature.id);
   assert(review || submission?.result?.failureClass !== 'implementation-sizing-review', 'DELIVERY_BATCH_SIZING_REVIEW_REQUIRED',
     'Repeated incomplete handoffs require a bounded batch sizing/strategy review before more implementation dispatches.');

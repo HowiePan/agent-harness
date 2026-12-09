@@ -23,14 +23,18 @@ const mapArgv = (command, replace) => command.map((arg, index) => {
   return effective === path ? arg : (option?.[1] ?? '') + effective;
 });
 
-const authorizedOutputDirectory = ({ directory, feature, project, state, workspaceRoot }) => {
+export const verificationOutputDirectoryInScope = ({ directory, feature, project, state }) => {
   const policy = state.metadata?.projectFilePolicy;
-  const configured = [...feature.allowedPaths, ...(feature.metadata.verificationOutputPaths ?? []),
+  const configured = [...(feature.allowedPaths ?? []), ...(feature.metadata.verificationOutputPaths ?? []),
     ...(project.policy?.qualityVerificationOutputs ?? [])];
-  assert(policy?.mode === 'project-owned' && policy.artifactRoots?.some(root => pathWithin(directory, root))
+  return policy?.mode === 'project-owned' && policy.artifactRoots?.some(root => pathWithin(directory, root))
     && configured.some(root => pathWithin(directory, root))
-    && !['.git', '.agent-harness-data', ...policy.protectedPaths, ...(feature.forbiddenPaths ?? [])]
-      .some(path => verificationPathsOverlap(path, directory)),
+    && !['.git', '.agent-harness-data', ...(policy.protectedPaths ?? []), ...(feature.forbiddenPaths ?? [])]
+      .some(path => verificationPathsOverlap(path, directory));
+};
+
+export const authorizedOutputDirectory = ({ directory, feature, project, state, workspaceRoot }) => {
+  assert(verificationOutputDirectoryInScope({ directory, feature, project, state }),
   'DELIVERY_OUTPUT_BINDING_SCOPE', 'The approved generation directory must stay inside this project’s authorized artifact paths.');
   return assertNoLinkPath(workspaceRoot, resolve(workspaceRoot, directory), 'verification generation directory');
 };

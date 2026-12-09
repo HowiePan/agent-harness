@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {writeFile} from 'node:fs/promises';
+import {mkdir,writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
-import {makeFixture,startRun,feature,command} from './test-support.mjs';
+import {makeFixture,startRun,feature,command,dispatchAndBind,recordResult} from './test-support.mjs';
 import {createActionRecovery,recoveryAwareApi,chooseActionRecovery,recoveryProgressDigest} from '../src/application/action-recovery.mjs';
 import {carryInterventions} from '../src/kernel/intervention.mjs';
 import {validateWorkGraph} from '../src/kernel/work-graph.mjs';
@@ -10,7 +10,7 @@ import {digestJson,withoutKeys} from '../src/common/canonical.mjs';
 import {featureContractDigest} from '../src/common/interruption-contract.mjs';
 import {describeInterruptionError} from '../src/application/interruption-outcome.mjs';
 
-const setup=async t=>{
+const setup=async(t,{beforeRetry=null}={})=>{
   const f=await makeFixture();t.after(f.cleanup);
   await startRun(f,{features:[feature('owner')]});
   const plan={project:{id:f.projectId},intent:{action:'run',target:'run'},run:{runId:'run',features:[feature('owner')]}};
@@ -20,6 +20,7 @@ const setup=async t=>{
     if(key==='assertCurrentCommandState')return async()=>{
       const s=await target.authorityStore.read(f.projectId,'run');
       if(s.metadata.operatorStop?.requested)throw Object.assign(Error('stopped'),{code:'OPERATOR_EXECUTION_STOPPED'});
+      await beforeRetry?.();
     };
     return Reflect.get(target,key);
   }});
@@ -65,6 +66,79 @@ test('stale revisions are refreshed only for the same declared operation and inp
     {expectedRevision:s.revision,commandId:'same-business-operation'});
   assert.equal(result.state.decisions.filter(d=>d.id==='next').length,1);
   assert.equal(result.state.features[0].state,'pending');
+});
+
+test('a heartbeat on a changing workspace retries or reconciles once and the original Dispatch can submit',async t=>{
+  for(const afterCommit of [false,true])await t.test(afterCommit?'response lost after commit':'rename interrupted before commit',async t=>{
+    const f=await setup(t);
+    const {state,dispatch,lease}=await dispatchAndBind(f,'run');
+    await mkdir(resolve(f.workspace,'work','owner'),{recursive:true});
+    const changedPath='work/owner/change.mjs';
+    await writeFile(resolve(f.workspace,changedPath),'export const done = true;\n');
+    const heartbeat={dispatchId:dispatch.dispatchId,leaseId:lease.leaseId,agentId:lease.agentId,progress:'editing'};
+    const heartbeatCommand=command(state);
+    let calls=0;
+    const api=new Proxy(f.api,{get(target,key){
+      if(key!=='recordHeartbeat')return Reflect.get(target,key);
+      return async(...args)=>{
+        if(++calls>1)return target.recordHeartbeat(...args);
+        if(afterCommit)await target.recordHeartbeat(...args);
+        throw fault('EPERM');
+      };
+    }});
+    const wrapped=recoveryAwareApi(api,f.recovery,f.harness.authorityStore);
+    const beat=await wrapped.recordHeartbeat(f.projectId,'run',heartbeat,heartbeatCommand);
+    assert.equal(beat.reused,afterCommit);
+    assert.equal(calls,afterCommit?1:2);
+    assert.equal(beat.receipt.commandId,heartbeatCommand.commandId);
+    assert.equal(beat.state.leases.find(l=>l.leaseId===lease.leaseId).heartbeatCount,1);
+    assert.deepEqual(f.events[0].recovery.inspected,['current-authority','current-user-command','active-dispatch-lease','authority-effects']);
+    assert.equal(f.events[0].recovery.action,afterCommit?'reconcile':'retry');
+    const result=await recordResult(f,'run',dispatch,{status:'completed',summary:'file written',changedFiles:[changedPath]});
+    assert.equal(result.state.runId,'run');
+    assert.equal(result.state.features[0].state,'completed');
+    assert.deepEqual(result.state.submissions.map(s=>s.dispatchId),[dispatch.dispatchId]);
+  });
+});
+
+test('heartbeat recovery rejects a different Agent or a conflicting command receipt',async t=>{
+  for(const conflict of [false,true])await t.test(conflict?'conflicting command receipt':'different Agent',async t=>{
+    const f=await setup(t);
+    const {state,dispatch,lease}=await dispatchAndBind(f,'run');
+    const heartbeat={dispatchId:dispatch.dispatchId,leaseId:lease.leaseId,agentId:conflict?lease.agentId:'another-agent'};
+    const heartbeatCommand=command(state);
+    if(conflict)await f.harness.recordHeartbeat(f.projectId,'run',{...heartbeat,progress:'different'},heartbeatCommand);
+    let calls=0;
+    const api=new Proxy(f.api,{get(target,key){
+      if(key!=='recordHeartbeat')return Reflect.get(target,key);
+      return async()=>{calls++;throw fault('EPERM');};
+    }});
+    const wrapped=recoveryAwareApi(api,f.recovery,f.harness.authorityStore);
+    await assert.rejects(wrapped.recordHeartbeat(f.projectId,'run',heartbeat,heartbeatCommand),
+      error=>error.details.actionRecovery.reason==='trusted-state-unresolved');
+    assert.equal(calls,1);
+    assert.equal(f.events[0].recovery.facts.heartbeatVerified,conflict);
+    assert.equal(f.events[0].recovery.facts.integrityRisk,conflict);
+  });
+});
+
+test('a heartbeat retry rechecks its Lease after reserving recovery',async t=>{
+  const f=await setup(t,{beforeRetry:()=>recordResult(f,'run',dispatch)});
+  const {state,dispatch,lease}=await dispatchAndBind(f,'run');
+  let calls=0;
+  const api=new Proxy(f.api,{get(target,key){
+    if(key!=='recordHeartbeat')return Reflect.get(target,key);
+    return async()=>{calls++;throw fault('EPERM');};
+  }});
+  const wrapped=recoveryAwareApi(api,f.recovery,f.harness.authorityStore);
+  const write=command(state);
+  await assert.rejects(wrapped.recordHeartbeat(f.projectId,'run',{
+    dispatchId:dispatch.dispatchId,leaseId:lease.leaseId,agentId:lease.agentId,
+  },write),{code:'LEASE_IDENTITY_MISMATCH'});
+  assert.equal(calls,1);
+  const current=await f.harness.authorityStore.read(f.projectId,'run');
+  assert.equal(current.features[0].state,'completed');
+  assert.equal(current.commands[write.commandId],undefined);
 });
 
 test('relabeling errors and observation revisions cannot reset failed strategy accounting',async t=>{

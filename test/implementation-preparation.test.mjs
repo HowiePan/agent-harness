@@ -14,7 +14,7 @@ import { digestJson } from '../src/common/canonical.mjs';
 import { feature } from './test-support.mjs';
 import { proposal } from './delivery-batch-support.mjs';
 
-const fixture = async t => {
+const fixture = async (t, { batched = true } = {}) => {
   await mkdir(harnessTemporaryRoot(), { recursive: true });
   const root = await mkdtemp(resolve(harnessTemporaryRoot(), 'preparation-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -42,8 +42,10 @@ const fixture = async t => {
     metadata: { commandIntent: { action: 'plan', target: 'V1.0.0' }, workflow: { id: extension.workflows[0].id } } });
   state.status = 'closed';
   state.features.forEach(x => {x.state='completed';});
+  const { deliveryPolicy, deliveryBatchReserve, deliveryBatches, ...direct } = proposal();
+  const approvedFeature = batched ? { ...direct, deliveryPolicy, deliveryBatchReserve, deliveryBatches } : direct;
   state.submissions = [
-    {featureId:'planner',result:{status:'completed',outputs:{plan:{value:{proposedFeatures:[proposal()]}}}}},
+    {featureId:'planner',result:{status:'completed',outputs:{plan:{value:{proposedFeatures:[approvedFeature]}}}}},
     {featureId:'reviewer',result:{status:'completed',outputs:{'plan-review':{value:{approved:true,findings:[]}}}}},
   ];
   const approval = planApprovalSnapshot(state);
@@ -73,6 +75,14 @@ test('the full preparation path compiles the first actual prompt without user ad
   assert.deepEqual(await readFile(harness.authorityStore.runFile('project','approved')),before);
   assert.equal(await harness.authorityStore.read('project',plan.run.runId,{required:false}),null);
   await assert.rejects(harness.startLifecyclePlan(plan,{commandId:'not-a-user-event'}), {code:'CURRENT_USER_COMMAND_REQUIRED'});
+});
+
+test('preparation can seal the report for an implementation Feature without delivery batches', async t => {
+  const {harness,plan} = await fixture(t,{batched:false});
+  const report = await harness.inspectImplementationPreparation(plan);
+  assert.equal(report.preparationReady,true);
+  assert.equal(report.firstBatch[0].phase,null);
+  assert.match(report.preparationDigest,/^[a-f0-9]{64}$/);
 });
 
 test('preparation rejects source drift instead of returning a stale success report', async t => {

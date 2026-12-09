@@ -1,6 +1,7 @@
 import { sha256 } from '../../common/canonical.mjs';
 import { digestAmendmentJson as digestJson, stringifyAmendmentJson } from './amendment-json.mjs';
 import { assert } from '../../common/errors.mjs';
+import { rebindAmendmentReferences } from '../../common/amendment-references.mjs';
 import { assertAmendmentMembership, validateFeatureSplitScope } from './amendment-feature-splits.mjs';
 import { readAmendmentReference } from './amendment-reference.mjs';
 import { validatePlanSourceExits } from './plan-source-exits.mjs';
@@ -139,24 +140,7 @@ export const validateAmendmentGraph = (plan, sourceExitOptions) => {
   return plan;
 };
 
-export const rebindAmendmentReferences = (value, documents, reverse = false) => {
-  if (typeof value === 'string') {
-    for (const doc of documents) {
-      const from = reverse ? doc.outputPath : doc.source.path;
-      const to = reverse ? doc.source.path : doc.outputPath;
-      if (value.startsWith(`${from}#/`)) return to + value.slice(from.length);
-    }
-    return value;
-  }
-  if (Array.isArray(value)) return value.map(item => rebindAmendmentReferences(item, documents, reverse));
-  if (!value || typeof value !== 'object') return value;
-  const doc = documents.find(item => value.path === (reverse ? item.outputPath : item.source.path)
-    && value.sha256 === (reverse ? item.resultSha256 : item.source.sha256));
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
-    doc && key === 'path' ? reverse ? doc.source.path : doc.outputPath
-      : doc && key === 'sha256' ? reverse ? doc.source.sha256 : doc.resultSha256
-      : rebindAmendmentReferences(item, documents, reverse)]));
-};
+export { rebindAmendmentReferences };
 
 export const amendmentArtifactScope = (scope, patch) => {
   const generation = digestJson({ basePlanDigest: patch.basePlanDigest, changeRequestDigest: patch.changeRequestDigest, changes: patch.changes,

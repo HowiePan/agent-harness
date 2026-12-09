@@ -2,7 +2,7 @@ import { readFile, stat } from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
 import {createHash} from 'node:crypto';
 import { resolve } from 'node:path';
-import { sha256 } from '../common/canonical.mjs';
+import { digestJson, sha256 } from '../common/canonical.mjs';
 import { assertNoLinkPath } from '../common/paths.mjs';
 import { assertFeatureFileAccess } from '../common/project-file-policy.mjs';
 import { assessInputDiscovery, resolutionActionSchema, projectInputPathPermitted } from './diagnostic-input-discovery.mjs';
@@ -41,7 +41,8 @@ const inScope = (feature, path) => projectPath(path)
   && !feature.forbiddenPaths.some(root => path === root || path.startsWith(`${root}/`));
 
 /** Model recommendation defects are feedback, never evidence of lost Authority. */
-export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, evidenceStore, evidenceContext, projectFilePolicy = null, requireContractReview=false, dependencyRepairPending=false, sourceSubmissionId=null, submissions=[], planningDeliveryPrerequisites=[] }) => {
+export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, evidenceStore, evidenceContext, previousObservations = [],
+  projectFilePolicy = null, requireContractReview=false, dependencyRepairPending=false, sourceSubmissionId=null, submissions=[], planningDeliveryPrerequisites=[] }) => {
   const issues = [], observations = [], boundaries = [];
   const inputDiscoveries = [];
   const inputAdmissions = [];
@@ -120,9 +121,20 @@ export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, 
       issues.push({ code: 'OBSERVATION_INVALID', path: item.path, instruction: 'Read and hash an exact bounded, unlinked project file, or omit this non-authoritative observation.' });
       continue;
     }
+    const observation = { ...item, ...(streamed ? { size: streamed.size, storage: streamed.storage } : {}), acceptanceCredit: false };
+    const previous = previousObservations.find(row => row.path === item.path && row.sha256 === item.sha256);
+    if (previous) {
+      const { metadata } = await evidenceStore.read(previous.evidenceRef);
+      if (metadata.projectId === evidenceContext.projectId && metadata.featureId === evidenceContext.featureId
+        && metadata.sourceDigest === evidenceContext.sourceDigest && metadata.labels.includes('diagnostic-observation')
+        && metadata.sha256 === (streamed ? digestJson(streamed) : item.sha256)) {
+        observations.push({ ...observation, evidenceRef: previous.evidenceRef });
+        continue;
+      }
+    }
     const stored = await evidenceStore.put(streamed??bytes, { ...evidenceContext, mediaType: streamed?'application/json':'application/octet-stream',
       labels: ['diagnostic-observation'], observedPath: item.path, acceptanceCredit: false });
-    observations.push({ ...item,...(streamed?{size:streamed.size,storage:streamed.storage}:{}), evidenceRef: stored.ref, acceptanceCredit: false });
+    observations.push({ ...observation, evidenceRef: stored.ref });
   }
   for (const path of value.repairPaths) {
     let permitted = inScope(parent, path);

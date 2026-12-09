@@ -248,8 +248,9 @@ test('a verified prior implementation submission carries the same approved plan 
     metadata: { commandIntent: { action: 'implement', target: 'V1' }, workspace: { root: process.cwd() },
       approvedPlan: { runId: planRun.runId, planDigest: artifact.planDigest, artifactDigest: artifact.artifactDigest,
         originalSourceDigest: planRun.sourceDigest, sourceDigest: before, sourceCompatibility: { mode: 'reviewed-decision' } } },
-    features: [{ id: 'implement/V1', allowedPaths: ['scripts'] }], leases: [], dispatches: [],
-    submissions: [{ featureId: 'implement/V1', inputSourceDigest: before, outputSourceDigest: after,
+    features: [{ id: 'implement/V1', allowedPaths: ['scripts'] }], leases: [],
+    dispatches: [{ dispatchId: 'submitted', status: 'committed' }],
+    submissions: [{ featureId: 'implement/V1', dispatchId: 'submitted', inputSourceDigest: before, outputSourceDigest: after,
       changedFiles: ['scripts/check.ps1'], evidenceRefs: ['sha256:verified'], submissionDigest: 'submission-1' }],
   };
   const input = { planRun, planArtifact: artifact, priorRuns: [priorRun], currentSourceDigest: after,
@@ -284,7 +285,7 @@ test('recovery carries only a fenced abandoned Dispatch delta as unverified impl
     features: [{ id: 'implement/V1', metadata: { stage: 'implementation' }, allowedPaths: ['src'] }],
     submissions: [{ featureId: 'implement/V1', dispatchId: 'submitted', inputSourceDigest: before,
       outputSourceDigest: submitted, changedFiles: ['src/first.rs'], evidenceRefs: ['verified'], submissionDigest: 'submission-1' }],
-    dispatches: [{ dispatchId: 'abandoned', featureId: 'implement/V1', status: 'superseded',
+    dispatches: [{ dispatchId: 'submitted', status: 'committed' }, { dispatchId: 'abandoned', featureId: 'implement/V1', status: 'superseded',
       sourceDigest: submitted, sourceSnapshotRef: 'evidence:snapshot', packetDigest: 'p'.repeat(64) }],
     leases: [{ dispatchId: 'abandoned', status: 'superseded', agentId: 'agent', runtimeReceipt: {
       prompt: { promptDigest: 'q'.repeat(64) }, hostSpawnReceipt: { effectId: 'effect', contract: { id: 'native' } },
@@ -420,7 +421,8 @@ test('implementation Run uses the matching audited plan delta and rejects a late
   const progressed = await captureWorkspace(fixture.workspace);
   await fixture.harness.authorityStore.transact(projectId, 'implement-v1',
     { expectedRevision: accepted.state.revision, commandId: 'test-prior-progress', payload: {} }, state => {
-      state.submissions.push({ featureId: 'engine-implementation', inputSourceDigest: current.digest,
+      state.dispatches.push({ dispatchId: 'progress', featureId: 'engine-implementation', status: 'committed' });
+      state.submissions.push({ featureId: 'engine-implementation', dispatchId: 'progress', inputSourceDigest: current.digest,
         outputSourceDigest: progressed.digest, changedFiles: [priorFile], evidenceRefs: ['sha256:verified'],
         submissionDigest: 'verified-submission' });
       state.sourceDigest = progressed.digest;

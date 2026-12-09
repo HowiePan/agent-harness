@@ -4,6 +4,7 @@ import { isExecutionComplete } from '../kernel/intervention.mjs';
 import { coordinationRecoveryDirective } from './coordination-recovery.mjs';
 import {executionFault} from './execution-fault.mjs';
 import { inspectBlockedVerificationOutput } from './verification-output-recovery.mjs';
+import { dependencyStopFeedback } from '../kernel/inherited-dependency-repair.mjs';
 
 // These are trusted control-plane exit families, not worker failure labels.
 export const INTERRUPTION_EXIT_COVERAGE = Object.freeze({
@@ -21,10 +22,23 @@ const budgetReasons = new Set(['quality-review-limit-reached', 'visible-coordina
 export const sealInterruptionOutcome = async (context, api, plan, result, onProgress) => {
   if (result?.status !== 'attention-required' && !['idle', 'all-remaining-blocked', 'failed-budget'].includes(result?.status)) return result;
   const state = result.state;
-  const feature = state?.features.find(item => ['blocked', 'failed-budget'].includes(item.state) && item.kind !== 'execution-diagnostic');
+  const blocked = state?.features.filter(item => ['blocked', 'failed-budget'].includes(item.state)
+    && item.kind !== 'execution-diagnostic') ?? [];
+  const completed = new Set(state?.features.filter(feature => feature.state === 'completed').map(feature => feature.id));
+  const feature = blocked[0];
   const input = feature ? interruptionContext(state, feature) : { problem: { logicalRoot: plan?.logicalTaskKey ?? null,
     sourceDigest: state?.sourceDigest ?? plan?.run?.sourceDigest ?? null, contractDigest: plan?.planDigest ?? null,
     summary: result.reason ?? result.status }, facts: { identityTrusted: Boolean(state), evidenceRefs: [] }, history: interventionHistory(state ?? {}) };
+  const assessment = state?.decisions.findLast(item => item.kind === 'execution-intervention-assessment'
+    && item.featureId === feature?.id && item.sourceDigest === input.problem.sourceDigest
+    && item.sourceSubmissionId === input.problem.submissionId && item.contractDigest === input.problem.contractDigest);
+  const review = assessment && state.submissions.find(item => item.submissionId === assessment.reviewSubmissionId);
+  const reviewFeature = review && state.features.find(item => item.id === review.featureId);
+  const sourceSubmission = review && state.submissions.find(item => item.submissionId === input.problem.submissionId);
+  const contractChangeVerified = assessment?.disposition === 'blocked' && Boolean(assessment.evidenceRef) && Boolean(reviewFeature)
+    && assessment.assessment.contractReviewVerified === true && assessment.assessment.issues.length === 0
+    && assessment.assessment.boundaries.some(boundary => boundary.classification === 'contract-change')
+    && !dependencyStopFeedback(state, reviewFeature, sourceSubmission, review.result.outputs?.diagnosis?.value).length;
   const evidenceStore = context.evidenceStore ?? api.evidenceStore;
   const outputInspection = !state?.metadata?.operatorStop?.requested && input.facts.recordedPrerequisite
     ? await inspectBlockedVerificationOutput({ state, feature, evidenceStore, authorityStore: context.authorityStore,
@@ -35,12 +49,13 @@ export const sealInterruptionOutcome = async (context, api, plan, result, onProg
     mediaType: 'application/json', labels: ['verification-output-inspection'],
   });
   const decision = decideInterruption({ ...input, capabilities: [], facts: { ...input.facts,
-    evidenceRefs: [...(input.facts.evidenceRefs ?? []), ...(inspectionEvidence ? [inspectionEvidence.ref] : [])],
+    evidenceRefs: [...(input.facts.evidenceRefs ?? []), ...(inspectionEvidence ? [inspectionEvidence.ref] : []),
+      ...(contractChangeVerified ? [assessment.evidenceRef] : [])],
     userStopped: state?.metadata?.operatorStop?.requested === true,
     authorizationRequired: approvalReasons.has(result.reason) || Boolean(state?.features.every(isExecutionComplete)
       && state.profile.config.requiredDecisions?.some(id => !state.decisions.some(item => item.id === id && item.decision === 'approved'))),
+    contractChangeVerified,
     budgetExhausted: input.facts.budgetExhausted || budgetReasons.has(result.reason) } });
-  const assessment=state?.decisions.findLast(d=>d.kind==='execution-intervention-assessment'&&d.featureId===feature?.id);
   const diagnosis = { phase: 'terminal-control-review', policy: decision.policy,
     observedReason: result.reason ?? result.execution?.reason ?? result.status,
     attempted: [...input.history.map(item => ({ action: item.action, id: item.id, evidenceRefs: item.evidenceRefs })),
@@ -53,6 +68,11 @@ export const sealInterruptionOutcome = async (context, api, plan, result, onProg
     remainingCapability: assessment?.disposition==='correction-required'?'Diagnostic validation remains unresolved; business repair is not represented as attempted.':
       assessment?.disposition==='blocked'?'The current source-bound assessment retains the listed prerequisites.':'No verified next action is scheduled in the current state.',
     validationIssues:assessment?.assessment.issues??[],unresolvedBoundaries:assessment?.assessment.boundaries??[],
+    remainingBlockers: blocked.map(item => {
+      const pendingDependencies = (item.dependsOn ?? []).filter(id => !completed.has(id));
+      return { featureId: item.id, state: item.state, kind: item.blocker?.kind ?? null,
+        code: item.blocker?.code ?? null, pendingDependencies };
+    }),
     ...(outputInspection ? { outputInspection } : {}),
     preserved: { sourceDigest: state?.sourceDigest ?? null, featureId: feature?.id ?? null,
       submissionIds: state?.submissions.filter(item => item.featureId === feature?.id).map(item => item.submissionId) ?? [] },

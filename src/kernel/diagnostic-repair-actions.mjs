@@ -14,10 +14,31 @@ export const diagnosticRepairActions=(state,source,submission,result)=>{
 export const actionOwns=(feature,action)=>action.explicit
   ? action.ownerFeatureId===feature.id&&action.ownerContractDigest===featureContractDigest(feature)
   : action.paths.every(path=>feature.allowedPaths.some(root=>inside(root,path))&&!feature.forbiddenPaths.some(root=>inside(root,path)));
+
+/** Follow only edges already present in the current Run. */
+export const repairDependencyCandidates = (state, source, { transitive = false } = {}) => {
+  const byId = new Map(state.features.map(feature => [feature.id, feature]));
+  const pending = [...(source.dependsOn ?? [])];
+  const seen = new Set([source.id]);
+  const dependencies = [];
+  for (let index = 0; index < pending.length; index++) {
+    const id = pending[index];
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const feature = byId.get(id);
+    if (!feature) continue;
+    dependencies.push(feature);
+    if (transitive) pending.push(...(feature.dependsOn ?? []));
+  }
+  return dependencies;
+};
+
 export const hasProtectedRemainder = diagnosis => ['contract-change', 'unresolved'].includes(diagnosis.conclusion)
   || diagnosis.contractReview?.criteria.some(criterion => criterion.applicability === 'contract-change')
   || diagnosis.remainingWork.some(work => work.unknowns.some(question =>
-    typeof question === 'object' && ['contract-change', 'unresolved'].includes(question.classification)));
+    typeof question === 'object' && (['contract-change', 'unresolved'].includes(question.classification)
+      || question.classification === 'external-prerequisite'
+        && diagnosis.resolutionActions?.some(action => action.id === question.actionId && action.kind === 'blocked'))));
 export const remainingPrerequisites=(diagnosis,result,action)=>{
   if(action.legacyScope)return [];
   if(action.legacyPrerequisite)return (result.deliveryPrerequisites??[]).filter(p=>p.id!==action.id).map(p=>({id:p.id,summary:p.summary}));

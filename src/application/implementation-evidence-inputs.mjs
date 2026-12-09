@@ -7,6 +7,9 @@ import { readVerifiedRunRecord } from './authority-history-reader.mjs';
 import { assessInputDiscovery } from './diagnostic-input-discovery.mjs';
 import {featureContractDigest} from '../common/interruption-contract.mjs';
 import { collectAmendedDependencyRepairInputs } from './amended-dependency-repair-inputs.mjs';
+import { readVerifiedRegistrationHold } from '../kernel/verified-registration-hold.mjs';
+import { completionCarryoverDigest } from '../kernel/completion-carryover.mjs';
+import { findRetainedInheritedRepairDraft } from '../kernel/dependency-repair.mjs';
 
 /** Follow declared Authority ancestry only, one Run at a time; never scan a data root. */
 export const collectImplementationDraftInputs = async ({ state, feature, authorityStore, evidenceStore }) => {
@@ -60,6 +63,45 @@ export const collectImplementationDraftInputs = async ({ state, feature, authori
   return [...inputs.values()];
 };
 
+const collectHeldRepairObservation = async ({ state, feature, authorityStore, evidenceStore }) => {
+  const readObservation = async (prior, held) => {
+    const original = prior.features.find(item => item.id === feature.id);
+    assert(held.proof.precheckStopRef && held.toSourceDigest === state.sourceDigest
+      && original && featureContractDigest(original) === featureContractDigest(feature),
+    'IMPLEMENTATION_DRAFT_EVIDENCE_INVALID', 'A held repair observation must retain its original contract and exact current source.');
+    const checkpoint = await evidenceStore.read(held.proof.checkpointRef);
+    return { originRunId: prior.runId, evidenceRef: held.evidenceRef, sourceDigest: held.toSourceDigest,
+      originalResult: JSON.parse(checkpoint.bytes).value.result, completionCredit: false };
+  };
+  const incoming = state.events?.filter(item => item.type === 'feature.completion-carried-over') ?? [];
+  if (authorityStore && incoming.length === 1) {
+    const [link] = incoming;
+    const prior = await readVerifiedRunRecord(authorityStore, state.projectId, link.priorRunId);
+    const claim = prior.metadata.verifiedRegistrationHold;
+    if (claim?.featureId === feature.id && claim.fromSourceDigest === state.sourceDigest && claim.toSourceDigest === state.sourceDigest) {
+      const transfer = prior.metadata.completionCarryover?.plan;
+      assert(prior.status === 'superseded' && prior.metadata.supersededByRunId === state.runId
+        && transfer?.replacementRunId === state.runId && transfer.replacementPlanDigest === state.metadata.lifecyclePlanDigest
+        && transfer.sourceDigest === state.sourceDigest && transfer.carryoverDigest === link.carryoverDigest
+        && transfer.carryoverDigest === completionCarryoverDigest(transfer),
+      'IMPLEMENTATION_DRAFT_EVIDENCE_INVALID', 'An unchanged observation requires its exact sealed successor.');
+      const held = await readVerifiedRegistrationHold(prior, evidenceStore);
+      if (held.proof.precheckStopRef) return readObservation(prior, held);
+    }
+  }
+  for (const bridge of state.metadata.dependencyRepairSourceBridges ?? []) {
+    if (!bridge.paths?.length || bridge.to !== state.sourceDigest) continue;
+    const record = await evidenceStore.read(bridge.evidenceRef);
+    if (record.metadata.featureId !== feature.id) continue;
+    const prior = await readVerifiedRunRecord(authorityStore, state.projectId, record.metadata.runId);
+    const held = await readVerifiedRegistrationHold(prior, evidenceStore);
+    assert(held?.evidenceRef === bridge.evidenceRef && held.fromSourceDigest === bridge.from,
+      'IMPLEMENTATION_DRAFT_EVIDENCE_INVALID', 'A source transition must match its held registration.');
+    return readObservation(prior, held);
+  }
+  return null;
+};
+
 export const prepareImplementationEvidenceInputs = async options => {
   const { state, evidenceStore } = options;
   const values = await collectImplementationDraftInputs(options);
@@ -99,11 +141,17 @@ export const prepareImplementationEvidenceInputs = async options => {
     const review=state.submissions.find(s=>s.submissionId===repair.reviewSubmissionId);
     const source=state.submissions.find(s=>s.submissionId===repair.sourceSubmissionId);
     assert(review&&source,'DEPENDENCY_REPAIR_INPUT_MISSING','Dependency return must retain its original diagnosis and blocker.');
-    const draft = state.metadata.pendingDependencyRepairDrafts?.[repair.id];
+    const draft = state.metadata.pendingDependencyRepairDrafts?.[repair.id] ?? await findRetainedInheritedRepairDraft({
+      state, repair, owner: options.feature, snapshot: options.sourceSnapshot, authorityStore: options.authorityStore, evidenceStore,
+    });
+    const heldObservation = repair.inheritedOwner ? await collectHeldRepairObservation(options) : null;
     values.push({kind:'dependency-repair-input',version:'1.0',projectId:state.projectId,originRunId:repair.originRunId,
       evidenceRef:repair.assessmentRef,completionCredit:false,status:'unaccepted',repair,
       blocker:source.result,diagnosis:review.result.outputs.diagnosis.value,
-      ...(draft ? { draft, instructions: 'Inspect the preserved draft against the original repair and acceptance criteria. Report only new edits and request all original checks. The draft carries no completion credit.' } : {}) });
+      ...(draft ? { draft } : {}),
+      ...(heldObservation ? { heldObservation, instructions: 'Independently verify the preserved draft, reports and original invocation receipts against the exact current source and all original checks. Reuse a receipt only if the original contract permits it and the receipt still binds that check, source and outputs. Run any check lacking admissible proof. Report only new edits and submit the unchanged full contract. The draft and stopped observation carry no acceptance credit.' }
+        : draft ? { instructions: 'Inspect the preserved draft against the original repair and acceptance criteria. Report only new edits and request all original checks. The draft carries no completion credit.' }
+        : repair.inheritedOwner ? { instructions: 'Run all original checks on the repaired source. Each verification item must cite at least one fresh invocation-specific evidence reference. The historical completion is context and carries no acceptance credit.' } : {}) });
   }
   if(options.feature.metadata?.deliveryBatch&&(state.metadata?.completionCarryover||state.metadata?.attemptCarryover)){
     const original=state.submissions.findLast(s=>s.featureId===options.feature.id&&!s.supersededAt

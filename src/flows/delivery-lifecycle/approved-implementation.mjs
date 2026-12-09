@@ -2,6 +2,7 @@ import { assert } from '../../common/errors.mjs';
 import { cloneJson } from '../../common/clone-json.mjs';
 import { defineNodeTaskContract, taskFeatureProjection } from '../../common/task-contract.mjs';
 import { validateWorkGraph } from '../../kernel/work-graph.mjs';
+import { restoreInheritedRepairGraph } from '../../kernel/inherited-dependency-repair.mjs';
 import { uniqueProposalIds } from './proposal-id.mjs';
 import { digestJson } from '../../common/canonical.mjs';
 import { approvedImplementationValueSchema } from './contracts/index.mjs';
@@ -12,7 +13,7 @@ import { createDeliveryMilestoneGraph, isStagedDelivery } from './staged-deliver
 const packageId = (parent, proposal) => `${parent.id}/${proposal.id}`;
 
 /** Compile approved, project-owned proposals into serial, auditable Features. */
-export const expandApprovedImplementation = ({ features, typedPlan, projectId, approvalBinding = null }) => {
+export const expandApprovedImplementation = ({ features, typedPlan, projectId, approvalBinding = null, priorRun = null }) => {
   const parents = features.filter(feature => feature.metadata?.stage === 'implementation');
   assert(parents.length === 1, 'IMPLEMENTATION_FEATURE_REQUIRED', 'An approved standalone implementation requires one implementation Feature.');
   const parent = parents[0];
@@ -137,7 +138,8 @@ export const expandApprovedImplementation = ({ features, typedPlan, projectId, a
     dependsOn: feature.dependsOn.flatMap(id => id === parent.id
       ? (executable.some(item => item.deliveryPolicy === DELIVERY_BATCH_POLICY) ? packageFeatures.map(item => item.id) : [lastId]) : [id]).filter(Boolean),
   }));
-  return validateWorkGraph([...packageFeatures.flatMap(feature => compileDeliveryBatches(feature, {
+  const graph = validateWorkGraph([...packageFeatures.flatMap(feature => compileDeliveryBatches(feature, {
     milestoneGraph, completedProposalIds: completed, packageId: proposal => packageId(parent, proposal),
   })), ...remaining]);
+  return restoreInheritedRepairGraph(graph, priorRun);
 };

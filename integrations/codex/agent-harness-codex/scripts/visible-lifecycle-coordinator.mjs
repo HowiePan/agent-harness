@@ -9,6 +9,7 @@ import { createCodexCollaborationHostAdapter } from '../lib/codex-collaboration-
 import { assertMachineBoundQualityTransport } from '../lib/stdio-host-exchange.mjs';
 import { createHookHostExchange } from '../lib/hook-host-exchange.mjs';
 import { createCodexRolloutHostExchange } from '../lib/codex-rollout-host-exchange.mjs';
+import { createRolloutSpawnClaims } from '../lib/codex-rollout-spawn-claim.mjs';
 import { assertLocalProcessGateHost } from '../lib/local-process-gate-readiness.mjs';
 import { createHostExchangeDiagnosticWriter } from '../lib/host-exchange-diagnostics.mjs';
 import { resolveVisibleLifecycleIntentArgument } from '../lib/visible-lifecycle-intent-reference.mjs';
@@ -116,7 +117,10 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
     return;
   }
   const hostOptions = { controlRoot: intent.harness.controlRoot, dataRoot: intent.harness.dataRoot, codexSessionId: intent.codexSessionId, onRejected: createHostExchangeDiagnosticWriter({ controlRoot: intent.harness.controlRoot, dataRoot: intent.harness.dataRoot }), ...(developmentMode ? { responseTimeoutMs: 1800000 } : {}) };
-  const hostExchange = developmentMode ? createCodexRolloutHostExchange(hostOptions) : createHookHostExchange(hostOptions);
+  const hostExchange = developmentMode ? createCodexRolloutHostExchange({ ...hostOptions, spawnClaims: createRolloutSpawnClaims({
+    controlRoot: intent.harness.controlRoot, dataRoot: intent.harness.dataRoot, sessionId: intent.codexSessionId,
+    command: { commandId: intent.commandId, intentDigest: intent.intentDigest },
+  }) }) : createHookHostExchange(hostOptions);
   try {
     const host = createCodexCollaborationHostAdapter({
       exchange: hostExchange.exchange,

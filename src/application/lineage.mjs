@@ -20,6 +20,8 @@ const rejectedPlanReview = state => state.status === 'closure-blocked' && state.
   && submission.result?.status === 'completed' && submission.result.outputs?.['plan-review']?.value?.approved === false);
 
 export const runLineageResolutionDigest = resolution => digestJson(withoutKeys(resolution, ['resolutionDigest']));
+export const runLineageResolutionIdentity = resolution =>
+  digestJson(withoutKeys(resolution, ['createdAt', 'expiresAt', 'resolutionDigest']));
 export const runLineageAuthorityDigest = lineage => digestJson(withoutKeys(lineage, ['authorityDigest']));
 
 export const validateRunLineageResolution = input => {
@@ -152,7 +154,8 @@ export const resolveRunLineage = ({ plan, states, currentLineage = null, policy 
       const parent = revision && (candidates.find(candidate => candidate.runId === revision.parentRunId)
         ?? (retiredActive?.runId === revision.parentRunId ? candidateFor(retiredActive, createdAt) : null)
         ?? (retiredParent ? candidateFor(retiredParent, createdAt) : null));
-      const amendmentRetry = plan.intent.action === 'amend' && states.find(state => matchesAmendmentRetry(state, plan));
+      const amendmentRetry = plan.intent.action === 'amend' && revision?.replacesAmendment
+        && states.find(state => state.runId === revision.replacesAmendment.runId && matchesAmendmentRetry(state, plan));
       if (plan.intent.action === 'quality' && plan.intent.preset === 'release-exhaustive') {
         action = 'block';
         selectedRunId = null;
@@ -253,6 +256,23 @@ export const verifyRunLineageResolution = (input, { plan, states, currentLineage
     assert(state && state.revision === candidate.revision && state.authorityDigest === candidate.authorityDigest, 'RUN_LINEAGE_RESOLUTION_STALE', 'Run Authority changed after lineage resolution.', { runId: candidate.runId });
   }
   return resolution;
+};
+
+/** A readiness report can be fresh at startup while the verified history read
+ * takes longer than its lineage window. Re-issue the same decision from that
+ * history only when its authority, selected action, and transport still match. */
+export const resolveRunLineageForStart = (input, { readinessAcceptedAt, ...observed }) => {
+  try {
+    return verifyRunLineageResolution(input, observed);
+  } catch (error) {
+    if (error.code === 'RUN_LINEAGE_RESOLUTION_STALE') return resolveRunLineage(observed);
+    if (error.code !== 'RUN_LINEAGE_RESOLUTION_EXPIRED') throw error;
+    const previous = verifyRunLineageResolution(input, { ...observed, now: readinessAcceptedAt });
+    const current = resolveRunLineage(observed);
+    assert(runLineageResolutionIdentity(previous) === runLineageResolutionIdentity(current),
+      'EXECUTION_READINESS_AUTHORITY_CHANGED', 'Run lineage or transport changed while checking history for startup.');
+    return current;
+  }
 };
 
 export class RunLineageStore {

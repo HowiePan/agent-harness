@@ -21,13 +21,15 @@ test('verified completion prefix carries into one replacement Run and resumes at
       profileId: 'feature-delivery', features, sourceDigest, pluginSetDigest: 'c'.repeat(64),
       metadata: { commandIntent: { action: 'implement' }, lifecyclePlanDigest: 'd'.repeat(64) } },
     { commandId: 'carry-old-start' });
-    const evidence = await evidenceStore.put('verified F00 output', { projectId: fixture.projectId,
-      runId: oldRunId, epoch: 1, generation: 1, featureId: 'F00', dispatchId: 'dispatch-F00', sourceDigest });
+    const evidenceContext = { projectId: fixture.projectId, runId: oldRunId,
+      epoch: 1, generation: 1, featureId: 'F00', dispatchId: 'dispatch-F00', sourceDigest };
+    const evidence = await evidenceStore.put('verified F00 output', evidenceContext);
+    const verification = await evidenceStore.put('verified F00 check', evidenceContext);
     const submission = { submissionId: 'submission-F00', dispatchId: 'dispatch-F00', leaseId: 'lease-F00',
       featureId: 'F00', agentId: 'agent-F00', epoch: 1, generation: 1, inputSourceDigest: sourceDigest,
       outputSourceDigest: sourceDigest, changedFiles: [], result: { status: 'completed', summary: 'F00 verified',
         changedFiles: [], outputs: { progress: { schemaId: 'test-progress', value: { done: true }, evidenceRefs: [evidence.ref] } } },
-      evidenceRefs: [evidence.ref], submittedAt: '2026-10-07T00:00:00.000Z' };
+      evidenceRefs: [evidence.ref, verification.ref], submittedAt: '2026-10-07T00:00:00.000Z' };
     submission.submissionDigest = digestJson(submission);
     const advanced = await authorityStore.transact(fixture.projectId, oldRunId,
       { expectedRevision: started.state.revision, commandId: 'carry-old-complete' }, state => {
@@ -39,7 +41,7 @@ test('verified completion prefix carries into one replacement Run and resumes at
           featureId: 'F06', inputSourceDigest: sourceDigest,
           result: { status: 'blocked', summary: 'F06 performance threshold remains', failureClass: 'implementation-incomplete' },
           evidenceRefs: [] });
-        state.evidenceRefs.push(evidence.ref);
+        state.evidenceRefs.push(evidence.ref, verification.ref);
       });
     const prior = advanced.state;
     const replacementFeatures = prior.features.map(item => {
@@ -101,8 +103,13 @@ test('verified completion prefix carries into one replacement Run and resumes at
     const secondPlan = createCompletionCarryoverPlan({ prior: replacement.state, replacementFeatures,
       replacementRunId: secondRunId, replacementPlanDigest: secondPlanDigest,
       patchReceiptDigest: '1'.repeat(64), sourceDigest });
-    await verifyCompletionCarryover({ plan: secondPlan, prior: replacement.state,
-      replacementFeatures, evidenceStore, authorityStore });
+    let ancestorReads = 0;
+    await verifyCompletionCarryover({ plan: secondPlan, prior: replacement.state, replacementFeatures, evidenceStore,
+      authorityStore: { read: async (...args) => {
+        ancestorReads++;
+        return authorityStore.read(...args);
+      } } });
+    assert.equal(ancestorReads, 1);
     const secondRetired = await kernel.supersedeRun(fixture.projectId, newRunId, {
       replacementRunId: secondRunId, planDigest: secondPlanDigest, reason: 'test-second-h3-recovery',
       completionCarryover: { plan: secondPlan, replacementPlan: { planDigest: secondPlanDigest,

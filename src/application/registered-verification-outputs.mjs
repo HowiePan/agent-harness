@@ -4,13 +4,15 @@ import {
   pathWithin, validateVerificationOutputContract, verificationPathArgument, verificationPathsOverlap,
 } from '../common/verification-output-contract.mjs';
 import { deliveryDependenciesOf } from './delivery-sealed-inputs.mjs';
+import { resolveDeclaredVerificationRoutes } from './declared-verification-routes.mjs';
 
 const invalid = 'DELIVERY_OUTPUT_BINDING_INVALID';
 
 /** Project policy may supply transport for an exact check without changing its logical contract. */
-export const registeredVerificationOutputs = (state, project) => {
+export const registeredVerificationOutputs = (state, project, { onUnresolved = () => {} } = {}) => {
   let policy = project?.policy?.verificationOutputBindings;
-  if (policy === undefined) return check => check;
+  if (policy === undefined && project?.policy?.verificationOutputRoutes === undefined) return check => check;
+  if (policy === undefined) policy = { version: 'verification-output-bindings/1', checks: [] };
   const approval=state.metadata?.approvedPlan,rebase=approval?.verificationOutputBindingRebase;
   if(rebase){
     const {rebaseDigest,...body}=rebase;
@@ -31,13 +33,15 @@ export const registeredVerificationOutputs = (state, project) => {
   }
   assert(policy?.version === 'verification-output-bindings/1' && Array.isArray(policy.checks)
     && policy.checks.length <= 256, invalid, 'Invalid project verification output bindings.');
-  const rules = new Map();
+  const exactRules = new Map();
   for (const rule of policy.checks) {
-    assert(rule && /^[a-f0-9]{64}$/u.test(rule.approvedCheckDigest) && !rules.has(rule.approvedCheckDigest)
+    assert(rule && /^[a-f0-9]{64}$/u.test(rule.approvedCheckDigest) && !exactRules.has(rule.approvedCheckDigest)
       && Object.keys(rule).every(key => ['approvedCheckDigest', 'outputGeneration', 'generatedInputs', 'inputOptions'].includes(key))
       && (rule.outputGeneration || rule.generatedInputs), invalid, 'Each project binding must identify one approved check.');
-    rules.set(rule.approvedCheckDigest, rule);
+    exactRules.set(rule.approvedCheckDigest, rule);
   }
+  const { rules, unresolved } = resolveDeclaredVerificationRoutes(state, project, exactRules);
+  for (const [digest, issue] of unresolved) onUnresolved(digest, issue);
   const resolved = new Map();
   const checks = state.features.flatMap(feature => feature.metadata?.deliveryBatch?.checks ?? []);
   const digests = new Map(checks.map(check => [check, digestJson(check)]));

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { open, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { StringDecoder } from 'node:string_decoder';
@@ -131,7 +132,7 @@ const parseNativeLine = (line, request, calls) => {
     catch { fail('CODEX_ROLLOUT_CALL_ARGUMENTS_INVALID', 'Native collaboration call arguments are not JSON.'); }
     const argumentAttestation = matchesNativeArguments(args, request);
     if (!argumentAttestation) return null;
-    calls.set(item.call_id, { turnId: item.internal_chat_message_metadata_passthrough?.turn_id ?? null, offset: record.ordinal, tool: request.tool, argumentAttestation });
+    calls.set(item.call_id, { turnId: item.internal_chat_message_metadata_passthrough?.turn_id ?? null, offset: record.ordinal, tool: request.tool, argumentAttestation, calledAt: Date.parse(record.timestamp) });
     if (calls.size > 1) fail('CODEX_ROLLOUT_CALL_AMBIGUOUS', 'More than one native collaboration call matches the pending Host request.');
     return null;
   }
@@ -156,13 +157,13 @@ const parseNativeLine = (line, request, calls) => {
   return { result, callId: item.call_id, outputId: item.id, turnId: call.turnId, ordinal: record.ordinal, argumentAttestation: call.argumentAttestation, executedToolMetadata: executed === undefined ? 'absent' : 'present' };
 };
 
-export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSessionId, codexHome, stateDbPath, expectedCwd = process.cwd(), output = process.stdout, onRejected = null, responseTimeoutMs = 120000, pollMs = 250, requestReminderMs = 30000, locate = locateCodexRollout } = {}) => {
+export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSessionId, codexHome, stateDbPath, expectedCwd = process.cwd(), output = process.stdout, onRejected = null, responseTimeoutMs = 120000, pollMs = 250, requestReminderMs = 30000, locate = locateCodexRollout, now = Date.now, spawnClaims = null } = {}) => {
   if (!safeId(codexSessionId) || !Number.isSafeInteger(responseTimeoutMs) || responseTimeoutMs < 1 || !Number.isSafeInteger(pollMs) || pollMs < 1 || !Number.isSafeInteger(requestReminderMs) || requestReminderMs < 1) fail('CODEX_ROLLOUT_EXCHANGE_CONFIG_INVALID', 'Rollout Host exchange requires a session and positive timeouts.');
   const receiptRoot = assertHarnessWritePath(resolve(dataRoot, 'host-bridge', 'rollout-receipts'), 'Codex rollout Host receipts', controlRoot);
   const consumedCalls = new Set();
   let closed = false;
-  const reject = async (code, message, request, progress = {}) => {
-    closed = true;
+  const reject = async (code, message, request, progress = {}, { closeExchange = true } = {}) => {
+    if (closeExchange) closed = true;
     const details = { requestId: request.requestId, requestDigest: request.requestDigest, operation: request.operation, tool: request.tool, rawFrameDigest: sha256(''), rawFrameBytes: 0, observedFields: [], mismatchedFields: [], ...progress };
     if (typeof onRejected === 'function') {
       try { details.diagnostic = await onRejected({ code, message, request, rawLine: '', ...details }); }
@@ -177,6 +178,7 @@ export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSes
       validateRequest(request, codexSessionId);
       const host = await locate({ codexHome, codexSessionId, expectedCwd, stateDbPath });
       const handle = await open(host.path, 'r');
+      let claimOpened = false;
       try {
         let cursor = (await handle.stat()).size;
         const startCursor = cursor;
@@ -189,10 +191,22 @@ export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSes
         const calls = new Map();
         let partial = '';
         const decoder = new StringDecoder('utf8');
-        output.write(`${JSON.stringify(request)}\n`);
-        const deadline = Date.now() + responseTimeoutMs;
-        let nextReminder = Date.now() + requestReminderMs;
-        while (Date.now() < deadline) {
+        let lastPoll = now();
+        let deadline = lastPoll + responseTimeoutMs;
+        let nextReminder = lastPoll + requestReminderMs;
+        let observationRestarted = false;
+        let spawnClaimed = false;
+        const emitClaimNotice = () => output.write(`${JSON.stringify({ protocolVersion: '1.0', kind: 'codex-visible-host-spawn-claim',
+          sessionId: codexSessionId, requestId: request.requestId, requestDigest: request.requestDigest,
+          entrypoint: fileURLToPath(new URL('../scripts/local-source-host-claim.mjs', import.meta.url)), dataRoot })}\n`);
+        const requestLine = `${JSON.stringify(request)}\n`;
+        if (spawnClaims && request.tool === 'collaboration.spawn_agent') {
+          await spawnClaims.open(request, deadline);
+          claimOpened = true;
+          emitClaimNotice();
+        }
+        output.write(requestLine);
+        while (true) {
           if (closed) fail('CODEX_ROLLOUT_EXCHANGE_CLOSED', 'Rollout Host exchange was closed.');
           const current = await locate({ codexHome, codexSessionId, expectedCwd, stateDbPath });
           if (!samePath(current.path, host.path)) await reject('CODEX_ROLLOUT_PATH_CHANGED', 'Codex changed the active rollout during a pending Host request.', request);
@@ -212,6 +226,12 @@ export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSes
               if (!line) continue;
               const native = parseNativeLine(line, request, calls);
               if (!native) continue;
+              if (claimOpened) {
+                const claim = await spawnClaims.close(request);
+                const { calledAt } = calls.get(native.callId);
+                if (claim.claimedAt === null || !(calledAt >= claim.claimedAt && calledAt < claim.expiresAt))
+                  await reject('CODEX_ROLLOUT_SPAWN_WITHOUT_LIVE_CLAIM', 'Native spawn fell outside its exact claimed window.', request);
+              }
               if (consumedCalls.has(native.callId)) await reject('CODEX_ROLLOUT_CALL_REPLAYED', 'Native Codex call ID was already consumed.', request);
               consumedCalls.add(native.callId);
               const receipt = { protocolVersion: '1.0', kind: 'codex-rollout-host-receipt', sessionId: codexSessionId, requestId: request.requestId, requestDigest: request.requestDigest, argumentsDigest: digestJson(request.arguments), argumentAttestation: native.argumentAttestation, executedToolMetadata: native.executedToolMetadata, tool: request.tool, callId: native.callId, outputId: native.outputId, turnId: native.turnId, ordinal: native.ordinal, resultDigest: digestJson(native.result), rolloutPathDigest: sha256(host.path), codexVersion: host.cliVersion, observedAt: new Date().toISOString() };
@@ -219,11 +239,38 @@ export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSes
               return structuredClone(createHostResponseEnvelope(request, native.result).result);
             }
           }
-          if (Date.now() >= nextReminder) { output.write(`${JSON.stringify(request)}\n`); reminders += 1; nextReminder = Date.now() + requestReminderMs; }
+          const polledAt = now();
+          if (polledAt >= deadline) {
+            if (observationRestarted || !claimOpened && polledAt - lastPoll < responseTimeoutMs) break;
+            // Preserve the original cursor and request. An unclaimed spawn
+            // gets one more chance to be claimed. A claimed spawn gets only
+            // observation time, with no new dispatch prompt.
+            observationRestarted = true;
+            deadline = polledAt + Math.min(responseTimeoutMs, 2 * requestReminderMs);
+            if (claimOpened && calls.size === 0) {
+              const claim = await spawnClaims.extend(request, deadline);
+              spawnClaimed = claim.claimedAt !== null;
+              if (!spawnClaimed) {
+                emitClaimNotice();
+                nextReminder = polledAt;
+              }
+            }
+          }
+          if (!spawnClaimed && calls.size === 0 && polledAt >= nextReminder) {
+            output.write(requestLine);
+            reminders += 1;
+            nextReminder = polledAt + requestReminderMs;
+          }
+          lastPoll = polledAt;
           await delay(pollMs);
         }
-        await reject('CODEX_ROLLOUT_RESPONSE_TIMEOUT', 'No bound native Codex result appeared in the current session rollout before timeout.', request, { observedRolloutBytes: cursor - startCursor, matchingNativeCalls: calls.size, reminders });
-      } finally { await handle.close(); }
+        // An unanswered read can start over at a fresh rollout cursor.
+        const canRetryObservation = request.operation === 'inspect' && request.tool === 'collaboration.list_agents' && calls.size === 0;
+        await reject('CODEX_ROLLOUT_RESPONSE_TIMEOUT', 'No bound native Codex result appeared in the current session rollout before timeout.', request, { observedRolloutBytes: cursor - startCursor, matchingNativeCalls: calls.size, reminders }, { closeExchange: !canRetryObservation });
+      } finally {
+        try { if (claimOpened) await spawnClaims.close(request); }
+        finally { await handle.close(); }
+      }
     },
     close() { closed = true; },
   });

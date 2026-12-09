@@ -29,7 +29,7 @@ export const assertDevelopmentReplacementScope = ({ retired, plan, project, plan
   const typedPlan = approved?.projectId === retired.projectId ? approved.typedPlan : null;
   if (typedPlan) fail(plan.run.features.filter(feature => feature.metadata?.stage === 'implementation').length === 1);
   const candidate = typedPlan ? expandApprovedImplementation({ features: plan.run.features,
-    typedPlan, projectId: retired.projectId, approvalBinding: approved }) : plan.run.features;
+    typedPlan, projectId: retired.projectId, approvalBinding: approved, priorRun: retired }) : plan.run.features;
   const expected = structuredClone(retired.features);
   // No completed evidence is transferred here. A Descriptor repair may add
   // only paths already proposed by the approved project-owned plan. Completed

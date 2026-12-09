@@ -8,6 +8,7 @@ import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
 import { readInterruptedWorkspaceDraft } from './interrupted-workspace-recovery.mjs';
 import { readVerifiedRegistrationHold } from '../kernel/verified-registration-hold.mjs';
 import { completionCarryoverDigest, implementationGraphDigest } from '../kernel/completion-carryover.mjs';
+import { restoreInheritedRepairGraph } from '../kernel/inherited-dependency-repair.mjs';
 import {readConfigurationSourceBridge} from './development-configuration-rebase.mjs';
 import { readVerificationOutputSourceRecovery } from './verification-output-source-recovery.mjs';
 
@@ -72,12 +73,26 @@ export const assessAutomaticPlanSourceCompatibility = ({ planRun, assessment, im
   };
 };
 
+// Historical interventions and attempts can carry a Submission without its
+// Dispatch. Only this Run's committed Dispatches advance its source chain.
 const localSourceSubmissions = run => {
-  const inherited = new Set(run.metadata?.attemptCarryover?.submissionIds ?? []);
-  const carried=(run.events??[]).some(event=>event.type==='feature.completion-carried-over');
-  return (run.submissions ?? []).filter(item => !item.supersededAt
-    && (!carried&&!inherited.has(item.submissionId)
-      || run.dispatches?.some(dispatch => dispatch.dispatchId === item.dispatchId&&dispatch.status==='committed')));
+  const committed = new Set((run.dispatches ?? []).filter(dispatch => dispatch.status === 'committed')
+    .map(dispatch => dispatch.dispatchId));
+  return (run.submissions ?? []).filter(item => !item.supersededAt && committed.has(item.dispatchId));
+};
+
+const matchesCarriedGraph = (parent, current, link, graphDigest) => {
+  if (graphDigest === implementationGraphDigest(current.features)) return true;
+  const parentIds = new Set(parent.features.map(item => item.id));
+  const additions = (current.metadata.dependencyRepairs ?? []).filter(item =>
+    item.inheritedOwner && !parentIds.has(item.ownerFeatureId));
+  if (!additions.length || !additions.every(repair => repair.originRunId === current.runId
+    && current.events.some(event => event.type === 'execution.dependency-repair-requested'
+      && event.sequence > link.sequence && event.repairId === repair.id && event.ownerFeatureId === repair.ownerFeatureId
+      && event.sourceFeatureId === repair.sourceFeatureId && event.reviewSubmissionId === repair.reviewSubmissionId))) return false;
+  const projected = restoreInheritedRepairGraph(parent.features,
+    { ...current, metadata: { dependencyRepairs: additions } });
+  return implementationGraphDigest(projected) === implementationGraphDigest(current.features);
 };
 
 // A replacement keeps the original approval start. Reconstruct its source
@@ -109,7 +124,7 @@ const sourceSubmissionLineage = (run, priorRuns, sameRoot) => {
       || claim.carryoverDigest !== completionCarryoverDigest(claim)
       || !parent.features?.some(item => item.metadata?.stage === 'implementation')
       || claim.implementationGraphDigest !== implementationGraphDigest(parent.features)
-      || claim.implementationGraphDigest !== implementationGraphDigest(current.features)) return null;
+      || !matchesCarriedGraph(parent, current, link, claim.implementationGraphDigest)) return null;
     current = parent;
   }
   return lineage.flatMap(origin => localSourceSubmissions(origin).map(item => ({ item, origin })));
@@ -124,6 +139,12 @@ export const assessVerifiedImplementationContinuation = ({ planRun, planArtifact
   const sameRoot = value => typeof value === 'string' && (process.platform === 'win32'
     ? resolve(value).toLowerCase() === resolve(workspaceRoot).toLowerCase()
     : resolve(value) === resolve(workspaceRoot));
+  const recoveryTargets = new Map();
+  for (const { fromSourceDigest: from, toSourceDigest: to } of verifiedSourceRecoveries) {
+    if (from === to) continue; // A zero-edit hold retires transport without advancing source.
+    if (!recoveryTargets.has(from)) recoveryTargets.set(from, new Set());
+    recoveryTargets.get(from).add(to);
+  }
   for (const run of priorRuns ?? []) {
     const binding = run.metadata?.approvedPlan;
     if (run.projectId !== planRun.projectId || run.metadata?.commandIntent?.action !== 'implement'
@@ -138,13 +159,18 @@ export const assessVerifiedImplementationContinuation = ({ planRun, planArtifact
     const submitted = sourceSubmissionLineage(run, priorRuns, sameRoot);
     if (!submitted?.length || !submitted.some(({ item }) => item.changedFiles?.length)) continue;
     let digest = binding.sourceDigest;
-    const bridge = () => {
-      const matches = verifiedSourceRecoveries.filter(item => item.fromSourceDigest === digest);
-      if (matches.length === 1) digest = matches[0].toSourceDigest;
+    const bridge = expected => {
+      const seen = new Set();
+      while (digest !== expected && !seen.has(digest)) {
+        seen.add(digest);
+        const targets = recoveryTargets.get(digest);
+        if (targets?.size !== 1) break;
+        [digest] = targets;
+      }
     };
     let valid = true;
     for (const { item, origin } of submitted) {
-      if (item.inputSourceDigest !== digest) bridge();
+      if (item.inputSourceDigest !== digest) bridge(item.inputSourceDigest);
       const feature = origin.features?.find(candidate => candidate.id === item.featureId);
       const paths = item.changedFiles ?? [];
       if (item.inputSourceDigest !== digest || !item.outputSourceDigest || !item.submissionDigest
@@ -155,7 +181,7 @@ export const assessVerifiedImplementationContinuation = ({ planRun, planArtifact
           && currentPaths.some(scope => containsPath(scope, path)))) { valid = false; break; }
       digest = item.outputSourceDigest;
     }
-    if (digest !== currentSourceDigest) bridge();
+    if (digest !== currentSourceDigest) bridge(currentSourceDigest);
     if (valid && digest === currentSourceDigest && digest !== binding.sourceDigest) return {
       mode: 'verified-prior-implementation', priorRunId: run.runId,
       fromSourceDigest: binding.sourceDigest, toSourceDigest: currentSourceDigest,

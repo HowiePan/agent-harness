@@ -34,6 +34,19 @@ test('diagnostic feedback has an independent consecutive streak and no six-actio
  assert.equal(decideInterruption(input).action,'diagnose');
  assert.equal(decideInterruption({...input,facts:{...input.facts,diagnosticCorrectionVerified:true,correctionRepeated:true}}).category,'no-progress');
 });
+test('only a strict reduction of verified missing dependency owners interrupts the correction streak', () => {
+ const owner = { id: 'owner' };
+ const review = ids => ({ kind: 'execution-intervention-assessment', featureId: owner.id, disposition: 'correction-required',
+   assessment: { issues: [{ code: 'DEPENDENCY_STOP_REVIEW_REQUIRED', owners: ids.map(id => ({
+     ownerFeatureId: id, ownerDigest: `contract-${id}`, ownerSubmissionId: `submission-${id}`,
+   })) }] } });
+ for (const [prior, latest, expected] of [
+   [['a', 'b'], ['b'], 1], [['b'], ['b'], 2], [['a'], ['b'], 2], [['b'], ['a', 'b'], 2],
+ ]) {
+   const state = { decisions: [review(prior), review(latest)] };
+   assert.equal(correctionStreak(state, owner, state.decisions.at(-1).assessment), expected);
+ }
+});
 test('coordination counts repeated failed outcomes, not successful recoveries or unrelated errors',()=>{
  const facts={commandActive:true,authorityVerified:true,sourceVerified:true,progressDigest:'same',outcome:'current'};
  const history=Array.from({length:20},(_,i)=>({strategy:'read',progressDigest:'same',outcome:String(i),status:'failed'}));

@@ -28,11 +28,21 @@ export const taskFailureStreak = (state,feature,strategy=null) => {
 // cannot spend another task's allowance; identical feedback cannot loop forever.
 export const correctionStreak = (state,parent,assessment) => {
   const signature=a=>digestJson(sorted((a?.issues??[]).map(({code,path})=>({code:code??null,path:path??null}))));
+  const missingOwners = a => new Set((a?.issues ?? [])
+    .filter(issue => issue.code === 'DEPENDENCY_STOP_REVIEW_REQUIRED')
+    .flatMap(issue => (issue.owners ?? []).map(({ ownerFeatureId, ownerDigest, ownerSubmissionId }) =>
+      digestJson([ownerFeatureId, ownerDigest, ownerSubmissionId]))));
   const wanted=signature(assessment);let count=0;
+  let recent = missingOwners(assessment);
   for(const d of [...state.decisions].reverse()){
     if(d.kind!=='execution-intervention-assessment'||d.featureId!==parent.id)continue;
     if(d.disposition!=='correction-required'||signature(d.assessment)!==wanted)break;
+    const previous = missingOwners(d.assessment);
+    // A strict reduction in Host-verified missing owners is progress. Substituting
+    // a different set of the same size, adding owners or rewording feedback is not.
+    if (recent.size < previous.size && [...recent].every(owner => previous.has(owner))) break;
     count++;
+    recent = previous;
   }
   return count;
 };

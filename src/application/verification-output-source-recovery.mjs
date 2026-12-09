@@ -8,10 +8,15 @@ import { pathWithin } from '../common/verification-output-contract.mjs';
 import { projectInputPathPermitted } from './diagnostic-input-discovery.mjs';
 import { registeredVerificationOutputs } from './registered-verification-outputs.mjs';
 import { inspectHistoricalSealRetries } from './verification-output-recovery.mjs';
+import { assessDiagnosis } from './interruption-diagnosis.mjs';
+import { inspectDependencyRepair, reserveDependencyRepair } from '../kernel/dependency-repair.mjs';
+import { submissionAttempt } from '../kernel/attempt-budget.mjs';
+import { readVerifiedRunRecord } from './authority-history-reader.mjs';
 
 const kind = 'verification-output-source-recovery';
 const readerKind = 'verification-reader-source-recovery';
 const historicalReaderKind = 'historical-seal-reader-source-recovery';
+export const outputBindingRecoveryPrefix = 'development-output-binding-recovery:';
 const invalid = 'VERIFICATION_OUTPUT_SOURCE_RECOVERY_INVALID';
 const require = (condition, message) => assert(condition, invalid, message);
 const fileHash = (snapshot, path) => snapshot.files.find(file => file.path === path)?.sha256;
@@ -77,12 +82,21 @@ function resolveRecoveredCheck({ state, project, check, bindings }) {
   return registeredVerificationOutputs({ ...state, metadata: { ...state.metadata, approvedPlan } }, project)(check);
 }
 
-export async function prepareVerificationOutputSourceRecovery({ state, project, receipt, request, evidenceStore, authorityStore, lineageStore }) {
+export async function prepareVerificationOutputSourceRecovery({ state, project, receipt, patchPlan, configurationBinding,
+  request, evidenceStore, authorityStore, lineageStore }) {
+  const level = receipt?.level ?? patchPlan?.level;
+  const patch = receipt ?? patchPlan;
+  const configurationOnly = !patch && configurationBinding?.artifactDigest === state.artifactDigest
+    && configurationBinding?.projectId === state.projectId && configurationBinding.workspaceRoot === state.metadata.workspace.root
+    && request?.kind === kind && request.files?.length === 1 && request.files[0].path === 'harness.json';
+  const patchCoversRun = (receipt && ['H2', 'H3'].includes(level) || level === 'H4' && request?.kind === kind
+      && (receipt ? receipt.migrationRunId === state.runId : patchPlan.activeRuns.length === 1))
+    && (patch?.affectedRuns ?? patch?.activeRuns)?.some(row => row.runId === state.runId
+      && row.authorityDigest === state.authorityDigest && row.sourceDigest === state.sourceDigest);
   require([kind, readerKind, historicalReaderKind].includes(request?.kind) && request.version === '1.0' && request.expectedRevision === state.revision
     && request.authorityDigest === state.authorityDigest && request.sourceDigest === state.sourceDigest
-    && ['H2', 'H3'].includes(receipt.level) && receipt.affectedRuns?.some(row => row.runId === state.runId
-      && row.authorityDigest === state.authorityDigest && row.sourceDigest === state.sourceDigest),
-  'A matching idle Run revision and patch receipt are required.');
+    && (configurationOnly || patchCoversRun),
+  'Recovery requires the matching idle Run and either its patch receipt or an exact configuration-only binding.');
   require(state.status === 'ready' && state.metadata.commandIntent.action === 'implement'
     && !state.metadata.operatorStop?.requested && !state.metadata.verificationOutputSourceRecovery
     && !state.leases.some(row => row.status === 'active')
@@ -97,7 +111,7 @@ export async function prepareVerificationOutputSourceRecovery({ state, project, 
   require(feature?.state === 'blocked' && check && !check.outputGeneration && check.cacheable === false
     && feature.dependsOn.every(id => state.features.some(row => row.id === id && row.state === 'completed'))
     && submission?.result.status === 'blocked' && submission.submissionDigest === digestJson(withoutKeys(submission, ['submissionDigest']))
-    && assessment?.disposition === 'blocked' && assessment.assessment.issues.length === 0
+    && assessment
     && assessment.assessment.boundaries.some(row => row.classification === 'contract-change' || row.classification === 'external-prerequisite'),
   'The original verification check and its assessed blocker must still be present.');
   const diagnosis = await evidenceStore.read(request.assessmentRef);
@@ -125,6 +139,8 @@ export async function prepareVerificationOutputSourceRecovery({ state, project, 
   const configPath = assertNoLinkPath(root, resolve(root, 'harness.json'), 'verification output binding configuration');
   const afterConfig = await readFile(configPath, 'utf8');
   const files = request.files;
+  if (configurationOnly) require(sha256(afterConfig) === configurationBinding.configDigest,
+    'Configuration changed after its binding was verified.');
   const bindings = verifyDelta({ state, before, after, files, beforeConfig: request.beforeConfig, afterConfig, check, feature,
     repairMode: readerRepair ? readerKind : undefined });
   require((readerRepair || digestJson(bindings.verificationOutputBindings) === digestJson(project.policy.verificationOutputBindings))
@@ -133,12 +149,48 @@ export async function prepareVerificationOutputSourceRecovery({ state, project, 
   const effective = resolveRecoveredCheck({ state, project, check, bindings });
   require(readerRepair || (effective.outputGeneration && check.outputs.every(path => pathWithin(path, effective.outputGeneration.root))),
     'The trusted Project Descriptor must resolve the original fixed outputs.');
-  return { kind, version: '1.0', projectId: state.projectId, runId: state.runId, authorityDigest: state.authorityDigest,
-    priorRevision: state.revision, patchReceiptDigest: receipt.receiptDigest, featureId: feature.id,
+  const blocked = assessment.disposition === 'blocked' && assessment.assessment.issues.length === 0;
+  if (configurationOnly) require(blocked, 'Configuration-only recovery requires an independently verified blocker.');
+  const dependencyReturn = blocked ? null : await prepareOutputDependencyReturn({ state, feature, assessment, submission,
+    evidenceStore, before, files, level, readerRepair });
+  const proof = { kind, version: '1.0', projectId: state.projectId, runId: state.runId, authorityDigest: state.authorityDigest,
+    priorRevision: state.revision, patchReceiptDigest: receipt?.receiptDigest ?? null, featureId: feature.id,
     checkDigest: request.checkDigest, effectiveCheckDigest: digestJson(effective), assessmentRef: request.assessmentRef,
     sourceSnapshotRef: dispatch.sourceSnapshotRef, fromSourceDigest: state.sourceDigest, toSourceDigest: after.digest,
     files, snapshot: after, beforeConfig: request.beforeConfig, afterConfig, acceptanceCredit: false,
-    ...(readerRepair ? { repairMode: request.kind } : {}), ...(historicalSeal ? { historicalSeal } : {}) };
+    ...(readerRepair ? { repairMode: request.kind } : {}), ...(historicalSeal ? { historicalSeal } : {}),
+    ...(dependencyReturn ? { dependencyReturn } : {}), ...(configurationOnly ? { configurationBinding } : {}) };
+  return configurationOnly ? { ...proof, configurationReceiptDigest: digestJson(proof) } : proof;
+}
+
+async function prepareOutputDependencyReturn({ state, feature, assessment, submission, evidenceStore, before, files, level, readerRepair }) {
+  require(!readerRepair && level === 'H4' && files.length === 1 && files[0].path === 'harness.json'
+    && assessment.disposition === 'correction-required' && assessment.assessment.issues.length === 1
+    && assessment.assessment.issues[0].code === 'CONTRACT_APPLICABILITY_REVIEW_REQUIRED',
+  'Only a verified blocked diagnosis or a newly admissible dependency return can prepare output recovery.');
+  const review = state.submissions.find(item => item.submissionId === assessment.reviewSubmissionId);
+  const candidate = inspectDependencyRepair(state, review?.featureId);
+  require(candidate?.protectedRemainder && candidate.reviewSubmissionId === assessment.reviewSubmissionId
+    && candidate.sourceFeatureId === feature.id && candidate.sourceSubmissionId === submission.submissionId,
+  'A corrected diagnosis must yield the verified pending dependency return.');
+  const context = { projectId: state.projectId, runId: state.runId, featureId: review.featureId,
+    epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest };
+  const assessed = await assessDiagnosis({ value: review.result.outputs.diagnosis.value, parent: feature,
+    snapshot: before, workspaceRoot: before.root, evidenceStore, evidenceContext: context,
+    projectFilePolicy: state.metadata.projectFilePolicy, requireContractReview: true, dependencyRepairPending: true,
+    sourceSubmissionId: submission.submissionId, submissions: state.submissions });
+  require(assessed.disposition === 'blocked' && assessed.contractReviewVerified && !assessed.issues.length,
+    'Pending dependency return must pass the full independent assessment.');
+  assessed.dependencyRepairActionId = candidate.actionId;
+  const entry = await evidenceStore.put({ ...assessed, reviewSubmissionId: review.submissionId,
+    reviewSubmissionDigest: review.submissionDigest, sourceSubmissionId: submission.submissionId,
+    sourceDigest: state.sourceDigest, contractDigest: candidate.sourceContractDigest },
+  { ...context, mediaType: 'application/json', labels: ['interruption-assessment'] });
+  const decision = { id: `intervention-dependency-assessed/${review.submissionId}`, actor: 'harness', decision: 'verified',
+    kind: 'execution-intervention-assessment', featureId: feature.id, reviewSubmissionId: review.submissionId,
+    sourceSubmissionId: submission.submissionId, sourceDigest: state.sourceDigest, contractDigest: candidate.sourceContractDigest,
+    disposition: 'blocked', assessment: assessed, evidenceRef: entry.ref, evidenceRefs: [entry.ref, ...review.evidenceRefs] };
+  return { candidate, decision };
 }
 
 function assertHistoricalReaderRepair(state, check, assessment, files, seal) {
@@ -172,13 +224,30 @@ function assertReaderRepair(state, feature, assessment, files) {
 }
 
 export async function recordVerificationOutputSourceRecovery({ proof, state, authorityStore, evidenceStore, commandId }) {
+  require(proof.patchReceiptDigest || validConfigurationReceipt(proof, state),
+    'Recording requires an applied development patch receipt or a verified configuration receipt.');
   const evidence = await evidenceStore.put(proof, { mediaType: 'application/json', labels: [kind], projectId: state.projectId,
     runId: state.runId, epoch: state.epoch, generation: state.generation, featureId: proof.featureId,
     sourceDigest: proof.fromSourceDigest, artifactDigest: state.artifactDigest, policyDigest: state.policyDigest });
   const claim = { kind, evidenceRef: evidence.ref, fromSourceDigest: proof.fromSourceDigest, toSourceDigest: proof.toSourceDigest,
-    patchReceiptDigest: proof.patchReceiptDigest, authorityDigest: proof.authorityDigest, acceptanceCredit: false };
-  return (await authorityStore.transact(state.projectId, state.runId, { expectedRevision: state.revision, commandId, payload: claim }, current => {
+    patchReceiptDigest: proof.patchReceiptDigest, authorityDigest: proof.authorityDigest, acceptanceCredit: false,
+    ...(proof.configurationReceiptDigest ? { configurationReceiptDigest: proof.configurationReceiptDigest } : {}) };
+  return (await authorityStore.transact(state.projectId, state.runId, { expectedRevision: state.revision, commandId, payload: claim }, async current => {
     require(current.authorityDigest === proof.authorityDigest, 'Authority changed before recording source maintenance.');
+    if (proof.dependencyReturn) {
+      const { candidate, decision } = proof.dependencyReturn;
+      require(!current.decisions.some(item => item.id === decision.id), 'Dependency assessment is already registered.');
+      const recordedAt = new Date().toISOString();
+      current.decisions.push({ ...decision, recordedAt, digest: digestJson(decision) });
+      current.evidenceRefs.push(decision.evidenceRef);
+      current.events.push({ sequence: current.events.length + 1, type: 'decision.recorded',
+        epoch: state.epoch, generation: state.generation, at: recordedAt, id: decision.id, decision: decision.decision });
+      const repair = await reserveDependencyRepair(current, { reviewFeatureId: candidate.reviewFeatureId, candidate }, evidenceStore,
+        () => recordedAt, authorityStore);
+      current.events.push({ sequence: current.events.length + 1, type: 'execution.dependency-repair-requested',
+        epoch: state.epoch, generation: state.generation, at: repair.reservedAt, repairId: repair.id,
+        sourceFeatureId: repair.sourceFeatureId, ownerFeatureId: repair.ownerFeatureId, reviewSubmissionId: repair.reviewSubmissionId });
+    }
     current.sourceDigest = proof.toSourceDigest;
     current.metadata.verificationOutputSourceRecovery = claim;
     current.evidenceRefs.push(evidence.ref);
@@ -188,6 +257,15 @@ export async function recordVerificationOutputSourceRecovery({ proof, state, aut
   })).state;
 }
 
+const validConfigurationReceipt = (proof, state) => {
+  const binding = proof.configurationBinding;
+  return proof.patchReceiptDigest === null && !proof.repairMode && !proof.dependencyReturn
+    && proof.files.length === 1 && proof.files[0].path === 'harness.json'
+    && binding?.artifactDigest === state.artifactDigest && binding.projectId === state.projectId
+    && binding.workspaceRoot === state.metadata.workspace.root && binding.configDigest === sha256(proof.afterConfig)
+    && proof.configurationReceiptDigest === digestJson(withoutKeys(proof, ['configurationReceiptDigest']));
+};
+
 export async function readVerificationOutputSourceRecovery(state, evidenceStore) {
   const claim = state.metadata.verificationOutputSourceRecovery;
   if (!claim) return null;
@@ -195,8 +273,9 @@ export async function readVerificationOutputSourceRecovery(state, evidenceStore)
   const evidence = await evidenceStore.read(claim.evidenceRef);
   const proof = JSON.parse(evidence.bytes);
   require(event && proof.kind === kind && proof.version === '1.0'
-    && ['kind', 'fromSourceDigest', 'toSourceDigest', 'patchReceiptDigest', 'authorityDigest', 'acceptanceCredit']
+    && ['kind', 'fromSourceDigest', 'toSourceDigest', 'patchReceiptDigest', 'authorityDigest', 'acceptanceCredit', 'configurationReceiptDigest']
       .every(key => proof[key] === claim[key] && event[key] === claim[key]) && claim.acceptanceCredit === false
+    && (proof.configurationReceiptDigest ? validConfigurationReceipt(proof, state) : !proof.configurationBinding && proof.patchReceiptDigest)
     && proof.projectId === state.projectId && proof.runId === state.runId && evidence.metadata.projectId === state.projectId
     && evidence.metadata.runId === state.runId && evidence.metadata.sourceDigest === proof.fromSourceDigest
     && evidence.metadata.epoch === event.epoch && evidence.metadata.generation === event.generation
@@ -212,6 +291,14 @@ export async function readVerificationOutputSourceRecovery(state, evidenceStore)
   const feature = state.features.find(row => row.id === proof.featureId);
   const check = feature?.metadata?.deliveryBatch?.checks.find(row => digestJson(row) === proof.checkDigest);
   require(check, 'The approved verification check is missing from its original Run.');
+  if (proof.dependencyReturn) {
+    const { candidate, decision } = proof.dependencyReturn;
+    const repair = state.metadata.dependencyRepairs.find(row => row.id === candidate.id);
+    require(repair && Object.entries(candidate).every(([key, value]) => digestJson(repair[key]) === digestJson(value))
+      && repair.assessmentRef === decision.evidenceRef && state.decisions.some(row => row.id === decision.id
+        && digestJson(withoutKeys(row, ['digest', 'recordedAt'])) === digestJson(decision)),
+    'Recovery requires the exact reserved dependency return and its verified assessment.');
+  }
   if (proof.repairMode === readerKind) {
     const assessment = state.decisions.find(row => row.evidenceRef === proof.assessmentRef);
     require(assessment, 'The original reader diagnosis is missing.');
@@ -224,4 +311,38 @@ export async function readVerificationOutputSourceRecovery(state, evidenceStore)
   verifyDelta({ state, before, after: proof.snapshot, files: proof.files, beforeConfig: proof.beforeConfig,
     afterConfig: proof.afterConfig, feature, check, repairMode: proof.repairMode });
   return claim;
+}
+
+/** Reopen only the exact inherited frontier repaired by this replacement's source receipt. */
+export async function inspectRecoveredOutputBindingRetry({ state, project, authorityStore, evidenceStore }) {
+  const carryover = state.metadata.completionCarryover;
+  if (!carryover?.priorRunId || state.metadata.operatorStop?.requested || state.metadata.commandIntent?.action !== 'implement'
+    || state.leases.some(row => row.status === 'active')
+    || state.dispatches.some(row => ['requested', 'assigned', 'bound'].includes(row.status))) return null;
+  const prior = await readVerifiedRunRecord(authorityStore, state.projectId, carryover.priorRunId);
+  if (!prior.metadata.verificationOutputSourceRecovery || prior.status !== 'superseded'
+    || prior.authorityDigest !== carryover.priorAuthorityDigest || prior.metadata.supersededByRunId !== state.runId
+    || prior.metadata.completionCarryover?.plan?.carryoverDigest !== carryover.carryoverDigest
+    || prior.metadata.supersedePlanDigest !== state.metadata.lifecyclePlanDigest
+    || prior.sourceDigest !== state.sourceDigest) return null;
+  const claim = await readVerificationOutputSourceRecovery(prior, evidenceStore);
+  const { bytes } = await evidenceStore.read(claim.evidenceRef);
+  const proof = JSON.parse(bytes);
+  if (proof.repairMode || proof.dependencyReturn || claim.toSourceDigest !== state.sourceDigest) return null;
+  const feature = state.features.find(row => row.id === proof.featureId);
+  const original = prior.features.find(row => row.id === proof.featureId);
+  const submission = prior.submissions.findLast(row => row.featureId === proof.featureId && !row.supersededAt);
+  const assessment = prior.decisions.find(row => row.evidenceRef === proof.assessmentRef);
+  if (feature?.state !== 'blocked' || original?.state !== 'blocked' || !feature.submissionId
+    || original.submissionId !== feature.submissionId || feature.submissionId !== submission?.submissionId
+    || submission.result.status !== 'blocked' || assessment?.sourceSubmissionId !== submission.submissionId
+    || state.events.some(event => event.type === 'feature.reopened' && event.featureId === feature.id
+      && event.reason?.includes(claim.evidenceRef))
+    || !feature.dependsOn.every(id => state.features.some(row => row.id === id && row.state === 'completed'))) return null;
+  const attempt = submissionAttempt(state, feature, submission);
+  if (!attempt || attempt.exhausted) return null;
+  const check = feature.metadata.deliveryBatch?.checks.find(row => digestJson(row) === proof.checkDigest);
+  const effective = check && registeredVerificationOutputs(state, project)(check);
+  if (!effective?.outputGeneration || digestJson(effective) !== proof.effectiveCheckDigest) return null;
+  return { featureId: feature.id, reason: `verification-output-binding-recovered: ${claim.evidenceRef}. Rerun the original ${check.id} check with the verified output generation.` };
 }

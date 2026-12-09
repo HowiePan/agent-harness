@@ -5,6 +5,7 @@ import test from 'node:test';
 import { digestJson } from '../src/common/canonical.mjs';
 import { logicalVerificationFailure } from '../src/application/delivery-output-bindings.mjs';
 import { registeredVerificationOutputs } from '../src/application/registered-verification-outputs.mjs';
+import { inspectVerificationOutputReadiness } from '../src/application/verification-output-readiness.mjs';
 import { recordResultContinuously } from '../src/application/record-result-continuously.mjs';
 import { validateAmendmentGraph } from '../src/flows/delivery-lifecycle/plan-amendment.mjs';
 import { compile, completion, proposal } from './delivery-batch-support.mjs';
@@ -62,6 +63,7 @@ const fixture = async (t, directory = outputGeneration.directory, registered = f
   const typed = plan();
   typed.proposedFeatures[0].deliveryBatches[0].checks[0].outputGeneration.directory = directory;
   const policyChecks = new Map();
+  const routes = [];
   if (registered) for (const item of typed.proposedFeatures) {
     for (const batch of item.deliveryBatches) for (const check of batch.checks) {
       const rule = {};
@@ -69,6 +71,10 @@ const fixture = async (t, directory = outputGeneration.directory, registered = f
         if (!check[key]) continue;
         rule[key] = check[key];
         delete check[key];
+      }
+      if (registered === 'routes') {
+        if (rule.outputGeneration) routes.push({ command: check.command, outputGeneration: rule.outputGeneration });
+        continue;
       }
       if (rule.generatedInputs) {
         check.inputs = ['verify.mjs', outputGeneration.root];
@@ -83,7 +89,8 @@ const fixture = async (t, directory = outputGeneration.directory, registered = f
     projectFilePolicy: { version: 'project-files/1', mode: 'project-owned', roots: ['src', 'verify.mjs'],
       artifactRoots: ['target'], protectedPaths: ['.git'] },
     qualityVerificationOutputs: ['target'],
-    ...(registered ? { verificationOutputBindings: { version: 'verification-output-bindings/1', checks: [...policyChecks.values()] } } : {}),
+    ...(registered === true ? { verificationOutputBindings: { version: 'verification-output-bindings/1', checks: [...policyChecks.values()] } } : {}),
+    ...(registered === 'routes' ? { verificationOutputRoutes: { version: 'verification-output-routes/1', routes } } : {}),
   } });
   t.after(f.cleanup);
   await mkdir(resolve(f.workspace, 'target/fixed'), { recursive: true });
@@ -177,6 +184,38 @@ test('project registration supplies transport for unchanged approved checks and 
   assert(downstream.approvedCheck.inputs.includes(outputGeneration.root));
   assert(downstream.check.inputs.includes(original.generatedOutput.generation));
   assert(!downstream.check.inputs.includes(outputGeneration.root));
+  assert.equal(await readFile(resolve(f.workspace, proofPath), 'utf8'), 'historical proof');
+});
+
+test('declared route previews and runs the original check in two fresh generations', async t => {
+  const f = await fixture(t, outputGeneration.directory, 'routes');
+  const { authority } = await f.harness.status(f.projectId, 'run');
+  const project = await f.harness.projectRegistry.get(f.projectId);
+  const preview = options => inspectVerificationOutputReadiness({ state: authority, project: options,
+    workspaceRoot: f.workspace });
+  const bound = await preview(project);
+  assert.equal(bound.generatedChecks, 1);
+  assert.equal(bound.observations.length, 0);
+  assert.deepEqual(await readdir(resolve(f.workspace, 'target')), ['fixed']);
+
+  const unbound = structuredClone(project);
+  unbound.policy.verificationOutputRoutes.routes[0].command.push('--different');
+  const fixed = await preview(unbound);
+  assert.equal(fixed.generatedChecks, 0);
+  const collision = fixed.observations.find(issue => issue.code === 'DELIVERY_FIXED_PROOF_OUTPUT_OCCUPIED');
+  assert.equal(collision.root, outputGeneration.root);
+  assert(collision.consumers.length > 0);
+
+  const [original] = await f.receipts(await f.advance());
+  assert.equal(original.status, 'passed', original.executorReceipt.payload.stderr);
+  const [fresh, convergence] = await f.receipts(await f.advance());
+  assert.equal(fresh.status, 'passed', fresh.executorReceipt.payload.stderr);
+  assert.equal(convergence.status, 'passed', convergence.executorReceipt.payload.stderr);
+  const [downstream] = await f.receipts(await f.advance());
+  assert.equal(original.approvedCheck.outputGeneration, undefined);
+  assert.notEqual(original.generatedOutput.generation, fresh.generatedOutput.generation);
+  assert.equal(convergence.verifiedSealedFiles[0].evidenceRef, fresh.evidenceRef);
+  assert.equal(downstream.verifiedSealedFiles[0].evidenceRef, original.evidenceRef);
   assert.equal(await readFile(resolve(f.workspace, proofPath), 'utf8'), 'historical proof');
 });
 

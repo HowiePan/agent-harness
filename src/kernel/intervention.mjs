@@ -5,10 +5,12 @@ import { submissionAttempt } from './attempt-budget.mjs';
 import { validateWorkGraph } from './work-graph.mjs';
 import { INTERRUPTION_POLICY, MAX_INTERVENTIONS_PER_ROOT, featureContractDigest, interventionAllowance } from '../common/interruption-contract.mjs';
 import { continuousPolicy, executionProblemId, executionBudgetBlocked, problemHistory, problemCycle } from '../common/continuous-execution.mjs';
-import {inspectDependencyRepair,readAbandonedRepairDraft,readDependencyRepairCarryoverHistory,readHeldRepairDraft} from './dependency-repair.mjs';
+import {dependencyRepairSourceBridges,inspectDependencyRepair,readAbandonedRepairDraft,readArchivedRepairCompletion,readDependencyRepairCarryoverHistory,readHeldRepairDraft} from './dependency-repair.mjs';
+import { compatibilityReviewCode, needsCompatibilityClarification } from './dependency-repair.mjs';
 import {hasMixedPrerequisiteDiagnosis} from './diagnostic-repair-actions.mjs';
 import {correctionStreak} from '../common/task-repetition.mjs';
 import { isDiagnosticFormatFailure, readCommittedAgentResult, readDiagnosticResultRejection } from './diagnostic-result-rejection.mjs';
+import { inheritedRepairClarification, dependencyStopFeedback } from './inherited-dependency-repair.mjs';
 
 export const INTERVENTION_LIMIT = MAX_INTERVENTIONS_PER_ROOT;
 export const isIntervention = feature => feature?.kind === 'execution-diagnostic';
@@ -51,8 +53,47 @@ const amendmentReplacesDependencyRepair = ({ state, prior, source, owner, repair
     });
 };
 
-export const carryInterventions = async ({ state, prior, roots, evidenceStore, authorityStore = null, amendmentAttemptCarryover = false }) => {
+const settledRepairCompletion = ({ state, prior, source, owner, repair }) => {
+  if (repair.status !== 'completed' || !['superseded', 'failed', 'incomplete'].includes(prior.status)
+    || featureContractDigest(source) !== repair.sourceContractDigest) return null;
+  const approval = state.metadata.approvedPlan;
+  const features = new Map(state.features.map(feature => [feature.id, feature]));
+  const originals = new Map(prior.features.map(feature => [feature.id, feature]));
+  const revalidation = repair.revalidation ?? [];
+  const participants = [[source.id, repair.sourceContractDigest], [owner.id, repair.ownerContractDigest],
+    ...revalidation.map(item => [item.featureId, item.contractDigest])];
+  let replaced = false;
+  for (const [id, digest] of participants) {
+    const current = features.get(id), original = originals.get(id);
+    if (!current || !original || current.logicalRoot !== original.logicalRoot
+      || featureContractDigest(original) !== digest) return null;
+    if (featureContractDigest(current) === digest) continue;
+    const proposal = current.metadata?.deliveryOwnerProposal?.id ?? current.metadata?.approvedProposal?.id;
+    const progressOwner = current.metadata?.amendmentProgressBaselineOwner;
+    if (current.state !== 'pending' || current.submissionId
+      || !approval.typedPlan?.amendment?.affectedFeatureIds?.includes(proposal)
+      || approval.amendmentBaseline?.progress?.[progressOwner]?.runId !== prior.runId) return null;
+    replaced = true;
+  }
+  if (!replaced) return null;
+
+  const oldSource = originals.get(source.id);
+  const completedSubmission = (id, featureId) => prior.submissions.find(item => item.submissionId === id
+    && item.featureId === featureId && item.result.status === 'completed' && item.evidenceRefs?.length);
+  if (oldSource.state !== 'completed' || oldSource.submissionId === repair.sourceSubmissionId
+    || !revalidation.every(item => completedSubmission(item.verifiedSubmissionId, item.featureId))) return null;
+  const completion = completedSubmission(oldSource.submissionId, source.id);
+  return completion && !completion.supersededAt ? completion : null;
+};
+
+export const carryInterventions = async ({ state, prior, roots, evidenceStore, authorityStore = null,
+  completionEvidenceAuthorityStore = authorityStore, amendmentAttemptCarryover = false }) => {
   const restoredFrontiers = new Map();
+  const bridges = await dependencyRepairSourceBridges(prior,evidenceStore);
+  if (bridges.length && !amendmentAttemptCarryover) {
+    state.metadata.dependencyRepairSourceBridges = structuredClone(bridges);
+    state.evidenceRefs = [...new Set([...state.evidenceRefs, ...bridges.map(bridge => bridge.evidenceRef)])];
+  }
   // Recovery accounting belongs to the original goal, not an error label or Run ID.
   for(const d of prior.decisions.filter(d=>d.kind==='execution-action-recovery')){
     const proof=await evidenceStore.read(d.evidenceRef),body=JSON.parse(proof.bytes.toString('utf8'));
@@ -94,10 +135,12 @@ export const carryInterventions = async ({ state, prior, roots, evidenceStore, a
       'INTERVENTION_CARRYOVER_INVALID', 'Transferred diagnostic requires an unchanged read-only Submission.');
       for (const ref of result.evidenceRefs) {
         if (ref === rejected?.evidenceRef) continue;
-        const evidence = await evidenceStore.read(ref);
-        assert(evidence.metadata.projectId === prior.projectId && evidence.metadata.runId === prior.runId
-          && evidence.metadata.featureId === feature.id && evidence.metadata.dispatchId === result.dispatchId
-          && evidence.metadata.sourceDigest === result.inputSourceDigest,
+        const { metadata } = await evidenceStore.read(ref);
+        const originVerified = metadata.runId === prior.runId || await readCommittedAgentResult({
+          state: prior, submission: result, evidenceRef: ref, evidenceStore, authorityStore: completionEvidenceAuthorityStore,
+        });
+        assert(originVerified && metadata.projectId === prior.projectId && metadata.featureId === feature.id
+          && metadata.dispatchId === result.dispatchId && metadata.sourceDigest === result.inputSourceDigest,
         'INTERVENTION_CARRYOVER_EVIDENCE', 'Diagnostic transfer must verify the original evidence binding.');
       }
       state.evidenceRefs = [...new Set([...state.evidenceRefs, ...result.evidenceRefs])];
@@ -107,18 +150,27 @@ export const carryInterventions = async ({ state, prior, roots, evidenceStore, a
     assert(['pending', 'completed', 'blocked', 'failed-budget'].includes(feature.state),
       'INTERVENTION_CARRYOVER_ACTIVE', 'Active diagnostic transport cannot transfer.');
     state.features.push(structuredClone(feature));
-    const formatAssessment = rejected && prior.decisions.find(item => item.kind === 'execution-intervention-assessment'
-      && item.reviewSubmissionId === result.submissionId && item.assessment?.rejectionEvidenceRef === rejected.evidenceRef);
-    if (formatAssessment) {
-      const { bytes, metadata } = await evidenceStore.read(formatAssessment.evidenceRef);
-      const record = { ...formatAssessment.assessment, reviewSubmissionId: result.submissionId,
+    const correctionAssessment = result && prior.decisions.findLast(item => item.kind === 'execution-intervention-assessment'
+      && item.decision === 'verified' && item.disposition === 'correction-required'
+      && item.reviewSubmissionId === result.submissionId && item.featureId === parent.id
+      && item.sourceSubmissionId === binding.sourceSubmissionId && item.contractDigest === binding.contractDigest
+      && item.sourceDigest === state.sourceDigest && (rejected
+        ? item.assessment?.rejectionEvidenceRef === rejected.evidenceRef
+        : item.assessment?.issues.some(issue => ['DEPENDENCY_STOP_REVIEW_REQUIRED', 'MATERIAL_CONTRACT_CHANGE_REVIEW_REQUIRED',
+          'DEPENDENCY_REPAIR_BASIS_REQUIRED', compatibilityReviewCode].includes(issue.code))));
+    if (correctionAssessment) {
+      const { bytes, metadata } = await evidenceStore.read(correctionAssessment.evidenceRef);
+      const record = { ...correctionAssessment.assessment, reviewSubmissionId: result.submissionId,
         reviewSubmissionDigest: result.submissionDigest, sourceSubmissionId: binding.sourceSubmissionId,
         sourceDigest: state.sourceDigest, contractDigest: binding.contractDigest };
       assert(metadata.projectId === state.projectId && metadata.featureId === feature.id
         && metadata.sourceDigest === state.sourceDigest && digestJson(JSON.parse(bytes.toString('utf8'))) === digestJson(record),
       'INTERVENTION_CARRYOVER_EVIDENCE', 'Transferred validation feedback must match its original assessment evidence.');
-      if (!state.decisions.some(item => item.id === formatAssessment.id)) state.decisions.push(structuredClone(formatAssessment));
-      state.evidenceRefs = [...new Set([...state.evidenceRefs, formatAssessment.evidenceRef])];
+      const existing = state.decisions.find(item => item.id === correctionAssessment.id);
+      assert(!existing || digestJson(existing) === digestJson(correctionAssessment),
+        'INTERVENTION_CARRYOVER_CONFLICT', 'Transferred diagnostic feedback cannot change across Runs.');
+      if (!existing) state.decisions.push(structuredClone(correctionAssessment));
+      state.evidenceRefs = [...new Set([...state.evidenceRefs, correctionAssessment.evidenceRef])];
     }
     const mixed=continuousPolicy(prior)&&prior.metadata.projectFilePolicy?.mode==='project-owned'&&hasMixedPrerequisiteDiagnosis(result?.result)
       &&prior.decisions.some(d=>d.kind==='execution-intervention-assessment'&&d.reviewSubmissionId===result.submissionId
@@ -126,7 +178,12 @@ export const carryInterventions = async ({ state, prior, roots, evidenceStore, a
         &&(d.disposition==='blocked'&&!d.assessment.issues.length||d.disposition==='correction-required'
           &&d.assessment.issues.some(i=>i.code==='STRUCTURED_RESOLUTION_ACTIONS_REQUIRED')));
     const rejectedFrontier = rejected && originalParent.state === 'blocked' && originalParent.submissionId === binding.sourceSubmissionId;
-    if (originalParent.state==='blocked'&&(inspectDependencyRepair(prior,feature.id)||mixed||rejectedFrontier)) {
+    const blockedSubmission = prior.submissions.findLast(item => item.featureId === parent.id && !item.supersededAt);
+    const clarifyInherited = inheritedRepairClarification(prior, feature, blockedSubmission, diagnosis);
+    const reviewBeforeStop = dependencyStopFeedback(prior, feature, blockedSubmission, diagnosis).length > 0;
+    const clarifyCompatibility = needsCompatibilityClarification(prior, feature, originalParent, diagnosis);
+    if (originalParent.state==='blocked'&&(inspectDependencyRepair(prior,feature.id)||mixed||rejectedFrontier
+      ||clarifyInherited||reviewBeforeStop||clarifyCompatibility||correctionAssessment?.assessment.issues.some(issue => issue.code === compatibilityReviewCode))) {
       const original = prior.submissions.findLast(item => item.featureId === parent.id && !item.supersededAt);
       assert(original?.submissionId === binding.sourceSubmissionId && ['blocked','failed'].includes(original.result.status)
         && (!rejectedFrontier || original.outputSourceDigest === state.sourceDigest) && original.evidenceRefs.length > 0,
@@ -157,9 +214,19 @@ export const carryInterventions = async ({ state, prior, roots, evidenceStore, a
   for(const repair of prior.metadata?.dependencyRepairs??[]){
     const source=state.features.find(f=>f.id===repair.sourceFeatureId),owner=state.features.find(f=>f.id===repair.ownerFeatureId);
     if(!source||!owner||!roots.has(source.logicalRoot))continue;
-    // A human-approved replacement consumer can run its new checks. The old
-    // repair still explains the original attempt, but carries no execution credit.
-    const auditOnly = amendmentAttemptCarryover && amendmentReplacesDependencyRepair({ state, prior, source, owner, repair });
+    // Keep settled repairs as audit evidence when approved contracts replace
+    // their owner or revalidation work, even if the consumer itself is unchanged.
+    const replacesConsumer = amendmentAttemptCarryover && amendmentReplacesDependencyRepair({ state, prior, source, owner, repair });
+    const settledConsumer = amendmentAttemptCarryover && !replacesConsumer
+      ? settledRepairCompletion({ state, prior, source, owner, repair }) : null;
+    if (settledConsumer) {
+      const receipts = await Promise.all(settledConsumer.evidenceRefs.map(evidenceRef =>
+        readCommittedAgentResult({ state: prior, submission: settledConsumer, evidenceRef, evidenceStore,
+          authorityStore: completionEvidenceAuthorityStore })));
+      assert(receipts.some(Boolean), 'DEPENDENCY_REPAIR_CARRYOVER_INVALID',
+        'Settled repair requires the consumer’s original committed completion evidence.');
+    }
+    const auditOnly = replacesConsumer || Boolean(settledConsumer);
     assert(auditOnly || featureContractDigest(source)===repair.sourceContractDigest&&featureContractDigest(owner)===repair.ownerContractDigest,
       'DEPENDENCY_REPAIR_CARRYOVER_INVALID','Dependency repair cannot transfer to changed contracts.');
     const existing=state.metadata.dependencyRepairs?.find(r=>r.id===repair.id);
@@ -168,14 +235,34 @@ export const carryInterventions = async ({ state, prior, roots, evidenceStore, a
     const submissionIds = new Set([repair.sourceSubmissionId, repair.reviewSubmissionId, repair.ownerSubmissionId,
       ...(repair.revalidation ?? []).flatMap(item => [item.submissionId, ...(item.verifiedSubmissionId ? [item.verifiedSubmissionId] : [])])]);
     const implementationHistory=authorityStore&&!auditOnly
-      ?await readDependencyRepairCarryoverHistory(prior,repair,authorityStore,evidenceStore):[];
-    const implementationById=new Map(implementationHistory.map(item=>[item.submissionId,item]));
+      ?await readDependencyRepairCarryoverHistory(prior,repair,authorityStore,evidenceStore,{
+        onBridges: recovered => {
+          const known=state.metadata.dependencyRepairSourceBridges??[];
+          state.metadata.dependencyRepairSourceBridges=structuredClone([...new Map([...known,...recovered]
+            .map(bridge=>[bridge.evidenceRef,bridge])).values()]);
+          state.evidenceRefs=[...new Set([...state.evidenceRefs,...recovered.map(bridge=>bridge.evidenceRef)])];
+        },
+      }):null;
+    const implementationById=new Map(implementationHistory
+      ? [...implementationHistory.chain,...implementationHistory.anchors].map(item=>[item.submissionId,item]) : []);
     for(const id of implementationById.keys())submissionIds.add(id);
     if (auditOnly && repair.status==='completed') submissionIds.add(repair.repairSubmissionId);
+    if (settledConsumer) submissionIds.add(settledConsumer.submissionId);
     for(const id of submissionIds){
       const implementation=implementationById.get(id);
-      const s=prior.submissions.find(s=>s.submissionId===id)??implementation;
-      assert(s?.submissionDigest===digestJson(Object.fromEntries(Object.entries(s).filter(([k])=>k!=='submissionDigest'))),
+      let s=prior.submissions.find(s=>s.submissionId===id)??implementation;
+      if (!s && auditOnly && id === repair.repairSubmissionId && completionEvidenceAuthorityStore) {
+        const archived = await readArchivedRepairCompletion(prior, repair, completionEvidenceAuthorityStore);
+        s = archived?.submission;
+        assert(s?.featureId === repair.ownerFeatureId && s.result.status === 'completed' && s.evidenceRefs?.length,
+          'DEPENDENCY_REPAIR_CARRYOVER_INVALID', 'Archived repair requires its exact owner completion.');
+        const receipts = await Promise.all(s.evidenceRefs.map(evidenceRef => readCommittedAgentResult({
+          state: archived.state, submission: s, evidenceRef, evidenceStore, authorityStore: completionEvidenceAuthorityStore,
+        })));
+        assert(receipts.some(Boolean), 'DEPENDENCY_REPAIR_CARRYOVER_INVALID',
+          'Archived repair requires its original committed completion evidence.');
+      }
+      assert(s && s.submissionDigest===digestJson(Object.fromEntries(Object.entries(s).filter(([k])=>k!=='submissionDigest'))),
         'DEPENDENCY_REPAIR_CARRYOVER_INVALID','Repair requires its unchanged Submission lineage.');
       const existingSubmission=state.submissions.find(x=>x.submissionId===id);
       assert(!implementation||s.submissionDigest===implementation.submissionDigest
@@ -196,7 +283,10 @@ export const carryInterventions = async ({ state, prior, roots, evidenceStore, a
     state.metadata.dependencyRepairs=[...(state.metadata.dependencyRepairs??[]),structuredClone(repair)];
     if(repair.status==='pending')for(const current of [source,owner]){
       const old=prior.features.find(f=>f.id===current.id);
-      const abandoned = old.state === 'dispatched' && current.id === owner.id
+      const draftDispatch = prior.dispatches.find(item => item.dispatchId === prior.metadata.interruptedWorkspaceDraft?.dispatchId);
+      const abandoned = current.id === owner.id && (old.state === 'dispatched'
+        || old.state === 'pending' && draftDispatch?.featureId === owner.id
+          && prior.metadata.interruptedWorkspaceDraft.toSourceDigest === prior.sourceDigest)
         ? await readAbandonedRepairDraft({ state, prior, repair, owner, evidenceStore }) : null;
       assert(abandoned || !['running','dispatched'].includes(old.state),'DEPENDENCY_REPAIR_CARRYOVER_INVALID','Active repair cannot transfer.');
       for(const key of ['state','submissionId','blocker','reopenedAt','reopenReason'])if(old[key]!==undefined)current[key]=structuredClone(old[key]);
@@ -221,8 +311,22 @@ export const carryInterventions = async ({ state, prior, roots, evidenceStore, a
     }
     for(const item of repair.revalidation??[]){
       const current=state.features.find(f=>f.id===item.featureId),old=prior.features.find(f=>f.id===item.featureId);
-      assert(current&&featureContractDigest(current)===item.contractDigest,'DEPENDENCY_REPAIR_CARRYOVER_INVALID','Revalidation requires its unchanged dependent contract.');
-      if(!item.verifiedSubmissionId)for(const key of ['state','submissionId','blocker','reopenedAt','reopenReason'])if(old[key]!==undefined)current[key]=structuredClone(old[key]);
+      assert(current&&old&&featureContractDigest(current)===item.contractDigest,'DEPENDENCY_REPAIR_CARRYOVER_INVALID','Revalidation requires its unchanged dependent contract.');
+      if (item.verifiedSubmissionId) continue;
+      if (['running', 'dispatched'].includes(old.state)) {
+        // The sealed successor inherits the obligation and its history, never the retired transport state.
+        const carryover = state.metadata.completionCarryover;
+        assert(current.state === 'pending' && prior.status === 'superseded'
+          && carryover?.priorRunId === prior.runId && carryover.priorAuthorityDigest === prior.authorityDigest
+          && carryover.carryoverDigest === prior.metadata.completionCarryover?.plan?.carryoverDigest
+          && prior.metadata.supersededByRunId === state.runId
+          && !prior.dispatches.some(dispatch => dispatch.featureId === old.id && ['requested', 'assigned'].includes(dispatch.status))
+          && !prior.leases.some(lease => lease.featureId === old.id && ['requested', 'active'].includes(lease.status)),
+        'DEPENDENCY_REPAIR_CARRYOVER_INVALID', 'An interrupted revalidation requires its sealed successor and retired transport.');
+        if (old.reopenReason !== undefined) current.reopenReason = old.reopenReason;
+        continue;
+      }
+      for(const key of ['state','submissionId','blocker','reopenedAt','reopenReason'])if(old[key]!==undefined)current[key]=structuredClone(old[key]);
     }
   }
   // Dependency repair carry-over may append older consumer submissions.

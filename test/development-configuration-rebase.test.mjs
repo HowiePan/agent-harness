@@ -7,7 +7,7 @@ import {captureWorkspace} from '../src/common/workspace-snapshot.mjs';
 import {applyConfiguredFileBoundary} from '../src/common/configured-file-boundary.mjs';
 import {inspectPendingConfigurationRebase,readConfigurationSourceBridge} from '../src/application/development-configuration-rebase.mjs';
 import { digestJson, sha256 } from '../src/common/canonical.mjs';
-import { prepareVerificationOutputSourceRecovery, readVerificationOutputSourceRecovery,
+import { inspectRecoveredOutputBindingRetry, prepareVerificationOutputSourceRecovery, readVerificationOutputSourceRecovery,
   recordVerificationOutputSourceRecovery } from '../src/application/verification-output-source-recovery.mjs';
 import { captureAmendmentBaselines, verifyAmendmentBaselines } from '../src/application/plan-amendment-baseline.mjs';
 test('configuration-only rebase preserves scope and rejects source or authority expansion',async t=>{
@@ -36,9 +36,9 @@ test('configuration-only rebase preserves scope and rejects source or authority 
  await assert.rejects(inspectPendingConfigurationRebase(input),{code:'CONFIGURATION_REBASE_INVALID'});
 });
 
-for (const append of [false, true]) test(append
-  ? 'verification output recovery appends exactly one generation to an already approved transport table'
-  : 'verification output recovery seals only the exact idle Run adapter and configuration delta', async t => {
+for (const mode of ['initial', 'append', 'configuration-only']) test(`verification output recovery validates the exact ${mode} delta`, async t => {
+  const append = mode !== 'initial';
+  const configurationOnly = mode === 'configuration-only';
   const f = await makeFixture();
   t.after(f.cleanup);
   const configPath = resolve(f.workspace, 'harness.json');
@@ -61,10 +61,10 @@ for (const append of [false, true]) test(append
   const identity = { projectId: f.projectId, runId: 'run', epoch: 1, generation: 1, sourceDigest: before.digest };
   const original = await evidenceStore.put(before, { ...identity, labels: ['workspace-snapshot'] });
   const diagnostic = await evidenceStore.put({}, { ...identity, labels: ['interruption-assessment'] });
-  const state = { ...identity, status: 'ready', authorityDigest: 'pinned', revision: 1, leases: [], evidenceRefs: [], events: [],
+  const state = { ...identity, status: 'ready', authorityDigest: 'pinned', artifactDigest: 'a'.repeat(64), revision: 1, leases: [], evidenceRefs: [], events: [],
     metadata: { workspace: { root: f.workspace }, commandIntent: { action: 'implement' }, projectFilePolicy },
     dispatches: [{ status: 'committed', epoch: 1, generation: 1, sourceDigest: before.digest, sourceSnapshotRef: original.ref }],
-    features: [{ id: 'compile', state: 'blocked', dependsOn: [], allowedPaths: ['verify.mjs'], forbiddenPaths: [],
+    features: [{ id: 'compile', logicalRoot: 'compile', state: 'blocked', submissionId: 'submission', dependsOn: [], allowedPaths: ['verify.mjs'], forbiddenPaths: [],
       metadata: { deliveryBatch: { checks: [check] } } }],
     decisions: [{ kind: 'execution-intervention-assessment', evidenceRef: diagnostic.ref, sourceDigest: before.digest,
       featureId: 'compile', sourceSubmissionId: 'submission', disposition: 'blocked',
@@ -87,7 +87,10 @@ for (const append of [false, true]) test(append
       { path: 'harness.json', beforeSha256: sha256(beforeConfig), afterSha256: sha256(afterConfig) },
       ...(append ? [] : [{ path: 'verify.mjs', beforeSha256: sha256('old'), afterSha256: sha256('new') }]),
     ] };
-  const context = { state, project, receipt: { level: 'H3', receiptDigest: 'patch', affectedRuns: [identityWithDigest(state)] }, request, evidenceStore };
+  const authorization = configurationOnly ? { configurationBinding: { projectId: state.projectId,
+    artifactDigest: state.artifactDigest, workspaceRoot: f.workspace, configDigest: sha256(afterConfig) } }
+    : { receipt: { level: 'H3', receiptDigest: 'patch', affectedRuns: [identityWithDigest(state)] } };
+  const context = { state, project, ...authorization, request, evidenceStore };
   const proof = await prepareVerificationOutputSourceRecovery(context);
   assert.equal(proof.acceptanceCredit, false);
   const advanced = await recordVerificationOutputSourceRecovery({ proof, state, evidenceStore, commandId: 'maintain',
@@ -98,11 +101,43 @@ for (const append of [false, true]) test(append
       return { state: next };
     } } });
   const bridge = await readVerificationOutputSourceRecovery(advanced, evidenceStore);
+  if (configurationOnly) {
+    assert.equal(proof.patchReceiptDigest, null);
+    assert.match(bridge.configurationReceiptDigest, /^[a-f0-9]{64}$/u);
+    await assert.rejects(prepareVerificationOutputSourceRecovery({ ...context, configurationBinding: undefined }),
+      { code: 'VERIFICATION_OUTPUT_SOURCE_RECOVERY_INVALID' });
+    await assert.rejects(prepareVerificationOutputSourceRecovery({ ...context,
+      configurationBinding: { ...context.configurationBinding, artifactDigest: 'b'.repeat(64) } }),
+    { code: 'VERIFICATION_OUTPUT_SOURCE_RECOVERY_INVALID' });
+  }
   assert.equal(bridge.fromSourceDigest, before.digest);
   assert.equal(bridge.toSourceDigest, (await captureWorkspace(f.workspace)).digest);
   assert.deepEqual(advanced.features, state.features);
   assert.deepEqual(advanced.submissions, state.submissions);
   const rejected = { code: 'VERIFICATION_OUTPUT_SOURCE_RECOVERY_INVALID' };
+  const prior = structuredClone(advanced);
+  prior.status = 'superseded';
+  Object.assign(prior.metadata, { supersededByRunId: 'replacement', supersedePlanDigest: 'replacement-plan',
+    completionCarryover: { plan: { carryoverDigest: 'carryover' } } });
+  const replacement = structuredClone(advanced);
+  Object.assign(replacement, { runId: 'replacement', dispatches: [], events: [], attempts: { 'compile:blocked': { exhausted: false } } });
+  Object.assign(replacement.metadata, { lifecyclePlanDigest: 'replacement-plan', completionCarryover: {
+    priorRunId: prior.runId, priorAuthorityDigest: prior.authorityDigest, carryoverDigest: 'carryover' } });
+  if (append) {
+    const { rebaseDigest: _old, ...rebase } = replacement.metadata.approvedPlan.verificationOutputBindingRebase;
+    rebase.registeredBindingsDigest = digestJson(verificationOutputBindings);
+    replacement.metadata.approvedPlan.verificationOutputBindingRebase = { ...rebase, rebaseDigest: digestJson(rebase) };
+  }
+  const retryInput = { state: replacement, project, evidenceStore, authorityStore: { read: async () => prior } };
+  const retry = await inspectRecoveredOutputBindingRetry(retryInput);
+  assert.equal(retry.featureId, 'compile');
+  assert.equal(replacement.features[0].state, 'blocked');
+  assert.equal(await inspectRecoveredOutputBindingRetry({ ...retryInput, state: { ...replacement,
+    events: [{ type: 'feature.reopened', ...retry }] } }), null);
+  assert.equal(await inspectRecoveredOutputBindingRetry({ ...retryInput, state: { ...replacement,
+    attempts: { 'compile:blocked': { exhausted: true } } } }), null);
+  assert.equal(await inspectRecoveredOutputBindingRetry({ ...retryInput, state: { ...replacement,
+    sourceDigest: 'changed' } }), null);
   if (append) {
     assert.deepEqual(advanced.metadata.approvedPlan, state.metadata.approvedPlan);
     for (const mutate of [

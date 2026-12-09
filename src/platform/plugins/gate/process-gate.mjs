@@ -1,14 +1,30 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { digestJson, sha256 } from '../../../common/canonical.mjs';
 import { assert } from '../../../common/errors.mjs';
 import { assertInside } from '../../../common/paths.mjs';
 import { harnessControlRoot } from '../../../common/write-boundary.mjs';
 import { envelope } from '../contracts.mjs';
 import { createManagedOutputSession, DEFAULT_PROCESS_OUTPUTS, prepareSandboxLaunch, replaceOutputTokens } from '../execution/managed-output.mjs';
-import { runResourceBounded } from '../execution/resource-guard.mjs';
-import { resourceClassLimits } from '../execution/resource-policy.mjs';
+import { hasResourceHeadroom, runResourceBounded } from '../execution/resource-guard.mjs';
+import { gateFallbackLimits, gateResourceLimits } from '../execution/resource-policy.mjs';
+
+// These are admission failures before a child starts. Wait within this Gate,
+// without taking over an existing supervisor slot or retrying a failed child.
+export const retryGateResourceAdmission = async (launch, onProgress, pause = delay) => {
+  const intervalMs = 5000;
+  const maxWaits = 6;
+  for (let waits = 0; ; waits++) {
+    try { return await launch(); }
+    catch (error) {
+      if (!['RESOURCE_HOST_HEADROOM_LOW', 'RESOURCE_SLOT_BUSY'].includes(error.code) || waits === maxWaits) throw error;
+      onProgress?.({ phase: 'process-resource-wait', code: error.code, waitedMs: waits * intervalMs, limitMs: maxWaits * intervalMs });
+      await pause(intervalMs);
+    }
+  }
+};
 
 const run = ({ executable, args, cwd, env, timeoutMs, onSpawn, onProgress = null, resourceRoot, executionPolicy }) => new Promise(resolveRun => {
   // Windows cannot launch npm-style .cmd shims through spawn without a shell.
@@ -21,8 +37,19 @@ const run = ({ executable, args, cwd, env, timeoutMs, onSpawn, onProgress = null
     const launch = windowsCommand
       ? { executable: process.env.ComSpec, args: ['/d', '/s', '/c', `"${[executable, ...args].map(value => /\s/.test(value) || !value ? `"${value}"` : value).join(' ')}"`], cwd, environment: env }
       : { executable, args, cwd, environment: env };
-    resolveRun(runResourceBounded({ launch, resourceRoot,
-      limits: executionPolicy ? {...resourceClassLimits(executionPolicy,'test'),timeoutMs} : { memoryBytes: 2 * 1024 ** 3, timeoutMs, maxProcesses: 16 }, onSpawn, onProgress }).then(result => {
+    const primary = gateResourceLimits(executionPolicy, timeoutMs);
+    const fallback = gateFallbackLimits(executionPolicy, primary);
+    const runGuarded = limits => runResourceBounded({ launch, resourceRoot, limits, onSpawn, onProgress });
+    const launchGate = async () => {
+      try { return await runGuarded(primary); }
+      catch (error) {
+        if (error.code !== 'RESOURCE_HOST_HEADROOM_LOW' || !fallback || !hasResourceHeadroom(fallback.memoryBytes)) throw error;
+        onProgress?.({ phase: 'process-resource-fallback', code: error.code, memoryBytes: fallback.memoryBytes,
+          configuredMemoryBytes: primary.memoryBytes });
+        return runGuarded(fallback);
+      }
+    };
+    resolveRun((executionPolicy ? retryGateResourceAdmission(launchGate, onProgress) : launchGate()).then(result => {
       if (result.environmentError?.code === 'PROCESS_RESOURCE_TIMEOUT') {
         result.environmentError = { code: 'GATE_PROCESS_TIMEOUT', message: `Gate process exceeded its ${timeoutMs} ms timeout.`, timeoutMs };
         onProgress?.({ phase: 'process-timeout', ...result.environmentError });

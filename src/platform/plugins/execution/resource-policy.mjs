@@ -16,3 +16,13 @@ export const resourceClassLimits = (input, resourceClass='helper', inputMode='bo
     maxOutputBytes:r.displayBytes,maxLogBytes:r.logBytes,
     ...(inputMode==='stream'?{maxInputFiles:r.streamFiles,maxInputBytes:r.streamBytes}:{})};
 };
+
+export const gateResourceLimits = (executionPolicy, timeoutMs = 0) => executionPolicy
+  ? { ...resourceClassLimits(executionPolicy, 'test'), timeoutMs }
+  : { memoryBytes: 2 * 1024 ** 3, timeoutMs, maxProcesses: 16 };
+
+export const gateFallbackLimits = (executionPolicy, primary) => {
+  if (!executionPolicy) return null;
+  const { memoryBytes } = resourceClassLimits(executionPolicy, 'build');
+  return memoryBytes < primary.memoryBytes ? { ...primary, memoryBytes } : null;
+};

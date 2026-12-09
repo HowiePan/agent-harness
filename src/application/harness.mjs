@@ -26,8 +26,11 @@ import { resolveCommandIntent } from '../platform/extensions/command-contract.mj
 import { createLifecycleCommandPlan, validateLifecycleCommandPlan } from './lifecycle-command-plan.mjs';
 import { selectBlockedResumeFeature } from './lifecycle-resume.mjs';
 import { inspectDevelopmentHostCheckReview } from './development-host-check-review.mjs';
+import { findHeadroomRetry, headroomRetryReason, inspectDeliveryFailureRetries } from './delivery-failure-retry.mjs';
 import { inspectVerificationInputRepairs, applyVerificationInputRepair } from './verification-input-recovery.mjs';
 import { inspectHistoricalSealRetries, applyHistoricalSealRetry } from './verification-output-recovery.mjs';
+import { inspectRecoveredOutputBindingRetry } from './verification-output-source-recovery.mjs';
+import { inspectRecoveredContinuousMemoryRetry } from './continuous-memory-retry.mjs';
 import { reviewableInterruptions, hasPendingResumableIntervention, scheduleInterruptionReview, applyInterruptionReview, isBoundIntervention, preparePendingDependencyRepair } from './interruption-review.mjs';
 import { verifyInterruptedImplementationResume, isInterruptedImplementationSubmission } from './lifecycle-interruption.mjs';
 import { buildImplementationContinuation } from './implementation-continuation.mjs';
@@ -36,7 +39,7 @@ import {prepareDiagnosticContext} from './diagnostic-context.mjs';
 import { verifyDeliveryBatchResult } from './delivery-verification.mjs';
 import { withVerificationLease } from './delivery-verification-lease.mjs';
 import {ResultRegistration,registrationBinding,readVerifiedRegistration} from './result-registration.mjs';
-import {previewDependencyRepairs} from '../kernel/dependency-repair.mjs';
+import {previewDependencyRepairs,assertCompatibilityRepairPaths} from '../kernel/dependency-repair.mjs';
 import {withLifecycleContinuation} from './lifecycle-continuation.mjs';
 import {createLifecycleCommandBoundary,assertLifecycleCommandBoundary} from './lifecycle-command-context.mjs';
 import {resumeForCurrentUserCommand,prepareStoppedUserTransport} from './user-requested-restart.mjs';
@@ -69,7 +72,7 @@ import { sealLegacyFindingInventory } from '../platform/execution/known-finding-
 import { createQualityCloseoutSnapshot, createQualityInventorySnapshot, createQualityRepairInventorySnapshot, deriveQualityTargetSnapshot } from '../platform/execution/quality-target.mjs';
 import { sealExecutionReadinessReport, verifyExecutionReadinessReport } from './execution-readiness.mjs';
 import { readActiveRelease, resolveActiveRuntimeRoot } from '../platform/registry/active-generation.mjs';
-import { RunLineageStore, resolveRunLineage, verifyRunLineageResolution } from './lineage.mjs';
+import { RunLineageStore, resolveRunLineage, resolveRunLineageForStart } from './lineage.mjs';
 import { ensurePlanApprovalArtifact, planApprovalSatisfied, planApprovalSnapshot, reviewedPlanProposal } from '../flows/delivery-lifecycle/plan-approval.mjs';
 import { boundPlanReviewFollowUps } from '../flows/delivery-lifecycle/plan-review-loop.mjs';
 import { expandApprovedImplementation } from '../flows/delivery-lifecycle/approved-implementation.mjs';
@@ -77,6 +80,7 @@ import { prepareAmendedOutputBindings } from './amended-verification-output-bind
 import { prepareAmendmentAttemptSources } from './amendment-attempt-sources.mjs';
 import { lifecycleRunInput } from './lifecycle-run-input.mjs';
 import { registeredVerificationOutputs } from './registered-verification-outputs.mjs';
+import { inspectVerificationOutputReadiness } from './verification-output-readiness.mjs';
 import { assessAutomaticPlanSourceCompatibility, assessPlanSourceCompatibility, assessRecoveredImplementationContinuation, assessVerifiedImplementationContinuation, matchingPlanSourceCompatibilityDecision } from './plan-source-compatibility.mjs';
 import { preparePlanRevisionIntent, selectPlanRevisionParent } from './plan-revision.mjs';
 import { readVerifiedRunHistory,readVerifiedRunRecord,readVerifiedPlanContext } from './authority-history-reader.mjs';
@@ -274,9 +278,11 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
     resolveVisibleHostAdapter,
     verifyPlanExecutionAuthorization,
     compileDispatchPrompt,
+    previewImplementationGraph: async (plan, history) => kernel.prepareRun(
+      await prepareRunInput(lifecycleRunInput(plan, selectCompletionCarryoverSource(history, plan)), { preview: true })),
   };
   const planWorkspaceLifecycle = createWorkspaceLifecyclePlanner({ workspaceId, workspaceRegistry, resourceProviders, workspacePlanToken, createLifecyclePlan: input => api.createLifecyclePlan(input) });
-  const prepareRunInput = async input => {
+  const prepareRunInput = async (input, { preview = false } = {}) => {
       assert(!input.attemptCarryover, 'ATTEMPT_CARRYOVER_AUTHORITY_REQUIRED', 'Counter transfer is derived only from the verified approved baseline.');
       const project = await projectRegistry.get(input.projectId);
       const workspace = await resolveProjectWorkspace(project, input.executionWorkspaceRoot);
@@ -319,7 +325,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         const latest = await readVerifiedPlanContext(authorityStore, project.id, selected.runId);
         assert(latest.authorityDigest === selected.authorityDigest, 'AUTHORITY_HISTORY_CHANGED', 'The approved plan changed while loading its Authority.');
         assert(planApprovalSatisfied(latest), 'IMPLEMENTATION_PLAN_USER_APPROVAL_REQUIRED', 'Implementation requires a current, user-approved Markdown plan for this project, target, workflow, and source.');
-        const artifact = await ensurePlanApprovalArtifact(authorityStore.root, latest);
+        const artifact = preview ? planApprovalSnapshot(latest) : await ensurePlanApprovalArtifact(authorityStore.root, latest);
         let sourceCompatibility = null;
         if (latest.sourceDigest !== runSourceDigest) {
           const current = snapshot ?? await captureWorkspace(workspace.root, { excluded: project.workspace.excluded ?? [] });
@@ -392,7 +398,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       }
       const implementationFeature = input.features.find(feature => feature.metadata?.stage === 'implementation');
       const features = approvedPlan && implementationFeature?.task && implementationFeature.metadata?.workflow?.nodeId === 'implement'
-        ? expandApprovedImplementation({ features: input.features, typedPlan: approvedPlan.typedPlan, projectId: project.id, approvalBinding: approvedPlan })
+        ? expandApprovedImplementation({ features: input.features, typedPlan: approvedPlan.typedPlan, projectId: project.id, approvalBinding: approvedPlan, priorRun: carryoverPrior })
         : approvedPlan ? input.features.map(feature => feature.metadata?.stage === 'implementation'
           ? { ...feature, attemptLimit: Math.max(feature.attemptLimit ?? 3, 21),
             metadata: { ...feature.metadata, approvedDeliveryPlan: structuredClone(approvedPlan.typedPlan), implementationProgressRetries: 20 } }
@@ -849,7 +855,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       assert(plan.run.runId === runId && plan.planDigest === metadata.lifecyclePlanDigest && plan.logicalTaskKey === metadata.logicalTaskKey,
         'LIFECYCLE_RESUME_PLAN_MISMATCH', 'The original immutable plan cannot be reconstructed from current trusted definitions.');
       const plannedFeatures = metadata.approvedPlan?.typedPlan
-        ? expandApprovedImplementation({ features: plan.run.features, typedPlan: metadata.approvedPlan.typedPlan, projectId, approvalBinding: metadata.approvedPlan })
+        ? expandApprovedImplementation({ features: plan.run.features, typedPlan: metadata.approvedPlan.typedPlan, projectId, approvalBinding: metadata.approvedPlan, priorRun: state })
         : plan.run.features;
       const reviewFollowUps = boundPlanReviewFollowUps(state, plannedFeatures);
       assert(state.features.every(feature => plannedFeatures.some(planned => planned.id === feature.id
@@ -863,7 +869,10 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       // This is a planning projection only. The persisted stop remains until
       // start verifies fresh readiness and records the user's resume Decision.
       const resumeView=state.metadata?.operatorStop?.requested?{...state,metadata:{...state.metadata,operatorStop:{...state.metadata.operatorStop,requested:false}}}:state;
-      const hostCheckReviews = [...await inspectDevelopmentHostCheckReview(state, authorityStore, evidenceStore),
+      const memoryRetry = await inspectRecoveredContinuousMemoryRetry({ state, project, authorityStore, evidenceStore });
+      const hostCheckReviews = [...(memoryRetry ? [memoryRetry] : []), ...await inspectDevelopmentHostCheckReview(state, authorityStore, evidenceStore),
+        ...(await inspectDeliveryFailureRetries(resumeView, evidenceStore))
+          .filter(review => review.toolchainResolved || review.headroomRestored || review.ownerRepair),
         ...await inspectHistoricalSealRetries({ state: resumeView, authorityStore, lineageStore, evidenceStore })];
       const blockedFeatureId = selectBlockedResumeFeature(resumeView, { inputBindingRepairs, hostCheckReviews,
         interruptionReviews: reviewableInterruptions(state), pendingIntervention: await hasPendingResumableIntervention(resumeView, evidenceStore, authorityStore) });
@@ -931,7 +940,8 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         }
         return { status: state.status === 'closed' ? 'closed' : 'started', planDigest: plan.planDigest, plan, runtimePolicy, state, reused: true };
       }
-      verifyExecutionReadinessReport(preflightReport, { plan, now: kernel.now });
+      const readinessAcceptedAt = kernel.now();
+      verifyExecutionReadinessReport(preflightReport, { plan, now: readinessAcceptedAt });
       const states = await readExecutionLineageHistory(authorityStore, plan);
       const replacedQualityRuns = plan.intent.action === 'quality'
         ? states.filter(candidate => !['closed', 'incomplete', 'failed', 'superseded'].includes(candidate.status)
@@ -952,13 +962,10 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
           && !candidate.dispatches.some(dispatch => ['requested', 'assigned'].includes(dispatch.status)),
         'QUALITY_MODE_SWITCH_LIVE_LEASE', 'A quality mode switch cannot replace a Run with an active Agent or Dispatch.', { runId: candidate.runId });
       }
-      let lineageResolution;
-      try {
-        lineageResolution = verifyRunLineageResolution(preflightReport.lineageResolution, { plan, states, currentLineage: observedLineage, now: kernel.now });
-      } catch (error) {
-        if (error.code !== 'RUN_LINEAGE_RESOLUTION_STALE') throw error;
-        lineageResolution = resolveRunLineage({ plan, states, currentLineage: observedLineage, policy: project.policy?.recovery ?? {}, now: kernel.now });
-      }
+      const lineageResolution = resolveRunLineageForStart(preflightReport.lineageResolution, {
+        plan, states, currentLineage: await lineageStore.read(plan.project.id, plan.logicalTaskKey),
+        policy: project.policy?.recovery ?? {}, now: kernel.now, readinessAcceptedAt,
+      });
       assert(lineageResolution.action !== 'block', 'RUN_LINEAGE_BLOCKED', 'Lifecycle Plan has no safe automatic Run lineage action.', { blockers: lineageResolution.blockers ?? [] });
       if (resumeRunId) assert(resumeRunId === plan.run.runId && lineageResolution.selectedRunId === resumeRunId
         && ['continue', 'reattach', 'ordinary-resume'].includes(lineageResolution.action),
@@ -1119,14 +1126,26 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         && history.every(run => ['closed','incomplete','failed','superseded'].includes(run.status)),
       'IMPLEMENTATION_PREPARATION_ACTIVE_RUN', 'Contain or formally prepare the existing Run before inspecting a new start.',
       { action: resolution.action, reason: resolution.reasonCode });
-      const prepared = await prepareRunInput(lifecycleRunInput(plan, selectCompletionCarryoverSource(history, plan)));
+      const prepared = await prepareRunInput(lifecycleRunInput(plan, selectCompletionCarryoverSource(history, plan)), { preview: true });
       let model = await kernel.prepareRun(prepared);
-      registeredVerificationOutputs(model, project);
+      const verificationOutputs = await inspectVerificationOutputReadiness({ state: model, project,
+        workspaceRoot: prepared.metadata.workspace.root });
       const decisions = profileRegistry.get(model.profile.id).commandDecisions?.(model) ?? [];
       assert(decisions.length === 0, 'IMPLEMENTATION_PREPARATION_PROFILE_DECISIONS',
         'This Profile requires command-scoped Decisions; preparation cannot synthesize them.');
       const projectedRepair = await preparePendingDependencyRepair({state:model,project,kernel,evidenceStore,authorityStore});
       if (projectedRepair) model = projectedRepair.state;
+      const outputBindingRetry = await inspectRecoveredOutputBindingRetry({ state: model, project, authorityStore, evidenceStore });
+      const memoryRetry = outputBindingRetry ? null : await inspectRecoveredContinuousMemoryRetry({ state: model, project, authorityStore, evidenceStore });
+      const headroomRetry = outputBindingRetry || memoryRetry ? null : await findHeadroomRetry(model, evidenceStore, project);
+      const retry = outputBindingRetry ?? memoryRetry ?? (headroomRetry && { ...headroomRetry, reason: headroomRetryReason(headroomRetry) });
+      if (retry) {
+        const feature = model.features.find(row => row.id === retry.featureId);
+        feature.state = 'pending';
+        feature.reopenReason = feature.reopenReason?.startsWith('execution-access-serial-fallback:')
+          ? `${feature.reopenReason}\n${retry.reason}` : retry.reason;
+        delete feature.blocker;
+      }
       const pending = model.features.filter(feature => feature.state === 'pending').length;
       const accountingKeys = Object.keys(model.attempts).length;
       const sources = model.metadata.attemptCarryover?.sources ?? [];
@@ -1138,7 +1157,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         const { prompt } = await compileDispatchPrompt(model, dispatch);
         firstBatch.push({ featureId: dispatch.featureId, promptBytes: Buffer.byteLength(prompt.text),
           promptDigest: prompt.promptDigest, packetDigest: dispatch.packetDigest,
-          codec: structuredClone(dispatch.execution.prompt), phase: dispatch.featureSnapshot.metadata?.deliveryBatch?.phase });
+          codec: structuredClone(dispatch.execution.prompt), phase: dispatch.featureSnapshot.metadata?.deliveryBatch?.phase ?? null });
       }
       const current = await captureWorkspace(prepared.metadata.workspace.root, { excluded: project.workspace.excluded ?? [] });
       const latestProject = await projectRegistry.get(project.id);
@@ -1151,9 +1170,14 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
           artifactDigest: prepared.metadata.approvedPlan.artifactDigest },
         stages: ['lineage','approval-and-source','amendment-baselines-and-graph','counter-and-intervention-carryover',
           'registered-output-bindings','scheduler-and-continuation','packet-and-prompt','source-recheck'],
-        ...(projectedRepair ? { dependencyRepair: { actionId: projectedRepair.result.actionId ?? null,
+        ...(projectedRepair?.result.clarification ? { dependencyRepairClarification: {
+          featureId: projectedRepair.result.featureId, sourceFeatureId: projectedRepair.result.sourceFeatureId } }
+          : projectedRepair ? { dependencyRepair: { actionId: projectedRepair.result.actionId ?? null,
           ownerFeatureId: projectedRepair.result.ownerFeatureId, sourceFeatureId: projectedRepair.result.sourceFeatureId } } : {}),
-        pendingFeatures: pending, accountingKeys, sources, firstBatch,
+        ...(outputBindingRetry ? { outputBindingRetry } : {}),
+        ...(memoryRetry ? { memoryRetry } : {}),
+        ...(headroomRetry ? { headroomRetry } : {}),
+        pendingFeatures: pending, accountingKeys, sources, firstBatch, verificationOutputs,
         preparationReady: true, requiresFreshUserCommand: true, nativeHostProbe: 'required-in-user-command',
         authorityModified: false, runCreated: false, implementationStarted: false, agentInvoked: false, gateInvoked: false,
         preparedAt: kernel.now() };
@@ -1423,6 +1447,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       const interveningFiles = new Set(state.submissions.filter(submission => submission.inputSourceDigest === dispatch.sourceDigest && !submission.supersededAt).flatMap(submission => submission.changedFiles ?? []));
       const attributed = attributeExecutionChanges({ state, dispatch, changedPaths: cumulativeChangedFiles });
       const actualChangedFiles = attributed ?? cumulativeChangedFiles.filter(path => !interveningFiles.has(path));
+      assertCompatibilityRepairPaths(state, feature, actualChangedFiles);
       if (state.metadata?.projectFilePolicy) for (const path of actualChangedFiles) {
         assertFeatureFileAccess({ feature, policy: state.metadata.projectFilePolicy, path, workspaceRoot });
       }
@@ -1466,7 +1491,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       if(['completed','verification-ready'].includes(validatedResult.status))await previewDependencyRepairs(state,{
         submissionId:`registration-preview/${dispatchId}`,dispatchId,featureId:feature.id,
         inputSourceDigest:dispatch.sourceDigest,outputSourceDigest:resultingSnapshot.digest,
-        changedFiles:actualChangedFiles,result:{...validatedResult,status:'completed'}},kernel.now,evidenceStore);
+        changedFiles:actualChangedFiles,result:{...validatedResult,status:'completed'}},kernel.now,evidenceStore,authorityStore);
       await registration.advance('prechecked',{resultingSourceDigest:resultingSnapshot.digest,changedFiles:actualChangedFiles});
       onVerificationProgress({phase:'result-registration',stage:'prechecked',dispatchId});
       const verifyDelivery = () => verifyDeliveryBatchResult({ state, feature, dispatch,

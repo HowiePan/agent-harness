@@ -53,6 +53,8 @@ agent-harness lifecycle preflight --plan <plan.json> --development-manifest <man
 
 `source-link` 的计划命令不注入 Host Adapter。真实 Codex Agent 执行由当前任务直接运行源码 Coordinator；项目 Hook 的命令前缀是 `h:local`，与安装态 `h:<别名>` 区分。开发态 Host 交换从当前 Codex session 的宿主 rollout 中读取原生 `function_call` 和 `function_call_output`，按 session、工作目录、工具名、参数摘要、调用 ID 与 Turn ID 绑定请求和结果。该路径不依赖项目 Hook 投递。rollout 与 `state_5.sqlite` 属于 Codex 当前宿主的内部格式；格式变更时交换层应拒绝执行，重新验证适配器后才能继续。
 
+源码 Coordinator 发出 spawn 时同时发出 `codex-visible-host-spawn-claim`。协调任务核对两条消息的会话与请求摘要，在原项目目录用通知中的入口领取一次，再立即执行原样的原生调用。领取核验活动命令、进程、工作目录、时限及一次性状态。达初次回执时限后，协调器对同一请求补一个有界窗口。尚未领取时可继续领取，已领取时只读取同一游标的原生回执。核验成功后沿用原派发创建 Lease；诊断、重复提醒、迟到或未领取的调用都不会产生可用的 spawn Receipt。
+
 本地 Hook 在已绑定数据根的 `visible-intents/` 保存经校验的意图，并把 `coordinationIntent` 缩成 `ref.` 引用。Coordinator 仍逐项校验原意图的摘要、命令 ID、会话、期限及 Release 身份。操作人将引用作为单一 `--intent` 参数原样传递，允许的同意图重试也复用这一个值；不再手工复制很长的 base64 意图。启动前用真正的带输出捕获子进程探针，例如 `node -e "require('node:child_process').execFileSync(process.execPath,['--version'],{stdio:'pipe'})"`。若返回 `EPERM`，第一次启动 Coordinator 就对精确命令申请窄范围沙箱提权。
 
 先用 `dev execute` 的 `hostBinding` 回执和 development manifest 配置本地绑定。以下路径全部是绝对路径；`--plugin-root` 仅是控制根内的本地绑定目录，不是插件安装目录：

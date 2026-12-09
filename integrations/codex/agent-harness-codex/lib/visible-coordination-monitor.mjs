@@ -13,6 +13,12 @@ const turnFile = (event, bindingsDir, controlRoot) => assertHarnessWritePath(res
 const monitorFile = ({ dataRoot, controlRoot, commandId }) => assertHarnessWritePath(resolve(dataRoot,
   'coordination-monitor', `${digestJson(commandId)}.json`), 'Visible coordination monitor', controlRoot);
 
+export const isVisibleCoordinatorRunning = async ({ dataRoot, controlRoot, commandId, intentDigest, sessionId, pid }) => {
+  const monitor = await readJson(monitorFile({ dataRoot, controlRoot, commandId }), null);
+  return monitor?.status === 'running' && monitor.intentDigest === intentDigest
+    && monitor.sessionId === sessionId && monitor.pid === pid;
+};
+
 export const trackVisibleTurn = async ({ event, bindingsDir, intent }) => {
   if (!hasTurn(event) || event.session_id !== intent.codexSessionId || !samePath(event.cwd, intent.executionWorkspaceRoot)) return;
   const { dataRoot, controlRoot } = intent.harness;

@@ -36,11 +36,13 @@ export const acquireResourceSlot = async root => {
   };
 };
 
+export const hasResourceHeadroom = (memoryBytes, host = { platform: process.platform, available: freemem(), total: totalmem() }) =>
+  host.platform === 'win32' && host.available >= Math.max(1024 * MiB, Math.ceil(host.total * 0.2)) + memoryBytes;
+
 export const prepareResourceLaunch = (launch, input = {}, host = { platform: process.platform, available: freemem(), total: totalmem() }) => {
   const limits = resolveResourceLimits(input);
   assert(host.platform === 'win32', 'RESOURCE_SUPERVISOR_UNAVAILABLE', 'This resource supervisor requires Windows Job Objects; do not run scripts without an equivalent OS supervisor.');
-  const reserve = Math.max(1024 * MiB, Math.ceil(host.total * 0.2));
-  assert(host.available >= reserve + limits.memoryBytes, 'RESOURCE_HOST_HEADROOM_LOW', 'Insufficient host memory headroom; defer work rather than reduce the host reserve.');
+  assert(hasResourceHeadroom(limits.memoryBytes, host), 'RESOURCE_HOST_HEADROOM_LOW', 'Insufficient host memory headroom; defer work rather than reduce the host reserve.');
   assert(typeof launch.executable === 'string' && Array.isArray(launch.args) && launch.args.every(arg => typeof arg === 'string'), 'RESOURCE_LAUNCH_INVALID', 'A structured executable and string argument array are required.');
   const executable = isAbsolute(launch.executable) ? launch.executable : (launch.environment?.PATH ?? process.env.PATH ?? '').split(delimiter)
     .flatMap(directory => [resolve(directory, launch.executable), resolve(directory, `${launch.executable}.exe`)])

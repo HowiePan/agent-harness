@@ -105,6 +105,28 @@ export const verifyCompletionCarryover = async ({ plan, prior, replacementFeatur
   replacementRunId: plan.replacementRunId, replacementPlanDigest: plan.replacementPlanDigest,
   patchReceiptDigest: plan.patchReceiptDigest, sourceDigest: plan.sourceDigest, includeIncomplete: plan.progressOnly === true });
   assert(expected.carryoverDigest === plan.carryoverDigest, 'CARRYOVER_PLAN_MISMATCH', 'Completion carry-over no longer matches the original Feature and Submission ledger.');
+  // Every receipt is checked independently. Within this verification, share the
+  // digest-verified lineage fields of retired parents instead of rereading their
+  // entire Authority for each receipt. Keep only the fields used below.
+  const ancestors = new Map();
+  const readAncestor = async runId => {
+    if (!ancestors.has(runId)) {
+      const state = await authorityStore.read(prior.projectId, runId);
+      const { supersededByRunId, supersedePlanDigest, lifecyclePlanDigest, completionCarryover } = state.metadata ?? {};
+      ancestors.set(runId, {
+        runId: state.runId, status: state.status, authorityDigest: state.authorityDigest,
+        metadata: { supersededByRunId, supersedePlanDigest, lifecyclePlanDigest,
+          completionCarryover: completionCarryover && {
+            plan: completionCarryover.plan, priorRunId: completionCarryover.priorRunId, carryoverDigest: completionCarryover.carryoverDigest,
+            completedFeatureIds: completionCarryover.completedFeatureIds, firstPendingFeatureId: completionCarryover.firstPendingFeatureId,
+          } },
+        events: state.events.filter(event => ['feature.completion-carried-over', 'attempts.carried-over'].includes(event.type)),
+        features: state.features.map(({ id, submissionId }) => ({ id, submissionId })),
+        submissions: state.submissions.map(({ submissionId, submissionDigest }) => ({ submissionId, submissionDigest })),
+      });
+    }
+    return ancestors.get(runId);
+  };
   for (const item of [...plan.completedSubmissions, ...(plan.partialSubmissions ?? [])]) {
     const submission = prior.submissions.find(candidate => candidate.submissionId === item.submissionId);
     for (const ref of item.evidenceRefs) {
@@ -120,7 +142,7 @@ export const verifyCompletionCarryover = async ({ plan, prior, replacementFeatur
           assert(authorityStore && pin && !visited.has(sourceRun.runId),
             'CARRYOVER_EVIDENCE_CONTEXT_MISMATCH', 'Partial Evidence requires its exact inbound transfer, not diagnostic-only activity or copied history.');
           visited.add(sourceRun.runId);
-          const parent = await authorityStore.read(prior.projectId, pin.runId);
+          const parent = await readAncestor(pin.runId);
           const parentPlan = parent.metadata?.completionCarryover?.plan;
           const parentItem = parentPlan?.partialSubmissions?.find(candidate => candidate.submissionId === item.submissionId
             && candidate.submissionDigest === item.submissionDigest && digestJson(candidate.evidenceRefs) === digestJson(item.evidenceRefs));
@@ -141,7 +163,7 @@ export const verifyCompletionCarryover = async ({ plan, prior, replacementFeatur
           && !visited.has(sourceRun.runId),
         'CARRYOVER_EVIDENCE_CONTEXT_MISMATCH', 'Completion Evidence has no verified carry-over origin.');
         visited.add(sourceRun.runId);
-        const parent = await authorityStore.read(prior.projectId, link.priorRunId);
+        const parent = await readAncestor(link.priorRunId);
         const parentPlan = parent.metadata?.completionCarryover?.plan;
         const parentItem = parentPlan?.completedSubmissions?.find(candidate => candidate.featureId === item.featureId
           && candidate.submissionId === item.submissionId && candidate.submissionDigest === item.submissionDigest

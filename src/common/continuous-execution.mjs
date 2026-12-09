@@ -34,11 +34,31 @@ export const continuousPolicy = state => state?.metadata?.continuousExecution ??
 export const continuousConfigurationDelta = (beforeText,afterText) => {
   const before=JSON.parse(beforeText),after=JSON.parse(afterText);
   const {executionPolicy,...remaining}=after.project;
+  const {executionPolicy: previousInput,...previousProject}=before.project;
   const policy=validateContinuousExecution(executionPolicy);
-  assert(policy && after.schemaVersion==='1.2' && before.project.executionPolicy===undefined
-    && digestJson({...after,schemaVersion:before.schemaVersion,project:remaining})===digestJson(before),
+  assert(policy && after.schemaVersion==='1.2'
+    && digestJson({...after,schemaVersion:before.schemaVersion,project:remaining})
+      === digestJson({...before,project:previousProject}),
   'CONTINUOUS_MIGRATION_INVALID','Only the approved execution policy and schema may change.');
-  return policy;
+  if (previousInput === undefined) return { policy, action: 'enable-continuous-execution' };
+
+  const previousPolicy = validateContinuousExecution(previousInput);
+  const memoryFields = ['buildMemoryMiB', 'testMemoryMiB', 'packageMemoryMiB'];
+  const changed = memoryFields.filter(key => policy.resources[key] !== previousPolicy?.resources[key]);
+  const [field] = changed;
+  assert(previousPolicy && before.schemaVersion === after.schemaVersion && changed.length === 1
+    && policy.resources[field] > previousPolicy.resources[field]
+    && digestJson({ ...policy, resources: { ...policy.resources, [field]: previousPolicy.resources[field] } })
+      === digestJson(previousPolicy),
+  'CONTINUOUS_MIGRATION_INVALID', 'An existing policy may increase one build, test or package memory limit only.');
+  return { policy, action: 'increase-continuous-execution-memory', previousPolicyDigest: digestJson(previousPolicy) };
+};
+
+export const assertContinuousConfigurationApproval = (approval, change) => {
+  assert(approval?.actor === 'human-user' && approval.decision === 'approved'
+    && approval.action === change.action && approval.policyDigest === digestJson(change.policy)
+    && approval.previousPolicyDigest === change.previousPolicyDigest,
+  'CONTINUOUS_MIGRATION_APPROVAL_REQUIRED', 'Bind the authorized execution policy and, for an increase, the original policy.');
 };
 
 // Neither error names, source edits, Agent identities nor Run IDs mint a problem.

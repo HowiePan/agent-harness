@@ -171,10 +171,14 @@ export const captureAmendmentBaselines = async ({ states, revision, snapshot, ev
       ...(transferred.find(item => item.prior.runId === prior.runId)?.chain ? {
         retirementChain: transferred.find(item => item.prior.runId === prior.runId).chain } : {}),
       approvedPlanDigest: prior.metadata?.approvedPlan?.planDigest ?? null,
-      completed: [...(prior.metadata?.approvedPlan?.amendmentBaseline?.completedProposals ?? []),
+      completed: [...(prior.metadata?.approvedPlan?.amendmentBaseline?.completedProposals ?? []).filter(row =>
+        !prior.features.some(feature => feature.metadata?.inheritedDependencyRepair && feature.id === row.featureId)),
         ...prior.features.filter(implementation).filter(convergence).filter(feature => feature.state === 'completed').map(feature => ({
         originRunId: prior.runId, featureId: feature.id, proposalId: feature.metadata.approvedProposal?.id,
-        proposalDigest: digestJson(feature.metadata.approvedProposal), submissionId: feature.submissionId,
+        proposalDigest: feature.metadata.inheritedDependencyRepair
+          ? digestJson(prior.metadata.approvedPlan.typedPlan.proposedFeatures.find(item => item.id === feature.metadata.approvedProposal.id))
+          : digestJson(feature.metadata.approvedProposal),
+        submissionId: feature.submissionId,
       }))],
       preparationPaths: changed.map(path => snapshot.files.find(file => file.path === path)).filter(Boolean),
     });

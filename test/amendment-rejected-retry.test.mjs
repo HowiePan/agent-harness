@@ -213,6 +213,35 @@ test('a verified scope change can carry the original amendment review without an
     scope: revision.amendmentScope, artifactDigest: '3'.repeat(64) }), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
 });
 
+test('a new runtime preserves diagnosed preparation repairs without changing the amendment scope', () => {
+  const { state, args } = scopeCorrectionFixture();
+  const revision = state.metadata.planRevision;
+  revision.amendmentScope.baselineCompatibilityPaths = ['harness.json'];
+  const request = { target: args.intent.target, amendmentScope: revision.amendmentScope };
+  revision.changeRequestDigest = digestJson(request);
+  const [blocked] = state.submissions;
+  const blocker = { ...blocked.result.blocker, repairCandidatePaths: ['harness.json'] };
+  blocked.result.blocker = blocker;
+  state.features[0].blocker = blocker;
+  blocked.submissionDigest = digestJson(withoutKeys(blocked, ['submissionDigest']));
+  const input = { ...args, request, scope: revision.amendmentScope };
+  const ref = selectAmendmentRetry(input);
+  assert.equal(ref.preservedDraft.correctedDraft.submissionId, blocked.submissionId);
+  assert.equal(ref.preservedDraft.reviewRoundsUsed, 1);
+  assert.deepEqual(ref.preservedDraft.openFindings, state.metadata.planRevision.replacesAmendment.preservedDraft.openFindings);
+  const plan = { harness: { artifactDigest: args.artifactDigest },
+    intent: { ...args.intent, planRevision: { ...revision, replacesAmendment: ref } } };
+  assert(matchesAmendmentRetry(state, plan));
+  assert(matchesAmendmentRetry({ ...state, status: 'superseded' }, plan));
+  assert(!matchesAmendmentRetry(state, { ...plan, harness: { artifactDigest: state.artifactDigest } }));
+  assert.equal(selectAmendmentRetry({ ...input, artifactDigest: state.artifactDigest }), null);
+
+  blocker.repairCandidatePaths.push('src/runtime');
+  blocked.submissionDigest = digestJson(withoutKeys(blocked, ['submissionDigest']));
+  assert.throws(() => selectAmendmentRetry(input), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
+  assert(!matchesAmendmentRetry(state, plan));
+});
+
 const reviewedAgainFixture = () => {
   const { original, state: prior, args: priorArgs } = scopeCorrectionFixture();
   const state = structuredClone(original);

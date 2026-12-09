@@ -1,13 +1,10 @@
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
-import { digestJson, sha256 } from '../common/canonical.mjs';
+import { digestJson } from '../common/canonical.mjs';
 import { assert } from '../common/errors.mjs';
-import { assertNoLinkPath } from '../common/paths.mjs';
 import { captureWorkspace } from '../common/workspace-snapshot.mjs';
 import { GateCache } from '../kernel/gate-cache.mjs';
 import { createProcessGateExecutor } from '../platform/plugins/gate/process-gate.mjs';
 import { DEFAULT_PROCESS_OUTPUTS } from '../platform/plugins/execution/managed-output.mjs';
-import { executableAvailable, toolchainInputs } from '../platform/workflow/gates/project-gate-runner.mjs';
+import { inspectDeliveryToolchain } from './delivery-toolchain.mjs';
 import { classifyFragmentedDeliveryHandoff } from '../flows/delivery-lifecycle/delivery-feedback.mjs';
 import { assertVerificationReady, completeVerifiedDelivery } from '../platform/execution/delivery-verification-ready.mjs';
 import { envelope } from '../platform/plugins/contracts.mjs';
@@ -85,16 +82,7 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
     message: `Verification input differs from its accepted original seal: ${substituted.path}.` });
   const sealedFiles = newSealPaths.map(path => ({ path, sha256: inputPins.get(path) }));
   const outputDigest = await fingerprintDeliveryPaths(workspaceRoot, check.outputs, onProgress);
-  const commandRoot = assertNoLinkPath(workspaceRoot, resolve(workspaceRoot, recipe.cwd), 'delivery check cwd');
-  const executable = await executableAvailable(check.command[0], commandRoot);
-  const tools = [];
-  let toolError = null;
-  for (const path of [...new Set([executable, ...(check.toolchainFiles ?? [])])].filter(Boolean)) {
-    const absolute = resolve(workspaceRoot, path);
-    try { tools.push([absolute, sha256(await readFile(absolute))]); }
-    catch (error) { toolError = { code: error.code ?? 'TOOLCHAIN_UNAVAILABLE', message: `Required toolchain file is unavailable: ${absolute}` }; tools.push([absolute, null]); }
-  }
-  const toolchainDigest = digestJson({ tools, scripts: await toolchainInputs(recipe, commandRoot) });
+  const { executable, error: toolError, digest: toolchainDigest } = await inspectDeliveryToolchain(check, workspaceRoot);
   const environmentDigest = digestJson({ platform: process.platform, arch: process.arch, env: process.env });
   const key = { gateId: recipe.id, specDigest: digestJson({ check, approvedCheckDigest: inputBinding.approvedCheckDigest,
     bindings: inputBinding.bindings }), sourceDigest: inputDigest,
@@ -115,7 +103,8 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
     if (body.outputDigest === outputDigest) { receipt = body.executorReceipt; cacheOriginRef = origin.metadata.ref; }
   }
   if (toolError) receipt = envelope(manifest, 'receipt', { operation: 'gate', gateId: recipe.id,
-    status: 'environment-failed', exitCode: null, stdout: '', stderr: toolError.message, environmentError: toolError });
+    status: 'environment-failed', exitCode: null, stdout: '', stderr: toolError.message,
+    environmentError: { ...toolError, stage: 'toolchain-resolution' } });
   if (!receipt) {
     try { await assertDeliverySealsMatch(workspaceRoot, [...sealedFiles, ...expectedSealedFiles], onProgress); }
     catch (error) {
@@ -123,7 +112,7 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
       return rejectInput({ code: error.code, message: error.message });
     }
     const executor = createProcessGateExecutor({ manifest, workspaceRoot, temporaryRoot: `${dataRoot}/tmp/delivery-checks`, controlRoot, executionPolicy,
-      allowlist: [{ ...recipe, executable: recipe.command[0], args: recipe.command.slice(1) }], onProgress });
+      allowlist: [{ ...recipe, executable, args: recipe.command.slice(1) }], onProgress });
     processStarted = performance.now();
     receipt = await executor.execute({ id: recipe.id, commandId: recipe.id, args: [], recipe, ...sourceContext });
     processFinished = performance.now();
@@ -233,7 +222,7 @@ export const verifyDeliveryBatchResult = async ({ state, feature, dispatch, resu
       pinnedInputBinding,
       evidenceStore, dataRoot, controlRoot, executionPolicy:state.metadata?.continuousExecution, forceFresh: batch.checks.includes(check) && batch.phase === 'convergence'
         ||Boolean(state.metadata?.dependencyRepairs?.some(r=>r.status==='pending'&&r.ownerFeatureId===feature.id
-          &&(state.metadata.pendingDependencyRepairDrafts?.[r.id] || r.sourceDigest===dispatch.sourceDigest&&!result.changedFiles.length)
+          &&(state.metadata.pendingDependencyRepairDrafts?.[r.id] || !result.changedFiles.some(path=>r.repairPaths.includes(path)))
           ||r.revalidation?.some(x=>x.featureId===feature.id&&!x.verifiedSubmissionId))),
       onProgress: event => onProgress?.({ ...event, deliveryBatchId: batch.id, checkId: check.id }),
       sourceContext: { projectId: state.projectId, runId: state.runId, featureId: feature.id, dispatchId: dispatch.dispatchId,
@@ -244,7 +233,8 @@ export const verifyDeliveryBatchResult = async ({ state, feature, dispatch, resu
     if (receipt.status !== 'passed') {
       const external = receipt.status === 'environment-failed' || receipt.status === 'budget-exceeded';
       const failedIds = new Set(receipt.check.covers);
-      const failure = logicalVerificationFailure(receipt.executorReceipt.payload.stderr ?? '', outputBinding, check);
+      const { stderr, environmentError } = receipt.executorReceipt.payload;
+      const failure = logicalVerificationFailure(stderr || (environmentError ? `${environmentError.code}: ${environmentError.message}` : ''), outputBinding, check);
       const { verificationRequest: _request, ...failedResult } = result;
       return { receipts, nativeResult: result, result: { ...failedResult, status: 'blocked', outputs: {},
         summary: `Delivery ${batch.id} verification failed: ${check.id}. ${result.summary}`,

@@ -1,13 +1,13 @@
 import { mkdir, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { atomicWriteJson } from '../kernel/atomic-io.mjs';
-import { digestJson, newId, withoutKeys } from '../common/canonical.mjs';
+import { newId } from '../common/canonical.mjs';
 import { assert } from '../common/errors.mjs';
 import { assertNoLinkPath } from '../common/paths.mjs';
 import { assertHarnessWritePath, harnessProjectRoot } from '../common/write-boundary.mjs';
 import { captureWorkspace } from '../common/workspace-snapshot.mjs';
 import { leaseHealth } from '../kernel/kernel.mjs';
-import { resolveRunLineage } from './lineage.mjs';
+import { resolveRunLineage, runLineageResolutionIdentity } from './lineage.mjs';
 import { sealExecutionReadinessReport } from './execution-readiness.mjs';
 import { createDispatchResultContract } from '../platform/execution/result-contract.mjs';
 import { assertAgentRuntimeCompatible } from '../platform/plugins/runtime/execution-policy.mjs';
@@ -17,6 +17,7 @@ import { inspectProjectGateCapabilities } from '../platform/workflow/gates/proje
 import { validateLifecycleCommandPlan } from './lifecycle-command-plan.mjs';
 import { readExecutionLineageHistory,readActiveLeaseHistory } from './execution-history-inputs.mjs';
 import { validateQualityReviewPolicies } from '../flow-kit/profiles/quality-loop.mjs';
+import { inspectVerificationOutputReadiness } from './verification-output-readiness.mjs';
 
 export const createExecutionReadinessReport = async (context, planInput, { onGateProgress = null, probeWrite = true, ttlMs = 60000 } = {}) => {
   const {
@@ -34,6 +35,7 @@ export const createExecutionReadinessReport = async (context, planInput, { onGat
     executionConstraints,
     verifyPlanExecutionAuthorization,
     compileDispatchPrompt,
+    previewImplementationGraph,
     controlRoot,
   } = context;
   const createdAt = kernel.now();
@@ -85,6 +87,17 @@ export const createExecutionReadinessReport = async (context, planInput, { onGat
       assert(snapshot.digest === expectedSourceDigest || activeLeaseCount > 0, 'EXECUTION_WORKSPACE_SOURCE_STALE', 'Execution workspace no longer matches the planned or authoritative source digest.', { expectedSourceDigest, actualSourceDigest: snapshot.digest });
       add('workspace-source', true, { expectedSourceDigest, actualSourceDigest: snapshot.digest, activeLeaseCount, activeLeaseMayOwnUncommittedChanges: activeLeaseCount > 0 && snapshot.digest !== expectedSourceDigest });
     } catch (error) { add('workspace-source', false, {}, issues(error)); }
+    if (plan.intent.action === 'implement' && lineageReady && lineageResolution.action !== 'return-closed') {
+      try {
+        const graph = ['start', 'supersede-and-start'].includes(lineageResolution.action)
+          ? await previewImplementationGraph(plan, states) : existingState;
+        const report = await inspectVerificationOutputReadiness({ state: graph, project,
+          workspaceRoot: plan.run.executionWorkspaceRoot });
+        // An occupied logical destination only constrains its own check.
+        // Unaffected work may still enter the scheduler and make progress.
+        add('delivery-verification-outputs', true, report);
+      } catch (error) { add('delivery-verification-outputs', false, {}, issues(error)); }
+    }
     try {
       const required = project.extensions?.find(item => item.id === plan.extension.id);
       const installed = extensionSet.installed.find(item => item.id === plan.extension.id);
@@ -220,8 +233,8 @@ export const createExecutionReadinessReport = async (context, planInput, { onGat
         } else {
           const current = resolveRunLineage({ plan, states: await readExecutionLineageHistory(authorityStore,plan),
             currentLineage: await lineageStore.read(plan.project.id, plan.logicalTaskKey), policy: project.policy?.recovery ?? {}, now: kernel.now, ttlMs });
-          const identity = value => digestJson(withoutKeys(value, ['createdAt', 'expiresAt', 'resolutionDigest']));
-          assert(identity(current) === identity(lineageResolution), 'EXECUTION_READINESS_AUTHORITY_CHANGED', 'Run lineage changed during readiness checks.');
+          assert(runLineageResolutionIdentity(current) === runLineageResolutionIdentity(lineageResolution),
+            'EXECUTION_READINESS_AUTHORITY_CHANGED', 'Run lineage changed during readiness checks.');
           lineageResolution = current;
           check.details.resolution = structuredClone(current);
         }

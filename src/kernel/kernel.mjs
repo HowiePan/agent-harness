@@ -4,7 +4,7 @@ import { assert, fail } from '../common/errors.mjs';
 import { safeSegment } from '../common/paths.mjs';
 import { assertFeatureFileAccess, projectPathAdjustments, validateProjectFilePolicy } from '../common/project-file-policy.mjs';
 import { cloneJson } from '../common/clone-json.mjs';
-import { continuousPolicy, executionBudgetBlocked, continuousConfigurationDelta, problemCycle } from '../common/continuous-execution.mjs';
+import { continuousPolicy, executionBudgetBlocked, continuousConfigurationDelta, assertContinuousConfigurationApproval, problemCycle } from '../common/continuous-execution.mjs';
 import { installContinuousAccounting } from './continuous-accounting.mjs';
 import { assertHardRecoveryDecision, hardRecoveryCapability } from '../platform/recovery/authorization.mjs';
 import { readRecoveryVerification } from '../platform/recovery/verification.mjs';
@@ -19,7 +19,7 @@ import { completionCarryoverDigest, verifyCompletionCarryover } from './completi
 import { assertBudgetExtensionApproval, prepareBudgetExtension, selectAttemptBudget, submissionAttempt } from './attempt-budget.mjs';
 import { resolveAttemptCarryover } from './attempt-carryover.mjs';
 import { reserveIntervention, assertInterventionReadOnly, isIntervention, isExecutionComplete, profileState, carryInterventions } from './intervention.mjs';
-import {reserveDependencyRepair,completeDependencyRepairs} from './dependency-repair.mjs';
+import {reserveDependencyRepair,completeDependencyRepairs,assertCompatibilityRepairPaths} from './dependency-repair.mjs';
 import { loadVerifiedRegistrationHold, verifiedRegistrationHoldCapability } from './verified-registration-hold.mjs';
 
 const activeLease = lease => ['requested', 'active'].includes(lease.status);
@@ -186,6 +186,8 @@ export class HarnessKernel {
     delete state.metadata.interruptionLedger;
     delete state.metadata.dependencyRepairs;
     delete state.metadata.pendingDependencyRepairDrafts;
+    delete state.metadata.dependencyRepairSourceBridges;
+    delete state.metadata.verificationOutputSourceRecovery;
     delete state.metadata.amendmentDependencyRepairHistory;
     delete state.metadata.operatorStop;
     if (priorCarryover) {
@@ -275,6 +277,7 @@ export class HarnessKernel {
     if (attemptCarryover) for (const pin of attemptCarryover.receipt.sources) {
       await carryInterventions({ state, prior: await this.authorityStore.read(input.projectId, pin.runId),
         roots: new Set(attemptCarryover.receipt.logicalRoots), evidenceStore: this.evidenceStore,
+        completionEvidenceAuthorityStore: this.authorityStore,
         amendmentAttemptCarryover: Boolean(state.metadata.approvedPlan?.amendmentBaseline) });
     }
     const continuousMigration=installContinuousAccounting(state);
@@ -446,6 +449,7 @@ export class HarnessKernel {
       for (const file of changedFiles) {
         assertFeatureFileAccess({ feature, policy: state.metadata?.projectFilePolicy, path: file });
       }
+      assertCompatibilityRepairPaths(state, feature, changedFiles);
       const scopeAdjustments = projectPathAdjustments({ feature, policy: state.metadata?.projectFilePolicy, changedFiles, result });
       if (scopeAdjustments.length) event(state, 'feature.project-local-scope-adjusted', { featureId: feature.id, adjustments: scopeAdjustments }, this.now);
       assert(input.resultingSourceDigest, 'RESULTING_SOURCE_DIGEST_REQUIRED', 'Submission requires the resulting workspace source digest.');
@@ -511,7 +515,7 @@ export class HarnessKernel {
           event(state, 'finding.resolved', { id: finding.id, repairFeatureId: feature.id, evidenceRefs: submission.evidenceRefs }, this.now);
         }
       }
-      for(const repairId of await completeDependencyRepairs(state,submission,this.now,this.evidenceStore))
+      for(const repairId of await completeDependencyRepairs(state,submission,this.now,this.evidenceStore,{authorityStore:this.authorityStore}))
         event(state,'execution.dependency-repair-completed',{repairId,submissionId:submission.submissionId,featureId:feature.id},this.now);
       const followUps = typeof profile.createFollowUpFeatures === 'function'
         ? profile.createFollowUpFeatures({ state: structuredClone(state), feature: structuredClone(feature), findings: structuredClone(findings), result: structuredClone(result) })
@@ -798,7 +802,7 @@ export class HarnessKernel {
   async requestDependencyRepair(projectId,runId,input,command) {
     return this.authorityStore.transact(projectId,runId,{...command,payload:input},async state=>{
       assertMutableRun(state);
-      const result=await reserveDependencyRepair(state,input,this.evidenceStore,this.now);
+      const result=await reserveDependencyRepair(state,input,this.evidenceStore,this.now,this.authorityStore);
       event(state,'execution.dependency-repair-requested',{repairId:result.id,sourceFeatureId:result.sourceFeatureId,
         ownerFeatureId:result.ownerFeatureId,reviewSubmissionId:result.reviewSubmissionId},this.now);
       state.status=deriveStatus(state,this.profile(state.profile.id));
@@ -809,22 +813,26 @@ export class HarnessKernel {
   async rebaseControlConfiguration(projectId,runId,input,command) {
     const record=await this.evidenceStore.read(input.evidenceRef),proof=JSON.parse(record.bytes.toString('utf8'));
     const baselineRecord=await this.evidenceStore.read(proof.baselineRef),baseline=JSON.parse(baselineRecord.bytes.toString('utf8'));
-    const policy=continuousConfigurationDelta(baseline.configText,proof.configurationText);
+    const change=continuousConfigurationDelta(baseline.configText,proof.configurationText);
     const oldFiles=new Map(baseline.snapshot.files.map(f=>[f.path,f.sha256])),newFiles=new Map(proof.snapshot.files.map(f=>[f.path,f.sha256]));
     const changed=[...new Set([...oldFiles.keys(),...newFiles.keys()])].filter(p=>oldFiles.get(p)!==newFiles.get(p));
     return this.authorityStore.transact(projectId,runId,{...command,payload:input},state=>{
       assertMutableRun(state);
+      assertContinuousConfigurationApproval(input.approval,change);
       assert(['ready','all-remaining-blocked'].includes(state.status) && !state.leases.some(activeLease) && !state.dispatches.some(activeDispatch)
-        && !state.metadata.operatorStop?.requested && proof.kind==='continuous-policy-configuration-migration'
+        && !state.metadata.operatorStop?.requested && !state.metadata.continuousConfigurationRebase
+        && proof.kind==='continuous-policy-configuration-migration' && proof.configurationPath==='harness.json'
+        && proof.acceptanceCredit===false
         && proof.priorAuthorityDigest===state.authorityDigest && record.metadata.projectId===projectId && record.metadata.runId===runId
         && record.metadata.sourceDigest===state.sourceDigest && proof.fromSourceDigest===state.sourceDigest
         && baselineRecord.metadata.projectId===projectId && baselineRecord.metadata.runId===runId
+        && baselineRecord.metadata.sourceDigest===state.sourceDigest
         && digestJson(baseline.snapshot.files)===state.sourceDigest && baseline.priorAuthorityDigest===state.authorityDigest
-        && digestJson(policy)===digestJson(proof.policy) && changed.length===1 && changed[0]===proof.configurationPath
+        && digestJson(change.policy)===digestJson(proof.policy)
+        && (!change.previousPolicyDigest || change.previousPolicyDigest===digestJson(continuousPolicy(state)))
+        && changed.length===1 && changed[0]===proof.configurationPath
         && oldFiles.get(proof.configurationPath)===sha256(baseline.configText) && newFiles.get(proof.configurationPath)===sha256(proof.configurationText)
-        && digestJson(proof.snapshot.files)===proof.toSourceDigest && proof.snapshot.digest===proof.toSourceDigest
-        && input.approval?.actor==='human-user' && input.approval.decision==='approved'
-        && input.approval.action==='enable-continuous-execution' && input.approval.policyDigest===digestJson(proof.policy),
+        && digestJson(proof.snapshot.files)===proof.toSourceDigest && proof.snapshot.digest===proof.toSourceDigest,
       'CONTROL_CONFIGURATION_REBASE_INVALID','Control configuration migration requires exact idle source-bound evidence and approval.');
       state.sourceDigest=proof.toSourceDigest;
       state.metadata.continuousConfigurationRebase={evidenceRef:input.evidenceRef,fromSourceDigest:proof.fromSourceDigest,

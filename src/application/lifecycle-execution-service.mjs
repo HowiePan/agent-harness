@@ -4,7 +4,7 @@ import { continuousPolicy } from '../common/continuous-execution.mjs';
 import {taskFailureStreak} from '../common/task-repetition.mjs';
 import { selectBlockedResumeFeature } from './lifecycle-resume.mjs';
 import { inspectDevelopmentHostCheckReview } from './development-host-check-review.mjs';
-import {inspectDeliveryFailureRetries} from './delivery-failure-retry.mjs';
+import {deliveryOwnerRetryReason,findHeadroomRetry,headroomRetryReason,inspectDeliveryFailureRetries} from './delivery-failure-retry.mjs';
 import { ACCEPTANCE_CONTINUATION_POLICY, hasNewAcceptanceCheckpoint } from './implementation-continuation.mjs';
 import { hasTargetImplementationProgress, shouldCorrectImplementationHandoff, implementationHandoffCorrectionReason } from './implementation-handoff.mjs';
 import { AUTO_CONCURRENCY, AUTO_CONCURRENCY_LIMIT, resolveConcurrencyLimit } from '../common/concurrency.mjs';
@@ -28,6 +28,8 @@ import { qualityRepairScopeCandidates } from '../kernel/quality.mjs';
 import { resolvePlanAmendmentResult } from './plan-amendment-artifacts.mjs';
 import { INPUT_BINDING_BLOCKER, inspectVerificationInputRepairs } from './verification-input-recovery.mjs';
 import { inspectHistoricalSealRetries } from './verification-output-recovery.mjs';
+import { inspectRecoveredOutputBindingRetry } from './verification-output-source-recovery.mjs';
+import { inspectRecoveredContinuousMemoryRetry } from './continuous-memory-retry.mjs';
 import { reviewableInterruptions, hasPendingResumableIntervention, interruptionContext, applyPendingInterruptionReviews } from './interruption-review.mjs';
 import { decideInterruption, interventionHistory } from './interruption-policy.mjs';
 import { isIntervention, isExecutionComplete, profileState } from '../kernel/intervention.mjs';
@@ -51,6 +53,46 @@ const retryHistoricalSeal = async (context, api, state, commandId, onProgress) =
   const result = await api.retryHistoricalSealBlocker(state.projectId, state.runId, review.featureId,
     `${commandId}.historical-seal.${review.submissionDigest}`);
   return result?.state ?? null;
+};
+
+// Exhaust available, evidence-bound actions on the idle graph before an
+// individual Gate or Feature blocker can become a workflow exit.
+export const advanceIdleInterruption = async ({ context, api, state, project, commandId, onProgress }) => {
+  if (state.metadata?.operatorStop?.requested || ['closed','failed','incomplete','superseded'].includes(state.status)
+    || state.leases.some(lease => lease.status === 'active')
+    || state.dispatches.some(dispatch => ['requested','assigned','bound'].includes(dispatch.status))) return null;
+  const settled = await applyPendingInterruptionReviews(api, state, commandId);
+  if (settled.revision !== state.revision) return settled;
+  const dependencyReady = featureId => state.features.find(feature => feature.id === featureId)?.dependsOn
+    .every(id => state.features.some(feature => feature.id === id && feature.state === 'completed'));
+  if (state.metadata?.commandIntent?.action === 'implement') {
+    const workspaceRoot = state.metadata.workspace.root;
+    for (const repair of await inspectVerificationInputRepairs(state, workspaceRoot, project.workspace.excluded ?? [])) {
+      if (!dependencyReady(repair.featureId)) continue;
+      await api.assertCurrentCommandState(state.projectId, state.runId);
+      const applied = await api.repairVerificationInputBlocker(state.projectId, state.runId, repair.featureId,
+        `${commandId}.idle-input.${repair.submissionId}`);
+      if (applied) return applied.state;
+    }
+    const retry = (await inspectDeliveryFailureRetries(state, api.evidenceStore, project))
+      .find(candidate => (candidate.outputGeneration || candidate.toolchainResolved || candidate.headroomRestored || candidate.ownerRepair)
+        && dependencyReady(candidate.featureId));
+    if (retry) {
+      await api.assertCurrentCommandState(state.projectId, state.runId);
+      const repaired = retry.toolchainResolved ? 'a newly resolved toolchain' : 'a verified fresh output binding';
+      const reopened = await api.kernel.reopenFeature(state.projectId, state.runId, { featureId: retry.featureId,
+        reason: retry.headroomRestored ? headroomRetryReason(retry) : retry.ownerRepair ? deliveryOwnerRetryReason(retry)
+          : `The approved check ${retry.checkId} has ${repaired}. Rerun the original check. Failure evidence: ${retry.evidenceRef}` },
+      { expectedRevision: state.revision, commandId: `${commandId}.idle-verification.${retry.submissionDigest}` });
+      return reopened.state;
+    }
+  }
+  for (const review of reviewableInterruptions(state)) {
+    const scheduled = await api.scheduleInterruptionReview(state.projectId, state.runId, review.feature.id,
+      `${commandId}.diagnose.${review.decision.problem.submissionId}`);
+    if (scheduled) return scheduled.state;
+  }
+  return retryHistoricalSeal(context, api, state, commandId, onProgress);
 };
 
 const safeProjectPath = path => typeof path === 'string' && path.length > 0 && !path.includes('\\')
@@ -170,7 +212,7 @@ const rejectVisibleResult = ({ error, result, receipt, runtimeReceipt, agentId, 
 
 const runHeadlessLifecyclePlan = async (context, api, planInput, { commandId, preflightReport, maxConcurrency, maxRounds = 100,
   forceFreshGates = true, onGateProgress = null, continuedStart = null, gateDiagnosticAttempts = 0 } = {}) => {
-  const { authorityStore } = context;
+  const { authorityStore, projectRegistry } = context;
   assert(commandId, 'COMMAND_ID_REQUIRED', 'Lifecycle execution requires a command ID.');
   let started = continuedStart;
   if (!started) try { started = await api.startLifecyclePlan(planInput, { commandId, preflightReport }); }
@@ -182,6 +224,7 @@ const runHeadlessLifecyclePlan = async (context, api, planInput, { commandId, pr
   }
   if (started.status === 'attention-required') return started;
   const { plan, runtimePolicy } = started;
+  const project = await projectRegistry.get(plan.project.id);
   let { state } = started;
   if (state.status === 'closed') return { status: 'closed', planDigest: plan.planDigest, state, ...await completionReceipts(api, authorityStore.root, plan, state) };
   assert(state.status !== 'superseded', 'LIFECYCLE_PLAN_RUN_SUPERSEDED', 'Lifecycle execution cannot resume a superseded Run.');
@@ -205,20 +248,9 @@ const runHeadlessLifecyclePlan = async (context, api, planInput, { commandId, pr
     execution = await coordinator.run({ projectId: plan.project.id, runId: activeRunId, runtimePluginId: plan.run.runtimePluginId, maxConcurrency,
     maxRounds: continuousPolicy(state) || plan.intent.preset === 'release-exhaustive' || (plan.intent.action === 'produce' && state.profile.id === 'collection-batch') ? Infinity : maxRounds });
     state = await authorityStore.read(plan.project.id, activeRunId);
-    const beforeReview = state.revision;
-    state = await applyPendingInterruptionReviews(api, state, commandId);
-    if (state.revision !== beforeReview) continue;
-    const review = reviewableInterruptions(state)[0];
-    if (!review) {
-      const reopened = await retryHistoricalSeal(context, api, state, commandId, onGateProgress);
-      if (!reopened) break;
-      state = reopened;
-      continue;
-    }
-    const scheduled = await api.scheduleInterruptionReview(plan.project.id, activeRunId, review.feature.id,
-      `${commandId}.diagnose.${review.decision.problem.submissionId}`);
-    if (!scheduled) break;
-    state = scheduled.state;
+    const advanced = await advanceIdleInterruption({ context, api, state, project, commandId, onProgress: onGateProgress });
+    if (!advanced) break;
+    state = advanced;
   }
   if (!state.features.every(isExecutionComplete)) {
     if (state.profile.id === 'collection-batch' && plan.intent.action === 'produce') {
@@ -291,8 +323,18 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
   const pendingReviewAtEntry = await hasPendingResumableIntervention(started.state, api.evidenceStore, authorityStore);
   let state = await applyPendingInterruptionReviews(api, started.state, commandId);
   const activeRunId = state.runId;
+  const memoryRetry = await inspectRecoveredContinuousMemoryRetry({ state, project, authorityStore, evidenceStore: api.evidenceStore });
+  if (!resume) {
+    const outputBindingRetry = await inspectRecoveredOutputBindingRetry({ state, project, authorityStore, evidenceStore: api.evidenceStore });
+    const headroomRetry = outputBindingRetry || memoryRetry ? null : await findHeadroomRetry(state, api.evidenceStore, project);
+    const retry = outputBindingRetry ?? memoryRetry ?? headroomRetry;
+    if (retry) state = (await api.kernel.reopenFeature(plan.project.id, activeRunId, {
+      featureId: retry.featureId, reason: headroomRetry ? headroomRetryReason(headroomRetry) : retry.reason },
+    { expectedRevision: state.revision, commandId: `${commandId}.${outputBindingRetry ? 'output-binding' : memoryRetry ? 'continuous-memory' : 'host-headroom'}.reopen.${retry.featureId}` })).state;
+  }
   const hostCheckReviews = [...await inspectDevelopmentHostCheckReview(state, authorityStore, api.evidenceStore),
     ...await inspectDeliveryFailureRetries(state,api.evidenceStore),
+    ...(resume && memoryRetry ? [memoryRetry] : []),
     ...((resume || state.metadata?.completionCarryover?.progressOnly)
       ? await historicalSealReviews(context, api, state, onGateProgress) : [])];
   const repairHistoricalResume = async featureId => {
@@ -305,6 +347,10 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
   };
   const reviewedHostReason = featureId => {
     const review = hostCheckReviews.find(item => item.featureId === featureId);
+    if (review?.kind === 'continuous-memory-recovery') return review.reason;
+    if (review?.headroomRestored) return headroomRetryReason(review);
+    if (review?.ownerRepair) return deliveryOwnerRetryReason(review);
+    if (review?.toolchainResolved) return `The approved check ${review.checkId} has a newly resolved toolchain. Rerun the original check. Failure evidence: ${review.evidenceRef}`;
     return review ? review.kind==='delivery-failure-retry'
       ? `Repair the failed original Host check ${review.checkId} within the existing project boundary and remaining attempt budget. Failure evidence: ${review.evidenceRef}. Preserve all acceptance and resource limits; rerun fresh original checks. This is not a passing review or completion.`
       : `development-host-check-reviewed:${review.evidenceRef}` : null;
@@ -329,7 +375,8 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
         : await repairHistoricalResume(blocked.id);
       assert(!inputBindingRepairs.some(item => item.featureId === blocked.id) || repaired,
         'VERIFICATION_INPUT_REPAIR_STALE', 'Input binding proof changed before reopening.');
-      const reviewed = !repaired && interruptionReviews.some(item => item.feature.id === blocked.id)
+      const directOwnerRepair = hostCheckReviews.some(item => item.featureId === blocked.id && item.ownerRepair);
+      const reviewed = !repaired && !directOwnerRepair && interruptionReviews.some(item => item.feature.id === blocked.id)
         ? await api.scheduleInterruptionReview(plan.project.id, activeRunId, blocked.id, `${commandId}.resume.diagnose`) : null;
       state = repaired?.state ?? reviewed?.state ?? (await api.kernel.reopenFeature(plan.project.id, activeRunId,
         { featureId: blocked.id, reason: reviewedHostReason(blocked.id) ?? 'implement-automatic-continuation' },
@@ -460,6 +507,8 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
     const leases = state.leases.filter(lease => lease.status === 'active');
     if (!leases.length) {
       if (state.features.every(isExecutionComplete)) break;
+      const advanced = await advanceIdleInterruption({ context, api, state, project, commandId, onProgress: onGateProgress });
+      if (advanced) { state = advanced; continue; }
       if (featureGates && !featureGates.ok) {
         if (state.profile.id === 'collection-batch' && plan.intent.action === 'produce') {
           const retried = await retryFailedGates(featureGates.results);
@@ -484,14 +533,6 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
         }
       }
       const reason = visibleLifecycleStopReason(state);
-      const review = reviewableInterruptions(state)[0];
-      if (review) {
-        const scheduled = await api.scheduleInterruptionReview(plan.project.id, activeRunId, review.feature.id,
-          `${commandId}.diagnose.${review.decision.problem.submissionId}`);
-        if (scheduled) { state = scheduled.state; continue; }
-      }
-      const reopened = await retryHistoricalSeal(context, api, state, commandId, onGateProgress);
-      if (reopened) { state = reopened; continue; }
       rounds.push({ round: completedRounds + 1, status: 'attention-required', reason });
       return { status: 'attention-required', reason, planDigest: plan.planDigest, rounds, blockedFeatures: blockedFeatures(state), state };
     }
@@ -570,11 +611,15 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
       const inputReady = businessResult.blocker?.code === INPUT_BINDING_BLOCKER
         && (await inspectVerificationInputRepairs(state, plan.run.executionWorkspaceRoot, project.workspace.excluded ?? []))
           .some(item => item.featureId === feature.id);
+      const deliveryOwnerRepair = businessResult.status === 'blocked' && businessResult.failureClass === 'implementation-incomplete'
+        && feature.metadata?.deliveryBatch && (await inspectDeliveryFailureRetries(state, api.evidenceStore, project))
+          .find(review => review.featureId === feature.id && review.ownerRepair);
       const eligible = [
         ['input-binding', inputReady],
         ['native-interruption', businessResult.failureClass === 'runtime-interrupted'
           && await api.canRecoverNativeInterruption(plan.project.id, activeRunId, feature.id)],
         ['result-correction', rejected && submitted.result.featureState === 'blocked'],
+        ['delivery-owner-repair', deliveryOwnerRepair],
         ['quality-scope', businessResult.status === 'blocked' && businessResult.failureClass === 'scope-blocker' && qualityScopePaths.length > 0],
         ['verification-path', shouldRetryImplementationVerificationPath({ feature, result: businessResult, state })],
         ['implementation-progress', shouldContinueImplementationProgress({ feature, result: businessResult, state, submission })],
@@ -600,6 +645,10 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
           reason: `${rejected.result.summary}. Reinspect the current source and correct the rejected result before reporting completion.`,
         }, { expectedRevision: state.revision, commandId: `${commandId}.reopen.${dispatch.dispatchId}` });
         state = reopened.state;
+      } else if (selected === 'delivery-owner-repair') {
+        state = (await api.kernel.reopenFeature(plan.project.id, activeRunId, {
+          featureId: feature.id, reason: deliveryOwnerRetryReason(deliveryOwnerRepair),
+        }, { expectedRevision: state.revision, commandId: `${commandId}.delivery-owner-repair.${dispatch.dispatchId}` })).state;
       } else if (selected === 'quality-scope') {
         const added = qualityScopePaths;
         const reopened = await api.kernel.reopenFeature(plan.project.id, activeRunId, {

@@ -7,8 +7,9 @@ import {captureWorkspace} from '../src/common/workspace-snapshot.mjs';
 import {digestJson,sha256} from '../src/common/canonical.mjs';
 import {applyConfiguredFileBoundary} from '../src/common/configured-file-boundary.mjs';
 import {validateContinuousExecution} from '../src/common/continuous-execution.mjs';
-import {inspectContinuousPolicyMigration,applyContinuousPolicyMigration,readContinuousConfigurationBridge} from '../src/application/continuous-policy-migration.mjs';
+import {sealContinuousPolicyMigrationBaseline,inspectContinuousPolicyMigration,applyContinuousPolicyMigration,readContinuousConfigurationBridge} from '../src/application/continuous-policy-migration.mjs';
 import {assessRecoveredImplementationContinuation,assessVerifiedImplementationContinuation} from '../src/application/plan-source-compatibility.mjs';
+import {inspectRecoveredContinuousMemoryRetry} from '../src/application/continuous-memory-retry.mjs';
 
 test('policy configuration migration preserves submissions, history and completion and rejects unrelated edits',async t=>{
  const f=await makeFixture();t.after(f.cleanup);
@@ -65,4 +66,69 @@ test('policy configuration migration preserves submissions, history and completi
  const wrong={...legacy,metadata:{...legacy.metadata,configurationRebase:{...legacy.metadata.configurationRebase,evidenceRef:s.metadata.continuousConfigurationRebase.evidenceRef}}};
  await assert.rejects(assessRecoveredImplementationContinuation({...admission,priorRuns:[origin,wrong]}),{code:'CONFIGURATION_REBASE_INVALID'});
  await assert.rejects(readContinuousConfigurationBridge({...bridgeInput,currentSnapshot:{digest:'forged'}}),{code:'CONTINUOUS_MIGRATION_INVALID'});
+});
+
+test('H4 memory adjustment preserves the original policy, submissions and attempt history', async t => {
+ const original = validateContinuousExecution({version:'continuous-execution/1'});
+ const f = await makeFixture({policy:{continuousExecution:original}});
+ t.after(f.cleanup);
+ const file = resolve(f.workspace,'harness.json');
+ const config = {schemaVersion:'1.2',project:{input:{id:'project'},executionPolicy:original}};
+ const setConfiguration = executionPolicy => writeFile(file,JSON.stringify({...config,project:{...config.project,executionPolicy}}));
+ await setConfiguration(original);
+ await startRun(f,{features:[feature('owner',{stage:'implementation'})]});
+ const {dispatch} = await dispatchAndBind(f,'run');
+ const {state} = await recordResult(f,'run',dispatch,{status:'blocked',changedFiles:[],summary:'compiler allocation failed',
+   failureClass:'environment',blocker:{kind:'environment',summary:'compiler allocation failed'}});
+ const project = await f.harness.projectRegistry.get(f.projectId);
+ const baseline = await sealContinuousPolicyMigrationBaseline({state,project,evidenceStore:f.harness.evidenceStore});
+ const candidate = structuredClone(original);
+ candidate.resources.testMemoryMiB = 4096;
+ const input = {state,project,baselineRef:baseline.ref,evidenceStore:f.harness.evidenceStore,kernel:f.harness.kernel,
+   commandId:'test-memory-migration'};
+ const approval = {actor:'human-user',decision:'approved',action:'increase-continuous-execution-memory',
+   previousPolicyDigest:digestJson(original),policyDigest:digestJson(candidate)};
+
+ await setConfiguration({...candidate,resources:{...candidate.resources,cpuPercent:50}});
+ await assert.rejects(inspectContinuousPolicyMigration(input),{code:'CONTINUOUS_MIGRATION_INVALID'});
+ await setConfiguration({...candidate,resources:{...candidate.resources,buildMemoryMiB:4096}});
+ await assert.rejects(inspectContinuousPolicyMigration(input),{code:'CONTINUOUS_MIGRATION_INVALID'});
+ await setConfiguration(candidate);
+ await assert.rejects(sealContinuousPolicyMigrationBaseline(input),{code:'CONTINUOUS_MIGRATION_INVALID'});
+ await assert.rejects(applyContinuousPolicyMigration({...input,approval:{...approval,previousPolicyDigest:approval.policyDigest}}),
+   {code:'CONTINUOUS_MIGRATION_APPROVAL_REQUIRED'});
+ const {state: rebased} = await applyContinuousPolicyMigration({...input,approval});
+ assert.deepEqual(rebased.metadata.continuousExecution, original);
+ assert.deepEqual(rebased.attempts,state.attempts);
+ assert.deepEqual(rebased.submissions,state.submissions);
+ assert.deepEqual(rebased.features,state.features);
+ const currentSnapshot = await captureWorkspace(f.workspace);
+ const read = origin => readContinuousConfigurationBridge({origin,evidenceStore:f.harness.evidenceStore,currentSnapshot,workspaceRoot:f.workspace});
+ assert.equal((await read(rebased)).fromSourceDigest,state.sourceDigest);
+ await assert.rejects(read({...rebased,decisions:[]}),{code:'CONTINUOUS_MIGRATION_APPROVAL_REQUIRED'});
+
+ const replacementRunId = 'replacement', replacementPlanDigest = digestJson('replacement-plan');
+ const carryoverDigest = digestJson('carryover');
+ const {state: retired} = await f.harness.authorityStore.transact(f.projectId,'run',
+   {commandId:'retire-for-memory-retry-test',expectedRevision:rebased.revision,payload:{}}, draft => {
+     draft.status = 'superseded';
+     draft.metadata.supersededByRunId = replacementRunId;
+     draft.metadata.supersedePlanDigest = replacementPlanDigest;
+     draft.metadata.completionCarryover = {plan:{carryoverDigest}};
+   });
+ const model = {...structuredClone(rebased),runId:replacementRunId,dispatches:[],leases:[],metadata:{
+   ...rebased.metadata,commandIntent:{action:'implement'},continuousExecution:candidate,lifecyclePlanDigest:replacementPlanDigest,
+   completionCarryover:{priorRunId:'run',priorAuthorityDigest:retired.authorityDigest,carryoverDigest}}};
+ const retryProject = {...project,policy:{...project.policy,continuousExecution:candidate}};
+ const inspect = (state,project=retryProject) => inspectRecoveredContinuousMemoryRetry({state,project,
+   authorityStore:f.harness.authorityStore,evidenceStore:f.harness.evidenceStore});
+ const retry = await inspect(model);
+ assert.equal(retry.featureId,'owner');
+ assert.equal(retry.submissionDigest,rebased.submissions[0].submissionDigest);
+ assert.equal(model.features[0].state,'blocked');
+ assert.equal(await inspect(model,project),null);
+ assert.deepEqual(await inspect({...model,submissions:[]}),retry);
+ assert.equal(await inspect({...model,submissions:[],attempts:{}}),null);
+ assert.equal(await inspect({...model,dispatches:[{featureId:'owner',status:'committed'}]}),null);
+ assert.equal(await inspect({...model,events:[...model.events,{type:'feature.reopened',featureId:'owner',reason:retry.reason}]}),null);
 });

@@ -200,6 +200,11 @@ export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dat
     if (effect.state === 'settled' || effect.state === 'contained' && !supplementAbsence) return effect;
     const listed = snapshot ?? await listAll({ effectId: effect.effectId, reason });
     const task = taskForEffect(listed.tasks, effect);
+    const requestedName = `ah_${digestJson({ sessionId, ...effect.binding }).slice(0, 20)}`;
+    const observedUnleased = effect.state === 'spawn-requested' && effect.sessionId === sessionId
+      && effect.taskName === requestedName && task?.agent_name.endsWith(`/${requestedName}`);
+    const observation = { observationRequestDigest: listed.request.requestDigest,
+      ...(observedUnleased ? { observationSessionId: sessionId } : {}) };
     if (supplementAbsence && task) throw Object.assign(new Error('A previously missing Agent reappeared; its old absence cannot be supplemented.'), { code: 'CODEX_COLLABORATION_AGENT_ABSENCE_UNVERIFIED' });
     if (!task && fenceMissing) {
       const target = nonEmpty(effect.canonicalAgentName, 'CODEX_COLLABORATION_AGENT_ID_REQUIRED', 'Recovery requires the original canonical Agent name.');
@@ -216,7 +221,7 @@ export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dat
       return transition(effect, 'contained', { outcome }, `contain.${effect.revision}`);
     }
     if (!task || terminalNativeStatus(task.agent_status)) {
-      return transition(effect, 'contained', { outcome: { reason, disposition: task ? 'already-terminal' : 'not-observed', observedAgentName: task?.agent_name ?? null, observationRequestDigest: listed.request.requestDigest } }, `contain.${effect.revision}`);
+      return transition(effect, 'contained', { ...(observedUnleased ? { canonicalAgentName: task.agent_name } : {}), outcome: { reason, disposition: task ? 'already-terminal' : 'not-observed', observedAgentName: task?.agent_name ?? null, ...observation } }, `contain.${effect.revision}`);
     }
     const target = task.agent_name;
     const interrupted = await hostRequest({ operation: 'interrupt', tool: 'collaboration.interrupt_agent', arguments: { target }, binding: { effectId: effect.effectId, reason } });
@@ -225,7 +230,7 @@ export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dat
     if (after && !terminalNativeStatus(after.agent_status)) {
       throw Object.assign(new Error(`Codex collaboration could not verify containment of ${target}.`), { code: 'CODEX_COLLABORATION_CONTAINMENT_UNVERIFIED', details: { effectId: effect.effectId, target } });
     }
-    return transition(effect, 'contained', { canonicalAgentName: target, outcome: { reason, disposition: 'interrupted', target, interruptRequestDigest: interrupted.request.requestDigest, interruptResultDigest: digestJson(interrupted.result), verificationRequestDigest: verified.request.requestDigest } }, `contain.${effect.revision}`);
+    return transition(effect, 'contained', { canonicalAgentName: target, outcome: { reason, disposition: 'interrupted', target, ...observation, interruptRequestDigest: interrupted.request.requestDigest, interruptResultDigest: digestJson(interrupted.result), verificationRequestDigest: verified.request.requestDigest } }, `contain.${effect.revision}`);
   };
 
   const reconcile = async ({ activeEffectIds = [] } = {}) => {
@@ -283,7 +288,16 @@ export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dat
         exactKeys(result, ['task_name'], 'CODEX_COLLABORATION_SPAWN_RESULT_INVALID', 'Codex collaboration spawn_agent result has an invalid envelope.');
         const nativeTaskName = nonEmpty(result.task_name, 'CODEX_COLLABORATION_TASK_NAME_REQUIRED', 'Codex collaboration spawn_agent did not return a canonical task name.');
         if (nativeTaskName !== taskName && !nativeTaskName.endsWith(`/${taskName}`)) throw Object.assign(new Error('Codex collaboration spawn_agent returned a task name that does not match the requested task.'), { code: 'CODEX_COLLABORATION_TASK_NAME_MISMATCH', details: { requestedTaskName: taskName, nativeTaskName } });
-        const listed = await listAll({ effectId: effect.effectId, ...binding });
+        const observationBinding = { effectId: effect.effectId, ...binding };
+        let listed;
+        try { listed = await listAll(observationBinding); }
+        catch (error) {
+          if (error.code !== 'CODEX_ROLLOUT_RESPONSE_TIMEOUT' || error.details?.operation !== 'inspect'
+            || error.details?.tool !== 'collaboration.list_agents' || error.details?.matchingNativeCalls !== 0) throw error;
+          // The spawn result is already journaled. Only repeat the unanswered
+          // read, with a new request bound to the exact original effect.
+          listed = await listAll(observationBinding);
+        }
         const matches = listed.tasks.filter(task => task.agent_name === nativeTaskName);
         if (matches.length !== 1) throw Object.assign(new Error(`Codex collaboration did not expose the returned canonical task ${nativeTaskName}.`), { code: matches.length ? 'CODEX_COLLABORATION_AGENT_AMBIGUOUS' : 'CODEX_COLLABORATION_AGENT_NOT_FOUND' });
         const agentId = matches[0].agent_name;

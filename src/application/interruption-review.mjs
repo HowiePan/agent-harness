@@ -3,13 +3,16 @@ import { assert } from '../common/errors.mjs';
 import { defineNodeTaskContract } from '../common/task-contract.mjs';
 import { captureWorkspace } from '../common/workspace-snapshot.mjs';
 import { submissionAttempt } from '../kernel/attempt-budget.mjs';
-import { isIntervention } from '../kernel/intervention.mjs';
+import { isIntervention, reserveIntervention } from '../kernel/intervention.mjs';
 import { isDiagnosticFormatFailure, readDiagnosticResultRejection } from '../kernel/diagnostic-result-rejection.mjs';
 import { interventionAllowance } from '../common/interruption-contract.mjs';
 import { continuousPolicy, executionProblemId, executionBudgetBlocked, problemHistory, stagnantExecutionCycles, problemCycle } from '../common/continuous-execution.mjs';
 import { decideInterruption, featureContractDigest, interventionHistory } from './interruption-policy.mjs';
 import { diagnosisSchema, assessDiagnosis } from './interruption-diagnosis.mjs';
-import {inspectDependencyRepair,reserveDependencyRepair} from '../kernel/dependency-repair.mjs';
+import { compatibilityReviewCode, inspectDependencyRepair, needsCompatibilityClarification,
+  permitsCompatibilityRepair, reserveDependencyRepair } from '../kernel/dependency-repair.mjs';
+import { repairDependencyCandidates } from '../kernel/diagnostic-repair-actions.mjs';
+import { inheritedDependencySubjects, inheritedRepairClarification, dependencyStopFeedback } from '../kernel/inherited-dependency-repair.mjs';
 import {diagnosticIdentity} from '../common/diagnostic-identity.mjs';
 import {correctionStreak,taskFailureStreak,reviewedStrategyDigest} from '../common/task-repetition.mjs';
 
@@ -44,17 +47,27 @@ export const reviewableInterruptions = state => state.features.filter(feature =>
 
 const settled = (state, feature) => {
   if(feature.metadata.intervention.sourceDigest!==state.sourceDigest)return true;
-  if(inspectDependencyRepair(state,feature.id))return false;
   if(state.metadata?.dependencyRepairs?.some(r=>r.reviewSubmissionId===feature.submissionId))return true;
   if(state.decisions.some(d=>d.kind==='execution-strategy-rejected' && d.reviewSubmissionId===feature.submissionId))return true;
+  // A reserved correction owns the follow-up. New review rules apply to that
+  // correction without reassessing the immutable decision that scheduled it.
+  if (feature.submissionId && interventionHistory(state).some(item => item.correctionOf === feature.submissionId)) return true;
   const assessment = state.decisions.findLast(item => item.kind === 'execution-intervention-assessment' && item.reviewSubmissionId === feature.submissionId);
+  if (assessment?.disposition !== 'correction-required' && inspectDependencyRepair(state,feature.id)) return false;
+  const original = state.submissions.find(item => item.submissionId === feature.metadata.intervention.sourceSubmissionId);
+  const review = state.submissions.find(item => item.submissionId === feature.submissionId);
+  const value = review?.result?.outputs?.diagnosis?.value;
+  if (dependencyStopFeedback(state, feature, original, value)
+    .some(needed => !assessment?.assessment.issues.some(issue => issue.code === needed.code))) return false;
+  if (inheritedRepairClarification(state, feature, original, value)
+    && !assessment?.assessment.issues.some(issue => ['INHERITED_REPAIR_REVIEW_REQUIRED', 'DEPENDENCY_STOP_REVIEW_REQUIRED'].includes(issue.code))) return false;
+  const parent = state.features.find(item => item.id === feature.metadata.intervention.sourceFeatureId);
+  if (needsCompatibilityClarification(state, feature, parent, value)
+    && !assessment?.assessment.issues.some(issue => issue.code === compatibilityReviewCode)) return false;
   if(needsStructuredActions(state,feature)&&!assessment?.assessment.issues.some(i=>i.code==='STRUCTURED_RESOLUTION_ACTIONS_REQUIRED'))return false;
   if (!assessment || assessment.disposition === 'accepted') return false;
   if (assessment.disposition !== 'correction-required') return true;
-  const parent = state.features.find(item => item.id === feature.metadata.intervention.sourceFeatureId);
-  const ledger = interventionHistory(state);
-  return ledger.some(item => item.correctionOf === feature.submissionId)
-      || (!continuousPolicy(state) && problemHistory(state,parent).length >= interventionAllowance(parent,state))
+  return (!continuousPolicy(state) && problemHistory(state,parent).length >= interventionAllowance(parent,state))
       || (continuousPolicy(state) && correctionStreak(state,parent,assessment.assessment)>=continuousPolicy(state).recovery.sameStrategyFailures);
 };
 export const needsStructuredActions=(state,feature)=>{
@@ -108,24 +121,59 @@ export const applyPendingInterruptionReviews = async (api, state, commandId) => 
 /** Preparation may project a verified dependency return in an unpersisted Run model. */
 export const preparePendingDependencyRepair = async ({state,project,kernel,evidenceStore,authorityStore}) => {
   for (const feature of completedReviews(state)) {
-    if (!inspectDependencyRepair(state,feature.id)) continue;
+    if (settled(state, feature)) continue;
+    const original = state.submissions.find(item => item.submissionId === feature.metadata.intervention.sourceSubmissionId);
+    const review = state.submissions.find(item => item.submissionId === feature.submissionId);
+    const value = review?.result?.outputs?.diagnosis?.value;
+    const source = state.features.find(item => item.id === original?.featureId);
+    if (!inspectDependencyRepair(state,feature.id)
+      && !dependencyStopFeedback(state, feature, original, value).length
+      && !inheritedRepairClarification(state, feature, original, value)
+      && !needsCompatibilityClarification(state, feature, source, value)) continue;
     const prepared = await applyInterruptionReview({state,feature,project,kernel,evidenceStore,authorityStore,previewDependencyReturn:true});
     if (prepared) return prepared;
   }
   return null;
 };
 
-const dependencySubjects=(state,feature)=>(feature.dependsOn??[]).map(id=>state.features.find(f=>f.id===id)).filter(Boolean)
-  .map(f=>({id:f.id,contractDigest:featureContractDigest(f),ownerRole:f.ownerRole??f.task?.role?.id??'',objective:f.task?.objective??'',
-    acceptance:f.acceptance,referencePaths:f.allowedPaths}));
+const repairSubjects = (state, feature) => {
+  const direct = new Set(feature.dependsOn ?? []);
+  const dependencies = repairDependencyCandidates(state, feature, { transitive: true })
+    .map(f => ({
+      id: f.id, contractDigest: featureContractDigest(f), state: f.state,
+      proposalId: f.metadata?.deliveryOwnerProposal?.id ?? f.metadata?.approvedProposal?.id ?? null,
+      verification: f.metadata?.approvedProposal?.verification ?? [],
+      objective: f.task?.objective ?? '',
+      direct: direct.has(f.id), completionSubmissionId: f.state === 'completed' ? f.submissionId : null,
+      ownerRole: f.ownerRole ?? f.task?.role?.id ?? '', acceptance: f.acceptance,
+      referencePaths: f.allowedPaths, forbiddenPaths: f.forbiddenPaths,
+    }));
+  const approved = state.metadata?.approvedPlan;
+  const completed = new Map(approved?.amendmentBaseline?.completedProposals?.map(row => [row.proposalId, row]));
+  const approvedProposals = (approved?.typedPlan?.proposedFeatures ?? [])
+    .filter(proposal => proposal.projectId === state.projectId && proposal.disposition === 'project-owned')
+    .map(proposal => {
+      const row = completed.get(proposal.id);
+      return { id: proposal.id, dependsOn: proposal.dependsOn,
+        ...(row?.originRunId && row.submissionId && row.proposalDigest === digestJson(proposal)
+          ? { inheritedCompletion: row, contracts: proposal.contracts } : {}) };
+    });
+  const inheritedDependencies = inheritedDependencySubjects(state, feature).map(({ row, proposal }) => ({
+    ownerFeatureId: row.featureId, ownerProposalDigest: row.proposalDigest, ownerSubmissionId: row.submissionId,
+    proposalId: proposal.id, contracts: proposal.contracts, verification: proposal.verification, allowedPaths: proposal.allowedPaths,
+  }));
+  return { dependencies, ...(permitsCompatibilityRepair(state, feature) && { implementationCompatibilityRepair: true }),
+    ...(inheritedDependencies.length && { inheritedDependencies }), ...(approvedProposals.length && { approvedProposals,
+    approvedPlanDocument: approved.typedPlan.expandedPlan ?? null }) };
+};
 const isIncompletePlanning = (feature, submission) =>
   feature.metadata?.stage === 'version-planning' && submission.result?.failureClass === 'planning-incomplete';
 
-const makeReview = (feature, submission, decisionRef, sourceDigest, correction = null, dependencies = []) => {
+const makeReview = (feature, submission, decisionRef, sourceDigest, correction, repairContext) => {
   const subject = { id: feature.id, logicalRoot: feature.logicalRoot, task: feature.task,
     allowedPaths: feature.allowedPaths, forbiddenPaths: feature.forbiddenPaths,
     acceptance: feature.acceptance, deliveryBatch: feature.metadata?.deliveryBatch ?? null,
-    proposal: feature.metadata?.approvedProposal ?? feature.metadata?.deliveryOwnerProposal ?? null, dependencies };
+    proposal: feature.metadata?.approvedProposal ?? feature.metadata?.deliveryOwnerProposal ?? null, ...repairContext };
   const task = defineNodeTaskContract({ role: { id: 'execution-diagnostician', description: 'Independently diagnoses an execution interruption without source writes.' },
     objective: `Review the concrete remaining work and blocker of ${feature.id} under its unchanged approved contract.`,
     inputs: [{ id: 'subject', source: 'feature', path: 'intervention.subject', description: 'Original task, approved scope and acceptance.' }],
@@ -143,7 +191,14 @@ const makeReview = (feature, submission, decisionRef, sourceDigest, correction =
       ...(isIncompletePlanning(feature, submission) ? ['If local planning can proceed but a later delivery check needs an unavailable input, report that prerequisite in the outer deliveryPrerequisites with a source-bound evidence path and the same ID as its unavailable input-discovery and external-prerequisite question. Keep the exact missing input and next action in contractReview.escalation, and identify the feasible remaining planning strategy. An input required to complete the current plan still blocks planning.'] : []),
       'A finished diagnosis returns status completed even when its conclusion is unresolved, contract-change or external-prerequisite: that conclusion blocks the original task. Use blocked or failed status only when this diagnostic itself cannot deliver the required source-bound analysis.',
       'Recommend in-scope only with a concrete strategy that preserves the entire approved batch, commands, obligations, dependency boundaries, write scope and budget. Do not silently split the batch, drop tests or combine unrelated batches.',
-      'Separate mixed blockers into resolutionActions. An existing dependency repair names its exact subject.dependencies id and contractDigest, source-evidenced paths and retained checks; do not classify local script repair as an external service merely because another Feature owns it. Project roots are hard write boundaries; dependency referencePaths do not enlarge or restrict declared ownership.',
+      'Separate mixed blockers into resolutionActions. Check the transitive subject.dependencies and the same-project subject.approvedProposals before concluding that an upstream owner is absent. Use the hash-pinned subject.approvedPlanDocument when the proposal summaries need clarification. An existing dependency repair names its exact subject.dependencies id and contractDigest, source-evidenced paths and retained checks; do not classify local script repair as an external service merely because another Feature owns it. Project roots are hard write boundaries; dependency referencePaths do not enlarge or restrict declared ownership.',
+      'To repair an inherited owner, use only a listed subject.inheritedDependencies entry. Return a dependency-repair action with its exact ownerFeatureId, ownerProposalDigest and ownerSubmissionId, omit ownerContractDigest, and list current source evidence for every repair path. Use conclusion in-scope, mark the action remaining, include contractReview, and retain the original checks. An ordinary repair covers behavior and verification in the original owner contract. A real contract change remains blocked. Do not grant authority to an unlisted historical or unrelated owner.',
+      ...(repairContext.implementationCompatibilityRepair ? [
+        'An approved implement may also complete a missing producer capability required by a verbatim, already-approved consumer criterion. A producer not spelling out the required combination is insufficient to stop. Use dependency-repair with compatibilityRepair:{criterionIndex,verificationIndex,preservation,verification} when the existing same-project upstream owner can deliver it using only its original write scope, contracts, verification routes and execution allowance. This rule also applies to inherited owners. Give the exact owner identity, original producer criterion, completion and source hashes in dependencyReviews.',
+        'For compatibilityRepair, keep every original consumer criterion applicable and mark the action remaining. Explain the specific mechanism that preserves existing producer and consumer guarantees, including observable acceptance, error, privacy, cost and rollback where relevant. verificationIndex is the zero-based index in the selected owner verification list. Describe focused positive and negative cases exercised by that check. Bind the current files anchoring the repair in paths, the selected criterion evidencePaths and dependencyReviews. Additional implementation and test files must remain within the original owner scope. Include remaining work and cost. Use in-scope with no materialChange only when the changes preserve all original obligations. Stop for an actual conflict, changed protected guarantee, unavailable authority, or exceeded budget.',
+      ] : []),
+      'Before requesting a protected decision, list relevant local production paths in the blocked resolution action. Check each completed direct, transitive or inherited dependency owning any of those paths against its original obligations. If covered, propose an exact dependency-repair action. Otherwise add a contractReview.dependencyReviews row with ownerFeatureId, ownerDigest (contractDigest for current dependencies or ownerProposalDigest for inherited dependencies), ownerSubmissionId (completionSubmissionId for current dependencies), a verbatim criterion from subject.dependencies[].acceptance or subject.inheritedDependencies[].contracts, the concrete reason the contract excludes the work, and evidencePaths covering its relevant paths with exact current hashes in evidence. If the criterion contains a document reference, copy the entire literal entry, including the reference and any prefix, into criterion. Put the meaning of the referenced text in reason. File ownership alone does not authorize a write or settle the contract question.',
+      'When a Plan change is proposed despite a relevant approved owner, compare the original consumer and owner obligations. Treat missing implementation needed to meet the existing acceptance as local work if the originally authorized owner can preserve every approved requirement, interface, protected property, check and budget. Explain the preservation mechanism and verification in remainingWork. For a material change, provide contractReview.materialChange with featureId, verbatim approved criterion, change, whyPreservationFails and current evidencePaths. Identify the actual change to be approved and why preserving the existing obligations fails. Silence about a particular implementation technique is insufficient.',
       'For missing historical or verification inputs, first perform bounded read-only discovery from exact project-owned source inventories and catalogs. Never scan external/control roots, invent historical artifacts, generate expected results from the implementation under test, download or waive acceptance. Use kind input-discovery with status pending only when that read-only investigation remains to do; unavailable identifies inspected source-bound catalogs and preserves the prerequisite. Found requires verification-input-catalog/1 with versioned, purpose-labelled hash-bound input entries. Discovery is input context, never acceptance credit. Link each external unknown to its actionId. Never hide unavailable inputs to clear another repair.',
       'A missing catalog format alone is not proof that historical materials are unavailable. When concrete source-bound candidates exist and evaluating provenance, independent expectations, obligation mapping and truthful registration fits the original batch, propose kind input-admission. Include admission:{candidates:[{path,sha256}],work,verification}, project-owned paths, and the entire preparation cost in remainingWork with linked unitsIncluded:true questions. This schedules original-owner implementation work, grants no input certification or acceptance credit, and permits no fabricated history, new historical producer, download, external writes or waiver. If materials are truly absent or applicability cannot be established, preserve the precise prerequisite. Never label candidate scripts as found inputs or an alternate-schema inventory as verification-input-catalog/1.',
       'A changed estimate alone is not a contract change. If remaining work fits the original capacity, recommend continuation. If it cannot, identify the exact smallest contract difference and evidence. Do not approve any change.',
@@ -163,6 +218,8 @@ const makeReview = (feature, submission, decisionRef, sourceDigest, correction =
       outputPorts: { diagnosis: 'execution-diagnosis-v1' }, outputValueSchemas: { diagnosis: diagnosisSchema },
       intervention: { sourceFeatureId: feature.id, sourceSubmissionId: submission.submissionId,
         contractDigest: featureContractDigest(feature), sourceDigest, decisionRef, subject, identityVersion:3, contractReviewVersion:'contract-applicability/1',
+        inheritedRepairReview: true,
+        ...(repairContext.implementationCompatibilityRepair ? { implementationCompatibilityReview: true } : {}),
         ...(correction ? { correctionOf: correction.submissionId, assessmentId: correction.assessmentId,
           validationFeedback: correction.assessment,
           ...(correction.value ? { priorRecommendation: correction.value } : {}) } : {}) } } };
@@ -183,7 +240,7 @@ export const scheduleInterruptionReview = async ({ state, featureId, project, ke
     epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest,
     mediaType: 'application/json', labels: ['interruption-decision'] });
   return kernel.scheduleIntervention(state.projectId, state.runId, { sourceFeatureId: featureId,
-    sourceSubmissionId: submission.submissionId, evidenceRef: proof.ref, feature: makeReview(feature, submission, proof.ref, state.sourceDigest,null,dependencySubjects(state,feature)) },
+    sourceSubmissionId: submission.submissionId, evidenceRef: proof.ref, feature: makeReview(feature, submission, proof.ref, state.sourceDigest,null,repairSubjects(state,feature)) },
   // A dependency repair can change source while the original blocked
   // Submission and lifecycle command remain unchanged. Bind the transaction
   // to the same observation identity as its diagnostic, not just that prefix.
@@ -215,12 +272,28 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
     epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest };
   const planning = Boolean(continuousPolicy(state) && spec.contractReviewVersion && isIncompletePlanning(parent, original));
   const dependencyCandidate = inspectDependencyRepair(state, feature.id);
-  const protectedReturn = dependencyCandidate?.protectedRemainder === true;
+  const rechecksDependencyScope = spec.validationFeedback?.issues.some(issue =>
+    ['DEPENDENCY_STOP_REVIEW_REQUIRED', 'MATERIAL_CONTRACT_CHANGE_REVIEW_REQUIRED', 'DEPENDENCY_REPAIR_BASIS_REQUIRED'].includes(issue.code));
+  const protectedReturn = Boolean(dependencyCandidate && (dependencyCandidate.protectedRemainder || dependencyCandidate.inheritedOwner
+    || dependencyCandidate.compatibilityRepair || rechecksDependencyScope));
+  const stopFeedback = dependencyCandidate ? [] : dependencyStopFeedback(state, feature, original, value);
+  const clarifyInherited = !stopFeedback.length && inheritedRepairClarification(state, feature, original, value);
+  const clarifyCompatibility = !dependencyCandidate && needsCompatibilityClarification(state, feature, parent, value);
+  const structuredActionsRequired = needsStructuredActions(state, feature);
+  const assessmentKind = stopFeedback[0]?.code === 'MATERIAL_CONTRACT_CHANGE_REVIEW_REQUIRED' ? 'intervention-material-change-assessed'
+    : stopFeedback.length ? 'intervention-dependency-stop-assessed'
+    : clarifyInherited ? 'intervention-inherited-repair-assessed'
+    : clarifyCompatibility ? 'intervention-compatibility-assessed' : protectedReturn ? 'intervention-dependency-assessed'
+    : structuredActionsRequired ? 'intervention-resolution-assessed' : 'intervention-assessed';
+  const assessmentId = `${assessmentKind}/${submission.submissionId}`;
+  const previousAssessment = state.decisions.find(item => item.id === assessmentId);
   const assessment = rejected ? {
     disposition: 'correction-required', boundaries: [], rejectionEvidenceRef: rejected.evidenceRef,
     issues: (rejected.rejection.errors.length ? rejected.rejection.errors.slice(0, 8) : [submission.result.summary])
       .map(instruction => ({ code: rejected.rejection.code, path: /^\$[^:]*?(?=:)/.exec(instruction)?.[0] ?? null, instruction })),
   } : await assessDiagnosis({ value, parent, snapshot, workspaceRoot: state.metadata.workspace.root, evidenceStore, evidenceContext,
+    previousObservations: (previousAssessment ?? state.decisions.findLast(item =>
+      item.kind === 'execution-intervention-assessment' && item.reviewSubmissionId === submission.submissionId))?.assessment.observations,
     projectFilePolicy: state.metadata.projectFilePolicy,
     // Validate the protected criteria now and defer the stop certificate while an authorized repair can run.
     requireContractReview:protectedReturn||Boolean(continuousPolicy(state)&&spec.contractReviewVersion&&!dependencyCandidate),
@@ -228,7 +301,47 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
     sourceSubmissionId:original.submissionId,submissions:state.submissions,
     planningDeliveryPrerequisites: planning ? submission.result.deliveryPrerequisites : [] });
   if(protectedReturn)assessment.dependencyRepairActionId=dependencyCandidate.actionId;
-  if(needsStructuredActions(state,feature)&&!dependencyCandidate){
+  if (dependencyCandidate?.compatibilityRepair) assessment.compatibilityRepair = dependencyCandidate.compatibilityRepair;
+  if (!dependencyCandidate && value?.resolutionActions?.some(action => action.compatibilityRepair)) {
+    assessment.disposition = 'correction-required';
+    assessment.issues.push({ code: 'IMPLEMENTATION_COMPATIBILITY_REPAIR_INVALID',
+      instruction: 'Bind one eligible upstream owner, original consumer criterion, exact owned files, producer completion and retained verification. Record a real boundary if these constraints cannot be met.' });
+  }
+  if (rechecksDependencyScope && !rejected && value.conclusion === 'in-scope'
+    && value.resolutionActions?.some(item => item.kind === 'dependency-repair')) {
+    const candidate = dependencyCandidate;
+    const owner = state.features.find(item => item.id === candidate?.ownerFeatureId);
+    const ownerCriteria = owner?.acceptance ?? inheritedDependencySubjects(state, parent)
+      .find(({ row }) => row.featureId === candidate?.ownerFeatureId)?.proposal.contracts ?? [];
+    const rows = value.contractReview?.dependencyReviews?.filter(row => row.ownerFeatureId === candidate?.ownerFeatureId) ?? [];
+    const [basis] = rows;
+    if (!candidate || rows.length !== 1 || basis.ownerDigest !== (candidate.ownerContractDigest ?? candidate.inheritedOwner?.proposalDigest)
+      || basis.ownerSubmissionId !== candidate.ownerSubmissionId || !ownerCriteria.includes(basis.criterion) || !basis.reason.trim()
+      || !candidate.repairPaths.every(path => basis.evidencePaths.includes(path) && value.evidence.some(item => item.path === path))
+      || !value.contractReview.alternatives.some(item => item.actionId === candidate.actionId && item.state === 'remaining')) {
+      assessment.disposition = 'correction-required';
+      assessment.issues.push({ code: 'DEPENDENCY_REPAIR_BASIS_REQUIRED',
+        instruction: 'Bind the eligible existing dependency and mark the exact repair action remaining. Include one dependencyReviews row for that owner, exact digest and completion, a verbatim approved producer criterion, the concrete preservation mechanism in reason, and source evidence for all repair paths. Keep the original consumer criteria, verification and work estimates.' });
+    }
+  }
+  if (stopFeedback.length) {
+    assessment.disposition = 'correction-required';
+    assessment.issues.push(...stopFeedback.map(({ owners, ...issue }) => owners ? {
+      code: issue.code,
+      instruction: 'Review the listed candidate owners against their original obligations before escalating. Return an authorized dependency repair or source-bound dependencyReviews for every unavailable owner.',
+      owners: owners.map(({ criteria, ...owner }) => owner),
+    } : issue));
+  }
+  if(clarifyInherited){
+    assessment.disposition='correction-required';
+    assessment.issues.push({code:'INHERITED_REPAIR_REVIEW_REQUIRED',instruction:'Evaluate whether the missing behavior is already covered by a listed inherited owner. Bind its exact original contract, completion and verification. Only return dependency-repair for work within that unchanged contract.'});
+  }
+  if (clarifyCompatibility) {
+    assessment.disposition = 'correction-required';
+    assessment.issues.push({ code: compatibilityReviewCode,
+      instruction: 'Apply the implement compatibility repair rule to the unchanged consumer acceptance. Specify an exact feasible producer repair and verification, or show which existing protected obligation or execution boundary it would violate.' });
+  }
+  if(structuredActionsRequired&&!dependencyCandidate){
     assessment.disposition='correction-required';
     assessment.issues.push({code:'STRUCTURED_RESOLUTION_ACTIONS_REQUIRED',instruction:'Separate legacy mixed prerequisites into resolutionActions. Use exact declared dependency identities and contract digests for local dependency repair. Investigate missing inputs read-only; retain genuine unavailable inputs and every original check. Never infer ownership or authority from prose.'});
   }
@@ -236,11 +349,9 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
     assessment.disposition='correction-required';
     assessment.issues.push({code:'INPUT_DISCOVERY_REQUIRED',instruction:'Finish the declared bounded read-only catalog investigation. Return found with source-bound catalog and exact input hashes, or unavailable with inspected catalogs. Preserve all other blockers, repairs and acceptance.'});
   }
-  if (previewDependencyReturn && (!dependencyCandidate || assessment.disposition !== 'blocked')) return null;
-  const assessmentKind = protectedReturn ? 'intervention-dependency-assessed'
-    : needsStructuredActions(state,feature) ? 'intervention-resolution-assessed' : 'intervention-assessed';
-  const assessmentId = `${assessmentKind}/${submission.submissionId}`;
-  const previousAssessment = state.decisions.find(item => item.id === assessmentId);
+  const clarifyDependencyStop = stopFeedback.length > 0 || clarifyInherited || clarifyCompatibility
+    || assessment.issues.some(issue => issue.code === 'DEPENDENCY_REPAIR_BASIS_REQUIRED');
+  if (previewDependencyReturn && !clarifyDependencyStop && (!dependencyCandidate || assessment.disposition !== 'blocked')) return null;
   const proof = previousAssessment ? { ref: previousAssessment.evidenceRef } : await evidenceStore.put({ ...assessment, reviewSubmissionId: submission.submissionId,
     reviewSubmissionDigest: submission.submissionDigest, sourceSubmissionId: original.submissionId,
     sourceDigest: state.sourceDigest, contractDigest: spec.contractDigest }, { ...evidenceContext, mediaType: 'application/json', labels: ['interruption-assessment'] });
@@ -253,14 +364,18 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
   if (previewDependencyReturn) {
     const model = structuredClone(state);
     if (!previousAssessment) model.decisions.push(assessmentRecord);
-    const result = await reserveDependencyRepair(model,{reviewFeatureId:feature.id,candidate:dependencyCandidate},evidenceStore,kernel.now);
+    if (clarifyDependencyStop) {
+      return scheduleReviewCorrection({ state: model, feature, parent, original, submission, assessmentId, assessment,
+        value, stopFeedback, kernel, evidenceStore, authorityStore, commandId, preview: true });
+    }
+    const result = await reserveDependencyRepair(model,{reviewFeatureId:feature.id,candidate:dependencyCandidate},evidenceStore,kernel.now,authorityStore);
     return {state:model,result};
   }
   const assessed = previousAssessment ? { state, result: previousAssessment } : await kernel.recordDecision(state.projectId, state.runId, assessmentRecord,
     { expectedRevision: state.revision, commandId: `${commandId}.assess` });
   state = assessed.state;
   if (assessment.disposition === 'correction-required') return scheduleReviewCorrection({ state, feature, parent, original,
-    submission, assessmentId, assessment, value, kernel, evidenceStore, commandId });
+    submission, assessmentId, assessment, value, stopFeedback, kernel, evidenceStore, commandId });
   if (assessment.disposition !== 'accepted') {
     const candidate=assessment.disposition==='blocked'&&dependencyCandidate;
     return candidate ? kernel.requestDependencyRepair(state.projectId,state.runId,{reviewFeatureId:feature.id,candidate},
@@ -296,18 +411,27 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
   { expectedRevision: recorded.state.revision, commandId: `${commandId}.reopen` });
 };
 
-const scheduleReviewCorrection = async ({ state, feature, parent, original, submission, assessmentId, assessment, value, kernel, evidenceStore, commandId }) => {
+const scheduleReviewCorrection = async ({ state, parent, original, submission, assessmentId, assessment, value, stopFeedback,
+  kernel, evidenceStore, authorityStore, commandId, preview = false }) => {
   const context = interruptionContext(state, parent);
   const decision = decideInterruption({ ...context, problem: { ...context.problem, correctionOf: submission.submissionId, assessmentId },
     facts: { ...context.facts, diagnosticCorrectionVerified: true,
       correctionRepeated:Boolean(continuousPolicy(state)&&correctionStreak(state,parent,assessment)>=continuousPolicy(state).recovery.sameStrategyFailures) }, capabilities: [diagnosticCapability] });
-  if (decision.action !== 'diagnose') return { state, result: { correctionScheduled: false, interruption: decision } };
+  if (decision.action !== 'diagnose') return preview ? null
+    : { state, result: { correctionScheduled: false, interruption: decision } };
   const proof = await evidenceStore.put(decision, { projectId: state.projectId, runId: state.runId, featureId: parent.id,
     epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest, mediaType: 'application/json', labels: ['interruption-correction'] });
-  return kernel.scheduleIntervention(state.projectId, state.runId, { sourceFeatureId: parent.id, sourceSubmissionId: original.submissionId,
+  const feedback = stopFeedback.length ? { ...assessment, issues: assessment.issues.map(issue =>
+    stopFeedback.find(item => item.code === issue.code) ?? issue) } : assessment;
+  const input = { sourceFeatureId: parent.id, sourceSubmissionId: original.submissionId,
     evidenceRef: proof.ref, feature: makeReview(parent, original, proof.ref, state.sourceDigest,
-      { submissionId: submission.submissionId, assessmentId, assessment, value },dependencySubjects(state,parent)) },
-  { expectedRevision: state.revision, commandId: `${commandId}.clarify` });
+      { submissionId: submission.submissionId, assessmentId, assessment: feedback, value },repairSubjects(state,parent)) };
+  if (preview) {
+    const result = await reserveIntervention(state, input, await evidenceStore.read(proof.ref), kernel.now, evidenceStore, authorityStore);
+    return { state, result: { ...result, sourceFeatureId: parent.id, clarification: true } };
+  }
+  return kernel.scheduleIntervention(state.projectId, state.runId, input,
+    { expectedRevision: state.revision, commandId: `${commandId}.clarify` });
 };
 
 export const isBoundIntervention = (state, feature) => isIntervention(feature) && feature.allowedPaths.length === 0

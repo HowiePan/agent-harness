@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assessVerifiedImplementationContinuation } from '../src/application/plan-source-compatibility.mjs';
 import { completionCarryoverDigest, implementationGraphDigest } from '../src/kernel/completion-carryover.mjs';
+import { featureContractDigest } from '../src/common/interruption-contract.mjs';
+import { normalizeFeature } from '../src/kernel/work-graph.mjs';
 
 const fixture = () => {
   const binding = { runId: 'plan', planDigest: 'approved-plan', artifactDigest: 'approved-artifact',
@@ -32,11 +34,12 @@ test('inherited accounting history is preserved but does not prepend a foreign s
   assert.deepEqual(run, before);
 });
 
-test('unmarked history and local Dispatch deltas cannot be discarded to manufacture source compatibility', () => {
+test('unmarked historical rows are audit only and a local Dispatch delta cannot be discarded', () => {
   const f = fixture(); f.run.metadata.attemptCarryover.submissionIds = [];
+  assert.deepEqual(assessVerifiedImplementationContinuation(f.input).submissionDigests, ['current-submission']);
+  f.run.dispatches = [];
   assert.equal(assessVerifiedImplementationContinuation(f.input), null);
-  f.run.metadata.attemptCarryover.submissionIds = ['inherited'];
-  f.run.dispatches.push({ dispatchId: 'old-dispatch', status: 'committed' });
+  f.run.dispatches = [{ dispatchId: 'old-dispatch', status: 'committed' }, { dispatchId: 'current-dispatch', status: 'committed' }];
   assert.equal(assessVerifiedImplementationContinuation(f.input), null);
 });
 
@@ -79,6 +82,49 @@ test('source continuity follows the sealed patch lineage before validating new l
     mode: 'verified-prior-implementation', priorRunId: f.child.runId, fromSourceDigest: 'approved-start',
     toSourceDigest: f.child.sourceDigest, submissionDigests: ['current-submission', 'next-submission'] });
   assert.deepEqual(f.input, before);
+});
+
+test('a zero-edit registration hold cannot mask a later verified source transition', () => {
+  const f = carriedFixture();
+  const start = f.child.sourceDigest;
+  f.input.currentSourceDigest = f.child.sourceDigest = 'held-source';
+  f.input.verifiedSourceRecoveries = [
+    { fromSourceDigest: start, toSourceDigest: start },
+    { fromSourceDigest: start, toSourceDigest: 'held-source' },
+  ];
+  assert.equal(assessVerifiedImplementationContinuation(f.input)?.toSourceDigest, 'held-source');
+  f.input.verifiedSourceRecoveries.push({ fromSourceDigest: start, toSourceDigest: 'conflicting-source' });
+  assert.equal(assessVerifiedImplementationContinuation(f.input), null);
+  f.input.verifiedSourceRecoveries[2] = { fromSourceDigest: 'held-source', toSourceDigest: start };
+  f.input.currentSourceDigest = f.child.sourceDigest = 'unverified-source';
+  assert.equal(assessVerifiedImplementationContinuation(f.input), null);
+});
+
+test('a carried source chain admits exactly the inherited owner recorded after carry-over', () => {
+  const f = carriedFixture();
+  const candidate = normalizeFeature({ id: 'feature', executionClass: 'agent-reasoning', acceptance: ['Current contract'], allowedPaths: ['src'],
+    metadata: { stage: 'implementation' } });
+  f.parent.features = [candidate];
+  const claim = f.parent.metadata.completionCarryover.plan;
+  claim.implementationGraphDigest = implementationGraphDigest(f.parent.features);
+  claim.carryoverDigest = completionCarryoverDigest(claim);
+  f.child.events[0] = { ...f.child.events[0], carryoverDigest: claim.carryoverDigest, sequence: 1 };
+  const owner = normalizeFeature({ id: 'inherited', executionClass: 'agent-reasoning', acceptance: ['Original contract'], allowedPaths: ['src/runtime'],
+    metadata: { stage: 'implementation', inheritedDependencyRepair: true } });
+  f.child.features = [{ ...candidate, dependsOn: [owner.id] }, owner];
+  f.child.metadata.dependencyRepairs = [{ id: 'repair', originRunId: f.child.runId, sourceFeatureId: candidate.id,
+    reviewSubmissionId: 'review', ownerFeatureId: owner.id, ownerContractDigest: featureContractDigest(owner),
+    inheritedOwner: { featureId: owner.id }, inheritedDependents: [candidate.id] }];
+  f.child.events.push({ type: 'execution.dependency-repair-requested', sequence: 2, repairId: 'repair',
+    sourceFeatureId: candidate.id, ownerFeatureId: owner.id, reviewSubmissionId: 'review' });
+  f.input.verifiedSourceRecoveries = [{ fromSourceDigest: f.child.sourceDigest, toSourceDigest: 'held-source' }];
+  f.input.currentSourceDigest = f.child.sourceDigest = 'held-source';
+  assert.deepEqual(assessVerifiedImplementationContinuation(f.input).submissionDigests, ['current-submission', 'next-submission']);
+  f.child.features[0].allowedPaths = ['src', 'outside'];
+  assert.equal(assessVerifiedImplementationContinuation(f.input), null);
+  f.child.features[0].allowedPaths = ['src'];
+  f.child.events.pop();
+  assert.equal(assessVerifiedImplementationContinuation(f.input), null);
 });
 
 test('completion and incomplete rows copied without attempt-carryover markers count only at their original native Dispatch',()=>{

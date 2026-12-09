@@ -9,36 +9,47 @@ const header = state => ({projectId:state.projectId,runId:state.runId,status:sta
   metadata:{commandIntent:historyCommandIdentity(state.metadata?.commandIntent),logicalTaskKey:state.metadata?.logicalTaskKey,
     lifecyclePlanDigest:state.metadata?.lifecyclePlanDigest,supersededByRunId:state.metadata?.supersededByRunId,
     supersedePlanDigest:state.metadata?.supersedePlanDigest,supersededReason:state.metadata?.supersededReason,
-    planRevision:state.metadata?.planRevision&&{affectedImplementationRuns:state.metadata.planRevision.affectedImplementationRuns},
+    workflow: state.metadata?.workflow && { id: state.metadata.workflow.id },
+    planRevision:state.metadata?.planRevision&&{affectedImplementationRuns:state.metadata.planRevision.affectedImplementationRuns,
+      parentRunId:state.metadata.planRevision.parentRunId,parentAuthorityDigest:state.metadata.planRevision.parentAuthorityDigest,
+      parentPlanDigest:state.metadata.planRevision.parentPlanDigest},
     ...(state.metadata?.completionCarryover?{completionCarryover:{plan:{
       replacementRunId:state.metadata.completionCarryover.plan?.replacementRunId,
       replacementPlanDigest:state.metadata.completionCarryover.plan?.replacementPlanDigest}}}:{})},
-  leases:state.leases.filter(l=>l.status==='active'),
-  dispatches:state.dispatches.filter(d=>['requested','assigned'].includes(d.status)||state.leases.some(l=>l.status==='active'&&l.dispatchId===d.dispatchId)),
+  leases:state.leases.filter(l=>['requested','active'].includes(l.status)),
+  dispatches:state.dispatches.filter(d=>['requested','assigned'].includes(d.status)
+    ||state.leases.some(l=>['requested','active'].includes(l.status)&&l.dispatchId===d.dispatchId)),
   features:state.features.map(f=>({id:f.id,state:f.state,metadata:{stage:f.metadata?.stage}})),
   submissions:state.submissions.filter(s=>s.result?.outputs?.['plan-review']).map(s=>({featureId:s.featureId,
     result:{status:s.result.status,outputs:{'plan-review':{value:{approved:s.result.outputs['plan-review'].value?.approved}}}}})),
 });
 
 export const readExecutionLineageHistory = async (store,plan) => {
-  if(plan.intent.action!=='implement')return readVerifiedRunHistory(store,plan.project.id);
   const rows=[];
   await readVerifiedRunHistory(store,plan.project.id,{include:state=>{rows.push(header(state));return false;}});
+  const { action, target, workflowId, planRevision } = plan.intent;
   const belongs=row=>row.metadata.logicalTaskKey?row.metadata.logicalTaskKey===plan.logicalTaskKey:
     row.metadata.commandIntent?.action===plan.intent.action&&row.metadata.commandIntent.target===plan.intent.target
       &&(!row.metadata.commandIntent.preset||row.metadata.commandIntent.preset===plan.intent.preset)&&row.profile.id===plan.run.profileId;
-  const retired=rows.filter(r=>['failed','incomplete'].includes(r.status)&&belongs(r));
-  for(const row of [...rows]) {
+  const retired=action==='implement'?rows.filter(r=>['failed','incomplete'].includes(r.status)&&belongs(r)):[];
+  for (const [index, row] of rows.entries()) {
     const command=row.metadata.commandIntent;
-    const mayApprove=retired.length&&row.status==='closed'&&row.profile.id===plan.run.profileId
+    const mayApprove=retired.length>0&&row.status==='closed'&&row.profile.id===plan.run.profileId
       &&['amend','replan'].includes(command?.action)&&command.target===plan.intent.target&&command.workflowId===plan.intent.workflowId
       &&retired.every(r=>row.metadata.planRevision?.affectedImplementationRuns?.some(a=>a.runId===r.runId&&a.revision===r.revision&&a.authorityDigest===r.authorityDigest));
     const carry=row.metadata.completionCarryover?.plan;
-    if(!mayApprove&&!(row.status==='superseded'&&carry?.replacementRunId===plan.run.runId&&carry.replacementPlanDigest===plan.planDigest))continue;
+    const carriesCompletion = row.status==='superseded' && carry?.replacementRunId===plan.run.runId
+      && carry.replacementPlanDigest===plan.planDigest;
+    const amendmentRetry = action==='amend' && row.runId===planRevision?.replacesAmendment?.runId;
+    const qualityModeSwitch = action==='quality' && row.runId!==plan.run.runId
+      && !['closed','incomplete','failed','superseded'].includes(row.status)
+      && command?.action==='quality' && command.target===target
+      && (row.metadata.workflow?.id ?? command.workflowId)===workflowId;
+    if (!mayApprove && !carriesCompletion && !amendmentRetry && !qualityModeSwitch) continue;
     const full=mayApprove ? await readVerifiedPlanContext(store,plan.project.id,row.runId)
       : await readVerifiedRunRecord(store,plan.project.id,row.runId);
     assert(full.authorityDigest===row.authorityDigest,'AUTHORITY_HISTORY_CHANGED','Selected execution history changed during preflight.');
-    rows[rows.indexOf(row)]=full;
+    rows[index]=full;
   }
   return rows.sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt)));
 };

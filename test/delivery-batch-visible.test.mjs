@@ -15,7 +15,11 @@ import { validateContinuousExecution } from '../src/common/continuous-execution.
 
 for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification', 'clarification-exhausted-resume',
   'format-clarification', 'format-clarification-exhausted', 'format-clarification-repeated', 'format-clarification-unattested',
-  'contract', 'over-capacity','registration-interruption','ack-interruption','user-stopped-resume','user-stopped-active-resume','compound-recovery']) test(`native-visible bounded deliveries: ${mode}, with genuine checks and no Agent CLI`, async t => {
+  'contract', 'over-capacity','registration-interruption','ack-interruption','user-stopped-resume','user-stopped-active-resume','compound-recovery',
+  'slow-start-owner-repair']) test(`native-visible bounded deliveries: ${mode}, with genuine checks and no Agent CLI`, {
+    skip: mode === 'slow-start-owner-repair' && process.platform !== 'win32',
+  }, async t => {
+  const slowStartOwnerRepair = mode === 'slow-start-owner-repair';
   const repairInput = mode === 'input';
   const resumeBoundary = mode === 'clarification-exhausted-resume';
   const clarificationMode = mode.startsWith('clarification');
@@ -98,6 +102,8 @@ for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification',
         });
       }
       if (feature.metadata.deliveryBatch?.id === 'receiver') {
+        if (slowStartOwnerRepair && spawned.filter(item => item.feature.id === feature.id).length === 1)
+          return completion(feature);
         if (reviewMode && spawned.filter(item => item.feature.id === feature.id).length === 1) return {
           status: 'blocked', summary: mode === 'unknown' ? 'A newly named issue needs diagnosis.' : 'Worker claims estimate exceeds capacity.', changedFiles: [],
           failureClass: mode === 'unknown' ? 'previously-unseen-problem' : 'capacity-mismatch',
@@ -120,6 +126,11 @@ for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification',
   const descriptor = createDeliveryProjectDescriptor({ id: 'project', workspaceRoot, gateRecipes: [],
     actionPaths: { plan: ['docs'], implement: ['src', 'verify.mjs'], scope: ['docs'] } });
   descriptor.policy.deliveryBatchPolicy = 'bounded-delivery/2';
+  if (slowStartOwnerRepair) {
+    descriptor.policy.projectFilePolicy = { version: 'project-files/1', mode: 'project-owned',
+      roots: ['src', 'verify.mjs'], protectedPaths: ['.git'] };
+    descriptor.policy.continuousExecution = validateContinuousExecution({ version: 'continuous-execution/1' });
+  }
   if (continuousFormat) descriptor.policy.continuousExecution = validateContinuousExecution({ version: 'continuous-execution/1' });
   descriptor.extensions.find(item => item.id === extension.id).digest = extension.digest;
   descriptor.extensions.find(item => item.id === runtime.id).digest = runtime.digest;
@@ -129,21 +140,33 @@ for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification',
     actor: 'test', decision: 'approved', action: 'project-execution-policy-change', expiresAt: '2099-01-01T00:00:00.000Z',
     context: projectExecutionPolicyDecisionContext({ input: descriptor }) } });
   let injectedRegistrationInterruption=false;
+  let startupHistoryDelayed = false, approvalRunId;
   const execute = async action => {
     const plan = await harness.createLifecyclePlan({ projectId: descriptor.id, action, target: 'V1.0.0', extensionId: extension.id, executionWorkspaceRoot: workspaceRoot });
     return harness.withUserLifecycleCommand({commandId:`fixture-${action}`,scope:{projectId:descriptor.id,action,target:'V1.0.0',workspaceRoot}},async()=>{
     const preflightReport = await harness.createExecutionReadinessReport(plan);
     assert.equal(preflightReport.executionReady, true, JSON.stringify(preflightReport));
-    return harness.executeVisibleLifecyclePlan(plan, { commandId: `fixture-${action}`, preflightReport, maxConcurrency: 1,
+    const now = harness.kernel.now, runFile = harness.authorityStore.runFile;
+    if (action === 'implement' && slowStartOwnerRepair) harness.authorityStore.runFile = function (projectId, runId) {
+      if (!startupHistoryDelayed && runId === approvalRunId) {
+        startupHistoryDelayed = true;
+        const afterExpiry = Date.parse(preflightReport.lineageResolution.expiresAt) + 1;
+        harness.kernel.now = () => new Date(Math.max(Date.now(), afterExpiry)).toISOString();
+      }
+      return runFile.call(this, projectId, runId);
+    };
+    try { return await harness.executeVisibleLifecyclePlan(plan, { commandId: `fixture-${action}`, preflightReport, maxConcurrency: 1,
       onGateProgress:event=>{
         const stage=mode==='registration-interruption'?'verified':mode==='ack-interruption'?'authority-committed':null;
         if(action==='implement'&&stage&&event.phase==='result-registration'&&event.stage===stage&&!injectedRegistrationInterruption){
           injectedRegistrationInterruption=true;throw Error('controlled native-visible registration interruption');
         }
-      } });
+      } }); }
+    finally { harness.kernel.now = now; harness.authorityStore.runFile = runFile; }
     });
   };
   const planned = await execute('plan');
+  approvalRunId = planned.state.runId;
   assert.equal(planned.reason, 'implementation-plan-user-approval-required');
   const snapshot = planApprovalSnapshot(planned.state);
   const approved = await harness.kernel.recordDecision(descriptor.id, planned.state.runId, {
@@ -215,8 +238,26 @@ for (const mode of ['ordinary', 'input', 'capacity', 'unknown', 'clarification',
     assert((await harness.authorityStore.list(descriptor.id)).filter(s=>s.metadata.commandIntent?.action==='implement').length===1);
   }
   if(['registration-interruption','ack-interruption'].includes(mode))assert(injectedRegistrationInterruption);
+  if (slowStartOwnerRepair) {
+    assert(startupHistoryDelayed);
+    const implementation = (await harness.authorityStore.list(descriptor.id))
+      .filter(state => state.metadata.commandIntent?.action === 'implement');
+    assert.deepEqual(implementation.map(state => state.runId), [implemented.state.runId]);
+    const row = implemented.state.events.find(event => event.type === 'feature.reopened'
+      && event.reason.startsWith('Inspect and repair the failed approved check receiver'));
+    assert(row, JSON.stringify(implemented.state.events.filter(event => event.type === 'feature.reopened')));
+    assert(!spawned.some(packet => packet.feature.metadata.intervention?.sourceFeatureId === row.featureId));
+    const ownerSubmissions = implemented.state.submissions.filter(item => item.featureId === row.featureId);
+    assert.deepEqual(ownerSubmissions.map(item => item.result.status), ['blocked', 'completed']);
+    assert.equal(ownerSubmissions[0].result.failureClass, 'implementation-incomplete');
+    const evidenceRef = row.reason.match(/evidence:[a-f0-9]{64}:[a-f0-9]{64}/)[0];
+    const failedCheck = JSON.parse((await harness.evidenceStore.read(evidenceRef)).bytes);
+    assert.equal(failedCheck.executorReceipt.payload.status, 'failed');
+    assert.equal(failedCheck.executorReceipt.payload.resourceReceipt.supervised, true);
+    assert(failedCheck.executorReceipt.payload.exitCode > 0);
+  }
   const deliveries = spawned.filter(packet => packet.feature.metadata.deliveryBatch);
-  assert.equal(deliveries.length, expectedStop ? 1 : repairInput || reviewMode || mode==='user-stopped-active-resume' ? 3 : 2,
+  assert.equal(deliveries.length, expectedStop ? 1 : repairInput || reviewMode || slowStartOwnerRepair || mode==='user-stopped-active-resume' ? 3 : 2,
     JSON.stringify({ reason: implemented.reason, interruption: implemented.interruption,
       features: implemented.state.features.map(item => ({ id: item.id, state: item.state, dependsOn: item.dependsOn })),
       attempts: implemented.state.attempts }));

@@ -10,6 +10,8 @@ import { applyProjectInitializationPlan, createProjectInitializationPlan, loadPr
 import { applyMigrationBudgetExtension, verifyMigrationBudgetExtension } from '../../application/development-budget-migration.mjs';
 import { freezeDevelopmentPlanningTransition } from '../../application/development-planning-transition.mjs';
 import { refreshLocalSourceRoute } from './local-source-route-refresh.mjs';
+import { applyContinuousPolicyMigration } from '../../application/continuous-policy-migration.mjs';
+import { createHarness } from '../../application/harness.mjs';
 
 const readLocalCodexBindings = async (manifestFile, manifest) => {
   const pluginRoot = resolve(manifest.dataRoot, 'development', 'local-codex');
@@ -40,12 +42,26 @@ export const refreshLocalCodexBindings = async (manifestFile, manifest, initiali
   return refreshed.bindingFile;
 };
 
-const rebind = async (manifest, { commandId, decision, developmentInvocation }) => {
+const rebind = async (manifest, { commandId, decision, developmentInvocation, expectedConfig = null }) => {
   const loaded = await loadProjectHarnessConfig(manifest.configPath, { projectRoot: manifest.projectRoot });
   const releaseIdentity = { version: manifest.release.version, artifactDigest: manifest.release.artifactDigest, verified: true, development: true };
   const initPlan = await createProjectInitializationPlan(manifest.configPath, { projectRoot: loaded.projectRoot, controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot, releaseIdentity, mode: 'source-link' });
+  assert(!expectedConfig || initPlan.configDigest === expectedConfig.configDigest
+    && initPlan.bootstrapPlan.expectedProjectRevision === expectedConfig.projectRevision,
+  'VERIFICATION_OUTPUT_SOURCE_RECOVERY_INVALID', 'The project configuration or registration changed after recovery validation.');
   return applyProjectInitializationPlan(initPlan, { controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot, releaseIdentity, commandId: `${commandId}.rebind`, authorityDecision: decision, developmentInvocation });
 };
+
+export const recoverLocalDevelopmentRun = input => recoverDevelopmentRun({ ...input,
+  rebindOutputConfiguration: async ({ manifest, project, configDigest }) => {
+    await readLocalCodexBindings(input.manifestFile, manifest);
+    const developmentInvocation = await createLocalDevelopmentInvocation({ projectRoot: manifest.projectRoot,
+      configPath: manifest.configPath, controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot, cwd: input.cwd });
+    const initialization = await rebind(manifest, { commandId: `${input.commandId}.config-${project.revision}`,
+      developmentInvocation, expectedConfig: { configDigest, projectRevision: project.revision } });
+    await refreshLocalCodexBindings(input.manifestFile, manifest, initialization);
+  },
+});
 
 export const applySourcePatch = async (plan, { decision, commandId, cwd = process.cwd(), h4MigrationRunId = null, h4IdleRebind = false, budgetExtension = null, skipCarryoverRefresh = false }) => {
   const patchManifest = JSON.parse(await readFile(resolve(plan.manifestFile), 'utf8'));
@@ -62,19 +78,27 @@ export const applySourcePatch = async (plan, { decision, commandId, cwd = proces
 
 /** Explicit H4 new-Run migration; ordinary dev sync never enters this route. */
 export const migrateDevelopmentSource = async (manifestFile, { runId, decision = null,
-  noActiveRun = false, commandId, budgetExtension = null, forAmendment = null, cwd = process.cwd() } = {}) => {
+  noActiveRun = false, commandId, budgetExtension = null, forAmendment = null, verificationOutputRepair = null,
+  continuousPolicyMigration = null, cwd = process.cwd() } = {}) => {
   assert(commandId && Boolean(runId) !== noActiveRun, 'DEVELOPMENT_H4_MIGRATION_INPUT_REQUIRED', 'H4 migration requires a stable command ID and exactly one of an exact Run ID or --no-active-run.');
-  const plan = await createDevelopmentPatchPlan(manifestFile);
+  let plan = await createDevelopmentPatchPlan(manifestFile);
   assert(plan.level === 'H4' && plan.changes.length > 0, 'DEVELOPMENT_H4_MIGRATION_NOT_REQUIRED', 'The current source has no pending H4 migration.');
   const manifest = JSON.parse(await readFile(resolve(manifestFile), 'utf8'));
   assert(!forAmendment || runId && !noActiveRun && !budgetExtension,
     'DEVELOPMENT_H4_AMENDMENT_SCOPE', 'Planning transition requires one exact idle Run and a registered change; no budget is added.');
   assert(!budgetExtension || !noActiveRun, 'DEVELOPMENT_BUDGET_MIGRATION_SCOPE_MISMATCH', 'Budget migration requires an exact Run.');
+  assert(!verificationOutputRepair || runId && !forAmendment && !budgetExtension,
+    'DEVELOPMENT_H4_OUTPUT_REPAIR_SCOPE', 'Verification output recovery requires one exact idle Run and no amendment or budget change.');
+  assert(!continuousPolicyMigration || runId && !forAmendment && !budgetExtension && !verificationOutputRepair
+    && typeof continuousPolicyMigration.baselineRef === 'string'
+    && typeof continuousPolicyMigration.firstPendingFeatureId === 'string', 'DEVELOPMENT_H4_POLICY_MIGRATION_SCOPE',
+  'Policy migration requires its sealed baseline and its own single idle Run transition.');
   await verifyMigrationBudgetExtension({ manifest, runId, budgetExtension });
   if (noActiveRun) assert(plan.activeRuns.length === 0, 'DEVELOPMENT_H4_MIGRATION_RUN_CHANGED', 'Idle H4 rebind requires no active Runs.');
   const preview = noActiveRun
     ? { bindingId: plan.bindingId, activeRuns: 0, sourceDigest: plan.after.sourceDigest }
-    : await previewDevelopmentH4Migration({ plan, manifest, runId, forAmendment });
+    : await previewDevelopmentH4Migration({ plan, manifest, runId, forAmendment, verificationOutputRepair,
+      continuousPolicyBaselineRef: continuousPolicyMigration?.baselineRef });
   if (forAmendment) {
     const freeze = await freezeDevelopmentPlanningTransition({ plan, manifest, preview, commandId, cwd });
     const frozenPlan = await createDevelopmentPatchPlan(manifestFile);
@@ -85,10 +109,34 @@ export const migrateDevelopmentSource = async (manifestFile, { runId, decision =
     return { plan: frozenPlan, preview, freeze, ...patched, continuation: 'amend-command-ready',
       runCreated: false, implementationStarted: false };
   }
+  if (continuousPolicyMigration) {
+    assert(preview.firstPendingFeatureId === continuousPolicyMigration.firstPendingFeatureId,
+      'DEVELOPMENT_H4_POLICY_MIGRATION_SCOPE', 'The verified first pending Feature changed.');
+    const { projectRoot, configPath, controlRoot, dataRoot } = manifest;
+    await createLocalDevelopmentInvocation({ projectRoot, configPath, controlRoot, dataRoot, cwd });
+    const releaseIdentity = { version: manifest.release.version, artifactDigest: manifest.release.artifactDigest,
+      verified: true, development: true };
+    const harness = await createHarness({ controlRoot, dataRoot, releaseIdentity,
+      strictProjectIdentity: false, initializeStorage: false });
+    const state = await harness.authorityStore.read(preview.projectId, runId);
+    assert(state.authorityDigest === preview.priorAuthorityDigest,
+      'DEVELOPMENT_H4_MIGRATION_RUN_CHANGED', 'Authority changed after the execution policy preview.');
+    const { state: rebased } = await applyContinuousPolicyMigration({ state,
+      project: await harness.projectRegistry.get(preview.projectId), evidenceStore: harness.evidenceStore,
+      kernel: harness.kernel, baselineRef: continuousPolicyMigration.baselineRef,
+      approval: continuousPolicyMigration.approval, commandId: `${commandId}.continuous-policy`,
+      expectedSourceDigest: preview.replacementSourceDigest });
+    const currentPlan = await createDevelopmentPatchPlan(manifestFile);
+    assert(currentPlan.level === 'H4' && currentPlan.after.sourceDigest === plan.after.sourceDigest
+      && currentPlan.manifestDigest === plan.manifestDigest && currentPlan.activeRuns.length === 1
+      && currentPlan.activeRuns[0].authorityDigest === rebased.authorityDigest,
+    'DEVELOPMENT_H4_MIGRATION_RUN_CHANGED', 'Harness binding or Authority changed after the policy rebase.');
+    plan = currentPlan;
+  }
   const patched = await applySourcePatch(plan, { decision, commandId, cwd, h4MigrationRunId: runId, h4IdleRebind: noActiveRun, budgetExtension });
   if (noActiveRun) return { plan, preview, ...patched, continuation: 'new-lifecycle-command-ready' };
   const budgetAddition = await applyMigrationBudgetExtension({ manifestFile, patchReceipt: patched.receipt, commandId: `${commandId}.budget` });
-  const recovery = await recoverDevelopmentRun({ manifestFile, runId, commandId: `${commandId}.recover`, cwd });
+  const recovery = await recoverDevelopmentRun({ manifestFile, runId, commandId: `${commandId}.recover`, cwd, verificationOutputRepair });
   return { plan, preview, ...patched, ...(budgetAddition ? { budgetAddition } : {}), recovery,
     continuation: recovery.continuation === 'new-quality-command-ready'
       ? 'new-quality-command-ready' : 'replacement-lifecycle-command-ready' };
