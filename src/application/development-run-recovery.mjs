@@ -72,7 +72,7 @@ export const selectDevelopmentRecoveryExtension = ({ state, intent, project, ins
   return matches[0];
 };
 
-export const assertDevelopmentRunRecoveryEffects = (state, effects) => {
+export const assertDevelopmentRunRecoveryEffects = (state, effects, { allowUnobservedAbsence = false } = {}) => {
   const hostLeases = state.leases.filter(item => item.runtimeReceipt?.hostSpawnReceipt);
   assert(hostLeases.length > 0, 'DEVELOPMENT_RUN_HOST_LEASE_REQUIRED', 'Recovery requires a Lease with a completed Host observation.');
   for (const lease of hostLeases) {
@@ -117,7 +117,8 @@ export const assertDevelopmentRunRecoveryEffects = (state, effects) => {
     const effect = bound[0];
     assert(bound.length === 1 && effect.binding.packetDigest === transport.packetDigest,
     'DEVELOPMENT_RUN_HOST_EFFECT_REQUIRED', 'Interrupted dispatch requires its unique packet-bound Host Effect.');
-    assert(hasUnleasedNativeFence(effect),
+    assert(hasUnleasedNativeFence(effect, { allowUnobservedAbsence: allowUnobservedAbsence
+      && transport.dispatchId === requestedUnleasedImplementation(state)?.dispatchId }),
     'DEVELOPMENT_RUN_HOST_EFFECT_PENDING', 'The unleased Agent needs a verified native fence.', { effectId: effect.effectId });
   }
   assert(!effects.some(effect => effect.binding?.projectId === state.projectId && effect.binding?.runId === state.runId
@@ -622,7 +623,8 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
   } else assert(environmentReview === null, 'DEVELOPMENT_ENVIRONMENT_REVIEW_INVALID', 'This Run has no environment blocker to review.');
   // Check the replacement Plan before fencing any Host effect. A source or
   // scope mismatch must leave the old Agent and Run untouched.
-  if (!configurationBinding || recordedConfiguration) await verifyRecoveryHostEffects(manifest, state, onEnvironmentProgress);
+  if (!configurationBinding || recordedConfiguration) await verifyRecoveryHostEffects(manifest, state, onEnvironmentProgress,
+    { allowUnobservedAbsence: unleased && plan.run.sourceDigest === state.sourceDigest });
   if (sourceRecovery) {
     assert(completionCarryover?.plan.completedSubmissions.length, 'VERIFICATION_OUTPUT_SOURCE_RECOVERY_INVALID',
       'Source maintenance requires verified completed deliveries to carry forward.');
@@ -665,7 +667,7 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
     continuation: 'new-lifecycle-command-ready' };
 };
 
-async function verifyRecoveryHostEffects(manifest, state, onProgress) {
+async function verifyRecoveryHostEffects(manifest, state, onProgress, options) {
   if (!state.dispatches.length && !state.leases.length) return;
   const { runId, projectId } = state;
   onProgress?.({ phase: 'host-effect-fence', status: 'checking', runId });
@@ -673,7 +675,7 @@ async function verifyRecoveryHostEffects(manifest, state, onProgress) {
   assert(hostContract, 'DEVELOPMENT_RUN_HOST_CONTRACT_REQUIRED', 'Recovery requires the bound Host contract.');
   const effects = new CodexHostEffectJournal({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot, contract: hostContract });
   assertDevelopmentRunRecoveryEffects(state, await effects.list({ include: effect =>
-    effect.binding?.projectId === projectId && effect.binding?.runId === runId }));
+    effect.binding?.projectId === projectId && effect.binding?.runId === runId }), options);
   onProgress?.({ phase: 'host-effect-fence', status: 'verified', runId });
 }
 

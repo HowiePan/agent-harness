@@ -17,6 +17,7 @@ import { canRefreshReadinessLineage, createPlannedLifecycleEvent, createPrefligh
 import { captureSourceManifest } from '../../../../src/platform/workflow/source-manifest.mjs';
 import { classifyLocalIncident } from '../../../../src/application/local-incident.mjs';
 import { resolveCommandIntent } from '../../../../src/platform/extensions/command-contract.mjs';
+import { historicalExpectationSelector } from '../../../../src/application/historical-expectation-change.mjs';
 import { selectAmendmentContinuationRun, selectImplementationContinuationRun, selectQualityContinuationRun } from '../../../../src/application/lifecycle-resume.mjs';
 import { readVerifiedRunHistory } from '../../../../src/application/authority-history-reader.mjs';
 import { retireUnresumableQualityRun } from '../../../../src/application/quality-run-retirement.mjs';
@@ -151,9 +152,11 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
     }
     let resume = null;
     let plan;
+    const expectation = intent.command.action === 'implement' && historicalExpectationSelector(intent.command.arguments);
+    const commandForPlan = expectation ? { ...intent.command, arguments: [] } : intent.command;
     if (['implement', 'quality', 'amend'].includes(intent.command.action)) {
       const extension = extensions.find(item => item.id === intent.project.extensionId);
-      const resolved = extension?.commandManifest && resolveCommandIntent(extension.commandManifest, intent.command);
+      const resolved = extension?.commandManifest && resolveCommandIntent(extension.commandManifest, commandForPlan);
       if (resolved?.action !== intent.command.action) throw Object.assign(new Error('Lifecycle continuation requires the bound action.'), { code: 'VISIBLE_LIFECYCLE_CONTINUATION_COMMAND_INVALID' });
       const selectContinuation = resolved.action === 'implement' ? selectImplementationContinuationRun
         : resolved.action === 'quality' ? selectQualityContinuationRun : selectAmendmentContinuationRun;
@@ -226,7 +229,7 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
         ...(workflowInput ? { workflowInput } : {}),
         action: intent.command.action,
         target: intent.command.target,
-        arguments: intent.command.arguments,
+        arguments: commandForPlan.arguments,
         executionWorkspaceRoot: intent.executionWorkspaceRoot,
       });
     }

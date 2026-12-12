@@ -48,6 +48,8 @@ Workspace 可选择已发布的动作、目标、成员项目范围、Runtime、
 
 未受影响的已完成项在可信快照与 Submission/Evidence 核验后，作为新实施图的已满足前置；原记录与计数历史保留。命令级闭环由 `test/plan-amendment-e2e.test.mjs` 验证到 closed Receipt 和后续实施承接。字段、物化工具、批准和恢复详见[局部计划修订](../../guides/plan-amendments.md)。
 
+源码交接批的历史测试勘误由普通 `implement` 在停止审查前核验。符合条件时原批次重开，同一命令为该批次及其下游提供已核验的只读验收映射。原 Plan 图、检查命令、历史证据和尝试计数继续有效。[持续执行](../../guides/continuous-execution.md)
+
 ## 命令级验收
 
 合成入口 `npm run workspace:canary` 通过 CardWorld Legacy shim 解析 `h:engine full v1`，完成 Workspace 绑定、Target revision 0、Plan、预检、逐 Feature Dispatch/Submission、所需 Decision/Gate 和 `closed`。质量专项合成测试还必须覆盖：空 Ledger 首次启动、旧 inventory 迁移、跨 Run Finding 继承、修复后复审、Source digest 变化和活动 Run 不污染 Target。该命令不启动真实 CardWorld Run。验收记录须核对 Workflow ID、Run ID、Target digest、关闭状态与 Receipt；只通过单元测试不算闭环。

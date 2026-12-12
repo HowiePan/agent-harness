@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { digestJson } from '../src/common/canonical.mjs';
+import { digestJson, sha256 } from '../src/common/canonical.mjs';
 import { harnessTemporaryRoot } from '../src/common/write-boundary.mjs';
 import { createCodexRolloutHostExchange, locateCodexRollout } from '../integrations/codex/agent-harness-codex/lib/codex-rollout-host-exchange.mjs';
 import { createRolloutSpawnClaims } from '../integrations/codex/agent-harness-codex/lib/codex-rollout-spawn-claim.mjs';
@@ -103,6 +103,32 @@ test('rollout Host exchange opens a fresh observation after an unanswered inspec
   await assert.rejects(exchange.exchange(makeRequest()), { code: 'CODEX_ROLLOUT_EXCHANGE_CLOSED' });
 });
 
+test('a claimed spawn timeout keeps only its containment exchange available', async t => {
+  const { controlRoot, dataRoot, codexHome, rollout } = await fixture(t);
+  const output = new PassThrough();
+  output.resume();
+  const request = makeSpawn();
+  const claim = { claimedAt: 1 };
+  const spawnClaims = { open: async () => {}, extend: async () => claim, close: async () => claim };
+  const exchange = createCodexRolloutHostExchange({ controlRoot, dataRoot, codexHome, codexSessionId: sessionId,
+    expectedCwd: controlRoot, output, responseTimeoutMs: 250, requestReminderMs: 25, pollMs: 5, spawnClaims });
+  await assert.rejects(exchange.exchange(request), { code: 'CODEX_ROLLOUT_RESPONSE_TIMEOUT' });
+  await assert.rejects(exchange.exchange(makeSpawn()), { code: 'CODEX_ROLLOUT_EXCHANGE_CLOSED' });
+  await assert.rejects(exchange.exchange(makeRequest()), { code: 'CODEX_ROLLOUT_EXCHANGE_CLOSED' });
+  const { requestDigest: _digest, ...body } = makeRequest();
+  body.binding = { effectId: `codex_host_effect_${request.requestDigest.slice(0, 24)}`, reason: 'CODEX_ROLLOUT_RESPONSE_TIMEOUT' };
+  const sent = once(output, 'data');
+  const response = exchange.exchange({ ...body, requestDigest: digestJson(body) });
+  await Promise.race([sent, response]);
+  const metadata = { turn_id: 'turn-1' };
+  await appendFile(rollout, line({ type: 'function_call', namespace: 'collaboration', name: 'list_agents',
+    call_id: 'containment', arguments: '{}', internal_chat_message_metadata_passthrough: metadata })
+    + line({ type: 'function_call_output', call_id: 'containment', id: 'containment-result',
+      output: '{"agents":[]}', internal_chat_message_metadata_passthrough: metadata }));
+  assert.deepEqual(await response, { agents: [] });
+  exchange.close();
+});
+
 test('rollout Host exchange rejects an ambiguous native call and an unbound session', async t => {
   const { controlRoot, dataRoot, codexHome, rollout } = await fixture(t);
   const output = new PassThrough();
@@ -114,6 +140,36 @@ test('rollout Host exchange rejects an ambiguous native call and an unbound sess
   await assert.rejects(() => pending, { code: 'CODEX_ROLLOUT_CALL_AMBIGUOUS' });
   exchange.close();
   await assert.rejects(() => locateCodexRollout({ codexHome, codexSessionId: 'other-session', expectedCwd: controlRoot }), { code: 'CODEX_ROLLOUT_SESSION_NOT_BOUND' });
+});
+
+test('native interrupt absence text is evidence only for the exact call target', async t => {
+  const { controlRoot, dataRoot, codexHome, rollout } = await fixture(t);
+  const output = new PassThrough();
+  const exchange = createCodexRolloutHostExchange({ controlRoot, dataRoot, codexHome, codexSessionId: sessionId,
+    expectedCwd: controlRoot, output, responseTimeoutMs: 1000, pollMs: 5 });
+  const target = '/root/ah_missing';
+  const sendInterrupt = async (id, reportedTarget) => {
+    const { requestDigest: _digest, ...body } = makeRequest();
+    Object.assign(body, { tool: 'collaboration.interrupt_agent', operation: 'interrupt', arguments: { target } });
+    const request = { ...body, requestDigest: digestJson(body) };
+    const sent = once(output, 'data');
+    const pending = exchange.exchange(request);
+    await Promise.race([sent, pending]);
+    const metadata = { turn_id: 'turn-1' };
+    await appendFile(rollout, line({ type: 'function_call', namespace: 'collaboration', name: 'interrupt_agent',
+      call_id: id, arguments: JSON.stringify({ target }), internal_chat_message_metadata_passthrough: metadata })
+      + line({ type: 'function_call_output', call_id: id, id: `output-${id}`,
+        output: `live agent path \`${reportedTarget}\` not found`, internal_chat_message_metadata_passthrough: metadata }));
+    return pending;
+  };
+  assert.deepEqual(await sendInterrupt('absent', target), { previous_status: 'not_found' });
+  const receipts = resolve(dataRoot, 'host-bridge', 'rollout-receipts');
+  const [receiptFile] = await readdir(receipts);
+  const receipt = JSON.parse(await readFile(resolve(receipts, receiptFile), 'utf8'));
+  assert.equal(receipt.nativeErrorOutputDigest, sha256(`live agent path \`${target}\` not found`));
+  await assert.rejects(sendInterrupt('other', '/root/other'), { code: 'CODEX_ROLLOUT_RESULT_JSON_INVALID' });
+  assert.deepEqual(await readdir(receipts), [receiptFile]);
+  exchange.close();
 });
 
 test('rollout Host exchange restores one observation window after a full polling gap', { timeout: 3000 }, async t => {

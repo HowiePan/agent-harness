@@ -64,6 +64,13 @@ const nonEmpty = (value, code, message) => {
   return value;
 };
 
+const assertSpawnTaskName = (result, taskName) => {
+  exactKeys(result, ['task_name'], 'CODEX_COLLABORATION_SPAWN_RESULT_INVALID', 'Codex collaboration spawn_agent result has an invalid envelope.');
+  const nativeTaskName = nonEmpty(result.task_name, 'CODEX_COLLABORATION_TASK_NAME_REQUIRED', 'Codex collaboration spawn_agent did not return a canonical task name.');
+  if (nativeTaskName !== taskName && !nativeTaskName.endsWith(`/${taskName}`)) throw Object.assign(new Error('Codex collaboration spawn_agent returned a task name that does not match the requested task.'), { code: 'CODEX_COLLABORATION_TASK_NAME_MISMATCH', details: { requestedTaskName: taskName, nativeTaskName } });
+  return nativeTaskName;
+};
+
 const snapshotTasks = result => {
   exactKeys(result, ['agents'], 'CODEX_COLLABORATION_SNAPSHOT_INVALID', 'Codex collaboration list_agents result has an invalid envelope.');
   if (!Array.isArray(result.agents)) throw Object.assign(new Error('Codex collaboration list_agents result must contain an Agent list.'), { code: 'CODEX_COLLABORATION_SNAPSHOT_INVALID' });
@@ -201,27 +208,44 @@ export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dat
     const listed = snapshot ?? await listAll({ effectId: effect.effectId, reason });
     const task = taskForEffect(listed.tasks, effect);
     const requestedName = `ah_${digestJson({ sessionId, ...effect.binding }).slice(0, 20)}`;
-    const observedUnleased = effect.state === 'spawn-requested' && effect.sessionId === sessionId
-      && effect.taskName === requestedName && task?.agent_name.endsWith(`/${requestedName}`);
+    // A coordinator can exit after the native spawn response is journaled and
+    // before the first observation assigns an Agent identity or a Lease.
+    const recoveringSpawn = effect.state === 'spawn-responded' && effect.sessionId === sessionId
+      && effect.taskName === requestedName
+      && ['development-run-recovery-unleased', 'preflight-reconciliation'].includes(reason);
+    const returnedName = recoveringSpawn ? assertSpawnTaskName(effect.nativeResult, requestedName) : null;
+    if (returnedName && task && task.agent_name !== returnedName)
+      throw Object.assign(new Error('The observed Agent does not match the journaled spawn response.'), { code: 'CODEX_COLLABORATION_TASK_NAME_MISMATCH' });
+    const spawnIdentity = returnedName ? { nativeTaskName: returnedName, canonicalAgentName: returnedName } : {};
+    const sameSessionUnacknowledgedSpawn = effect.state === 'spawn-requested' && effect.sessionId === sessionId
+      && effect.taskName === requestedName;
+    const observedUnleased = sameSessionUnacknowledgedSpawn && task?.agent_name.endsWith(`/${requestedName}`);
+    const missingUnleased = sameSessionUnacknowledgedSpawn && !task
+      && ['development-run-recovery-unleased', 'CODEX_ROLLOUT_RESPONSE_TIMEOUT'].includes(reason);
+    // The root is taken from this session's native snapshot. This target can
+    // prove absence for containment, but cannot supply a spawn acknowledgement.
+    const missingName = missingUnleased && listed.tasks.filter(item => item.agent_name === '/root').length === 1
+      ? `/root/${requestedName}` : null;
     const observation = { observationRequestDigest: listed.request.requestDigest,
-      ...(observedUnleased ? { observationSessionId: sessionId } : {}) };
+      ...(observedUnleased || missingName ? { observationSessionId: sessionId } : {}) };
     if (supplementAbsence && task) throw Object.assign(new Error('A previously missing Agent reappeared; its old absence cannot be supplemented.'), { code: 'CODEX_COLLABORATION_AGENT_ABSENCE_UNVERIFIED' });
-    if (!task && fenceMissing) {
-      const target = nonEmpty(effect.canonicalAgentName, 'CODEX_COLLABORATION_AGENT_ID_REQUIRED', 'Recovery requires the original canonical Agent name.');
+    if (!task && (fenceMissing || returnedName || missingUnleased)) {
+      const target = nonEmpty(effect.canonicalAgentName ?? returnedName ?? missingName, 'CODEX_COLLABORATION_AGENT_ID_REQUIRED', 'Recovery requires the original canonical Agent name.');
       const interrupted = await hostRequest({ operation: 'interrupt', tool: 'collaboration.interrupt_agent', arguments: { target }, binding: { effectId: effect.effectId, reason } });
       exactKeys(interrupted.result, ['previous_status'], 'CODEX_COLLABORATION_INTERRUPT_RESULT_INVALID', 'Recovery interrupt has an invalid native result.');
       if (interrupted.result.previous_status !== 'not_found') throw Object.assign(new Error('Recovery could not prove the missing Agent is absent.'), { code: 'CODEX_COLLABORATION_AGENT_ABSENCE_UNVERIFIED', details: { effectId: effect.effectId, target } });
       const verified = await listAll({ effectId: effect.effectId, reason: 'verify-missing-agent' });
       if (taskForEffect(verified.tasks, effect)) throw Object.assign(new Error('The supposedly absent Agent appeared after interruption.'), { code: 'CODEX_COLLABORATION_AGENT_ABSENCE_UNVERIFIED', details: { effectId: effect.effectId, target } });
       const outcome = { reason: supplementAbsence ? effect.outcome.reason : reason, disposition: 'absent-after-interrupt', target,
-        observationRequestDigest: listed.request.requestDigest, interruptRequestDigest: interrupted.request.requestDigest,
+        ...observation, interruptRequestDigest: interrupted.request.requestDigest,
         interruptResultDigest: digestJson(interrupted.result), verificationRequestDigest: verified.request.requestDigest };
       if (supplementAbsence) return (await journal.confirmAbsent(effect.effectId, {
         expectedRevision: effect.revision, commandId: `${effect.requestId}.confirm-absent.${effect.revision}`, outcome })).effect;
-      return transition(effect, 'contained', { outcome }, `contain.${effect.revision}`);
+      return transition(effect, 'contained', { ...spawnIdentity,
+        ...(missingName ? { canonicalAgentName: missingName } : {}), outcome }, `contain.${effect.revision}`);
     }
     if (!task || terminalNativeStatus(task.agent_status)) {
-      return transition(effect, 'contained', { ...(observedUnleased ? { canonicalAgentName: task.agent_name } : {}), outcome: { reason, disposition: task ? 'already-terminal' : 'not-observed', observedAgentName: task?.agent_name ?? null, ...observation } }, `contain.${effect.revision}`);
+      return transition(effect, 'contained', { ...spawnIdentity, ...(observedUnleased ? { canonicalAgentName: task.agent_name } : {}), outcome: { reason, disposition: task ? 'already-terminal' : 'not-observed', observedAgentName: task?.agent_name ?? null, ...observation } }, `contain.${effect.revision}`);
     }
     const target = task.agent_name;
     const interrupted = await hostRequest({ operation: 'interrupt', tool: 'collaboration.interrupt_agent', arguments: { target }, binding: { effectId: effect.effectId, reason } });
@@ -230,7 +254,7 @@ export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dat
     if (after && !terminalNativeStatus(after.agent_status)) {
       throw Object.assign(new Error(`Codex collaboration could not verify containment of ${target}.`), { code: 'CODEX_COLLABORATION_CONTAINMENT_UNVERIFIED', details: { effectId: effect.effectId, target } });
     }
-    return transition(effect, 'contained', { canonicalAgentName: target, outcome: { reason, disposition: 'interrupted', target, ...observation, interruptRequestDigest: interrupted.request.requestDigest, interruptResultDigest: digestJson(interrupted.result), verificationRequestDigest: verified.request.requestDigest } }, `contain.${effect.revision}`);
+    return transition(effect, 'contained', { ...spawnIdentity, canonicalAgentName: target, outcome: { reason, disposition: 'interrupted', target, ...observation, interruptRequestDigest: interrupted.request.requestDigest, interruptResultDigest: digestJson(interrupted.result), verificationRequestDigest: verified.request.requestDigest } }, `contain.${effect.revision}`);
   };
 
   const reconcile = async ({ activeEffectIds = [] } = {}) => {
@@ -285,9 +309,7 @@ export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dat
       try {
         const result = await exchange(request);
         effect = await transition(effect, 'spawn-responded', { nativeResult: structuredClone(result) }, 'spawn-responded');
-        exactKeys(result, ['task_name'], 'CODEX_COLLABORATION_SPAWN_RESULT_INVALID', 'Codex collaboration spawn_agent result has an invalid envelope.');
-        const nativeTaskName = nonEmpty(result.task_name, 'CODEX_COLLABORATION_TASK_NAME_REQUIRED', 'Codex collaboration spawn_agent did not return a canonical task name.');
-        if (nativeTaskName !== taskName && !nativeTaskName.endsWith(`/${taskName}`)) throw Object.assign(new Error('Codex collaboration spawn_agent returned a task name that does not match the requested task.'), { code: 'CODEX_COLLABORATION_TASK_NAME_MISMATCH', details: { requestedTaskName: taskName, nativeTaskName } });
+        const nativeTaskName = assertSpawnTaskName(result, taskName);
         const observationBinding = { effectId: effect.effectId, ...binding };
         let listed;
         try { listed = await listAll(observationBinding); }

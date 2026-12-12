@@ -4,6 +4,7 @@ import { digestJson, withoutKeys } from '../common/canonical.mjs';
 import { assert } from '../common/errors.mjs';
 import { assertNoLinkPath } from '../common/paths.mjs';
 import { atomicWriteJson, readJson, withDirectoryLock } from '../kernel/atomic-io.mjs';
+import { historicalExpectationSelector } from './historical-expectation-change.mjs';
 
 const hosts = new WeakSet();
 const boundaries = new WeakSet();
@@ -95,6 +96,13 @@ export const createLifecycleCommandBoundary = ({ root, host = null }) => {
       const context = await current(scopeOf(plan));
       return {commandId:context.record.commandId};
     },
+    async historicalExpectationProof(plan, {inspect = false} = {}) {
+      if (plan.intent.action !== 'implement' || (inspect && !storage.getStore())) return null;
+      const context = await current(scopeOf(plan));
+      const approvalDigest = historicalExpectationSelector(context.attestation.command?.arguments);
+      return approvalDigest ? { approvalDigest, commandId: context.record.commandId,
+        userReference: context.attestation.reference } : null;
+    },
     async run(request, operation) {
       assert(hosts.has(host), 'CURRENT_USER_COMMAND_REQUIRED', 'No trusted user command host is configured.');
       assert(!storage.getStore(), 'LIFECYCLE_COMMAND_NESTING_DENIED', 'An internal operation cannot initiate another lifecycle command.');
@@ -144,7 +152,8 @@ export const createLifecycleCommandBoundary = ({ root, host = null }) => {
       assert(!commandId || commandId === context.record.commandId || commandId.startsWith(`${context.record.commandId}.`),
         'CURRENT_USER_COMMAND_ID_MISMATCH', 'Lifecycle entry belongs to another command.');
       const command = context.attestation.command;
-      assert(!command || (plan.intent.requestedPreset ?? null) === (command.arguments?.[0] ?? null)
+      const historicalExpectation = plan.intent.action === 'implement' && historicalExpectationSelector(command?.arguments);
+      assert(!command || (plan.intent.requestedPreset ?? null) === (historicalExpectation ? null : command.arguments?.[0] ?? null)
         && (!command.workflowId || plan.workflow?.id === command.workflowId)
         && (!command.extensionId || plan.extension?.id === command.extensionId)
         && (!command.profileId || plan.run.profileId === command.profileId)

@@ -150,11 +150,22 @@ const parseNativeLine = (line, request, calls) => {
     }
   } else if (executed && (!Array.isArray(executed) || executed.length !== 1 || executed[0]?.name !== `${namespace}__${name}` || digestJson(executed[0]?.arguments) !== digestJson(request.arguments))) fail('CODEX_ROLLOUT_TOOL_METADATA_MISMATCH', 'Codex executed-tool metadata differs from the pending native call.');
   let result;
+  let nativeErrorOutputDigest = null;
   try { result = JSON.parse(item.output); }
-  catch { fail('CODEX_ROLLOUT_RESULT_JSON_INVALID', 'Native collaboration output is not a JSON object.'); }
+  catch {
+    const target = request.arguments.target;
+    if (request.operation !== 'interrupt' || request.tool !== 'collaboration.interrupt_agent'
+      || typeof target !== 'string' || !/^\/root(?:\/[A-Za-z0-9_-]+)+$/.test(target)
+      || item.output !== `live agent path \`${target}\` not found`)
+      fail('CODEX_ROLLOUT_RESULT_JSON_INVALID', 'Native collaboration output is not a JSON object.');
+    // This Codex native error is the wire equivalent of previous_status:
+    // not_found. Retain its original digest as well as the decoded result.
+    result = { previous_status: 'not_found' };
+    nativeErrorOutputDigest = sha256(item.output);
+  }
   if (!result || typeof result !== 'object' || Array.isArray(result)) fail('CODEX_ROLLOUT_RESULT_INVALID', 'Native collaboration output is not an object.');
   if (call.argumentAttestation === 'host-redacted-message' && (Object.keys(result).length !== 1 || typeof result.task_name !== 'string' || !result.task_name.endsWith(`/${request.arguments.task_name}`))) fail('CODEX_ROLLOUT_SPAWN_RESULT_MISMATCH', 'Redacted native spawn output does not identify the requested task.');
-  return { result, callId: item.call_id, outputId: item.id, turnId: call.turnId, ordinal: record.ordinal, argumentAttestation: call.argumentAttestation, executedToolMetadata: executed === undefined ? 'absent' : 'present' };
+  return { result, callId: item.call_id, outputId: item.id, turnId: call.turnId, ordinal: record.ordinal, argumentAttestation: call.argumentAttestation, executedToolMetadata: executed === undefined ? 'absent' : 'present', nativeErrorOutputDigest };
 };
 
 export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSessionId, codexHome, stateDbPath, expectedCwd = process.cwd(), output = process.stdout, onRejected = null, responseTimeoutMs = 120000, pollMs = 250, requestReminderMs = 30000, locate = locateCodexRollout, now = Date.now, spawnClaims = null } = {}) => {
@@ -162,6 +173,7 @@ export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSes
   const receiptRoot = assertHarnessWritePath(resolve(dataRoot, 'host-bridge', 'rollout-receipts'), 'Codex rollout Host receipts', controlRoot);
   const consumedCalls = new Set();
   let closed = false;
+  let timedOutSpawnEffectId = null;
   const reject = async (code, message, request, progress = {}, { closeExchange = true } = {}) => {
     if (closeExchange) closed = true;
     const details = { requestId: request.requestId, requestDigest: request.requestDigest, operation: request.operation, tool: request.tool, rawFrameDigest: sha256(''), rawFrameBytes: 0, observedFields: [], mismatchedFields: [], ...progress };
@@ -174,7 +186,10 @@ export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSes
   return Object.freeze({
     machineBoundResults: true,
     async exchange(request) {
-      if (closed) fail('CODEX_ROLLOUT_EXCHANGE_CLOSED', 'Rollout Host exchange is closed.');
+      if (closed || timedOutSpawnEffectId && (request?.binding?.effectId !== timedOutSpawnEffectId
+        || !(request.operation === 'inspect' && request.tool === 'collaboration.list_agents'
+          || request.operation === 'interrupt' && request.tool === 'collaboration.interrupt_agent')))
+        fail('CODEX_ROLLOUT_EXCHANGE_CLOSED', 'Rollout Host exchange is closed.');
       validateRequest(request, codexSessionId);
       const host = await locate({ codexHome, codexSessionId, expectedCwd, stateDbPath });
       const handle = await open(host.path, 'r');
@@ -235,6 +250,7 @@ export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSes
               if (consumedCalls.has(native.callId)) await reject('CODEX_ROLLOUT_CALL_REPLAYED', 'Native Codex call ID was already consumed.', request);
               consumedCalls.add(native.callId);
               const receipt = { protocolVersion: '1.0', kind: 'codex-rollout-host-receipt', sessionId: codexSessionId, requestId: request.requestId, requestDigest: request.requestDigest, argumentsDigest: digestJson(request.arguments), argumentAttestation: native.argumentAttestation, executedToolMetadata: native.executedToolMetadata, tool: request.tool, callId: native.callId, outputId: native.outputId, turnId: native.turnId, ordinal: native.ordinal, resultDigest: digestJson(native.result), rolloutPathDigest: sha256(host.path), codexVersion: host.cliVersion, observedAt: new Date().toISOString() };
+              if (native.nativeErrorOutputDigest) receipt.nativeErrorOutputDigest = native.nativeErrorOutputDigest;
               await atomicWriteJson(resolve(receiptRoot, `${request.requestId}-${randomUUID()}.json`), { ...receipt, receiptDigest: digestJson(receipt) }, { root: controlRoot });
               return structuredClone(createHostResponseEnvelope(request, native.result).result);
             }
@@ -266,7 +282,10 @@ export const createCodexRolloutHostExchange = ({ controlRoot, dataRoot, codexSes
         }
         // An unanswered read can start over at a fresh rollout cursor.
         const canRetryObservation = request.operation === 'inspect' && request.tool === 'collaboration.list_agents' && calls.size === 0;
-        await reject('CODEX_ROLLOUT_RESPONSE_TIMEOUT', 'No bound native Codex result appeared in the current session rollout before timeout.', request, { observedRolloutBytes: cursor - startCursor, matchingNativeCalls: calls.size, reminders }, { closeExchange: !canRetryObservation });
+        // The claim could have started a writer even if its native trace is
+        // missing. Keep the channel open only to fence this exact effect.
+        if (spawnClaimed) timedOutSpawnEffectId = `codex_host_effect_${request.requestDigest.slice(0, 24)}`;
+        await reject('CODEX_ROLLOUT_RESPONSE_TIMEOUT', 'No bound native Codex result appeared in the current session rollout before timeout.', request, { observedRolloutBytes: cursor - startCursor, matchingNativeCalls: calls.size, reminders }, { closeExchange: !canRetryObservation && !spawnClaimed });
       } finally {
         try { if (claimOpened) await spawnClaims.close(request); }
         finally { await handle.close(); }

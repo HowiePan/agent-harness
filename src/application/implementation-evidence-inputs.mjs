@@ -4,6 +4,7 @@ import { assert } from '../common/errors.mjs';
 import { assertNoLinkPath, safeSegment } from '../common/paths.mjs';
 import { atomicWrite } from '../kernel/atomic-io.mjs';
 import { readVerifiedRunRecord } from './authority-history-reader.mjs';
+import { historicalExpectationInputs } from './historical-expectation-change.mjs';
 import { assessInputDiscovery } from './diagnostic-input-discovery.mjs';
 import {featureContractDigest} from '../common/interruption-contract.mjs';
 import { collectAmendedDependencyRepairInputs } from './amended-dependency-repair-inputs.mjs';
@@ -106,6 +107,7 @@ export const prepareImplementationEvidenceInputs = async options => {
   const { state, evidenceStore } = options;
   const values = await collectImplementationDraftInputs(options);
   values.push(...await collectAmendedDependencyRepairInputs(options));
+  values.push(...await historicalExpectationInputs(options));
   const accepted=state.decisions.findLast(d=>d.kind==='execution-intervention'&&d.featureId===options.feature.id
     &&d.sourceDigest===state.sourceDigest&&d.assessmentRef);
   if(accepted){

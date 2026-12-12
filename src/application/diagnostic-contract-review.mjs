@@ -21,6 +21,8 @@ export const contractReviewSchema = {type:'object',additionalProperties:false,
       required:['featureId','criterion','change','whyPreservationFails','evidencePaths'],properties:{
         featureId:text,criterion:text,change:text,whyPreservationFails:text,
         evidencePaths:{type:'array',minItems:1,maxItems:32,uniqueItems:true,items:text}}},
+    historicalReconciliation:{type:'object',additionalProperties:false,required:['kind','ownerFeatureId'],
+      properties:{kind:{const:'privacy-noninterference'},ownerFeatureId:text}},
     escalation:{type:['object','null'],additionalProperties:false,
       required:['requiredDecision','missingInputs','nextAction'],properties:{
         requiredDecision:text,missingInputs:{type:'array',maxItems:32,items:text},nextAction:text}}

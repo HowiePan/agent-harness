@@ -285,7 +285,8 @@ test('preflight reconciliation contains a crash-window Agent before any later sp
 
 test('development recovery fences a late native spawn without inventing a spawn receipt', async t => {
   const fixture = await setup(t);
-  for (const [status, disposition] of [['running', 'interrupted'], ['completed', 'already-terminal']]) {
+  fixture.tasks.set('/root', 'running');
+  for (const [status, disposition] of [['running', 'interrupted'], ['completed', 'already-terminal'], [null, 'absent-after-interrupt']]) {
     const sessionId = `late-spawn-${status}`;
     const host = fixture.create(sessionId);
     const { prompt: message, ...binding } = spawnInput;
@@ -295,17 +296,50 @@ test('development recovery fences a late native spawn without inventing a spawn 
       requestId: `host_request_late_${status}`, operation: 'spawn', tool: 'collaboration.spawn_agent',
       arguments: { task_name: taskName, fork_turns: 'none', message }, binding, createdAt: '2026-09-15T00:00:00.000Z' };
     const { effect } = await host.journal.prepare({ request: { ...body, requestDigest: digestJson(body) }, taskName, binding });
-    fixture.tasks.set(nativeName, status);
+    if (status) fixture.tasks.set(nativeName, status);
     await host.adapter.contain({ effectId: effect.effectId, reason: 'development-run-recovery-unleased' });
     const contained = await host.journal.read(effect.effectId);
     assert.equal(contained.outcome.disposition, disposition);
     assert.equal(contained.canonicalAgentName, nativeName);
     assert.equal(contained.nativeTaskName, null);
     assert.equal(contained.nativeResult, null);
-    assert.equal(hasUnleasedNativeFence(contained), true);
-    assert.equal(hasUnleasedNativeFence({ ...contained, outcome: { ...contained.outcome, observationSessionId: 'other-session' } }), false);
+    assert.equal(hasUnleasedNativeFence(contained), status !== null);
+    assert.equal(hasUnleasedNativeFence(contained, { allowUnobservedAbsence: true }), true);
+    assert.equal(hasUnleasedNativeFence({ ...contained, outcome: { ...contained.outcome, observationSessionId: 'other-session' } },
+      { allowUnobservedAbsence: true }), false);
   }
   assert.equal(fixture.requests.some(request => request.operation === 'spawn'), false);
+});
+
+test('development recovery fences a returned spawn before any Lease was bound', async t => {
+  const fixture = await setup(t);
+  for (const [status, disposition] of [[null, 'absent-after-interrupt'], ['completed', 'already-terminal'], ['running', 'interrupted']]) {
+    const sessionId = `spawn-response-${status}`;
+    const host = fixture.create(sessionId);
+    const { prompt: message, ...binding } = spawnInput;
+    const taskName = `ah_${digestJson({ sessionId, ...binding }).slice(0, 20)}`;
+    const agentName = `/root/${taskName}`;
+    const body = { protocolVersion: '1.0', kind: 'codex-visible-host-request', sessionId,
+      requestId: `host_request_response_${status}`, operation: 'spawn', tool: 'collaboration.spawn_agent',
+      arguments: { task_name: taskName, fork_turns: 'none', message }, binding, createdAt: '2026-09-15T00:00:00.000Z' };
+    const { effect } = await host.journal.prepare({ request: { ...body, requestDigest: digestJson(body) }, taskName, binding });
+    const nativeResult = { task_name: agentName };
+    await host.journal.transition(effect.effectId, { expectedRevision: effect.revision, commandId: `responded-${status}`,
+      state: 'spawn-responded', patch: { nativeResult } });
+    if (status) fixture.tasks.set(agentName, status);
+
+    const firstRequest = fixture.requests.length;
+    await fixture.create(sessionId).adapter.contain({ effectId: effect.effectId, reason: 'development-run-recovery-unleased' });
+    const contained = await host.journal.read(effect.effectId);
+    assert.equal(contained.outcome.disposition, disposition);
+    assert.equal(contained.canonicalAgentName, agentName);
+    assert.deepEqual(contained.nativeResult, nativeResult);
+    assert.equal(hasUnleasedNativeFence(contained), true);
+    const nativeCalls = fixture.requests.slice(firstRequest);
+    assert.deepEqual(nativeCalls.map(request => request.operation),
+      status === 'completed' ? ['inspect'] : ['inspect', 'interrupt', 'inspect']);
+    if (status !== 'completed') assert.equal(nativeCalls[1].arguments.target, agentName);
+  }
 });
 
 test('development recovery fences an absent bound Agent with native interrupt and fresh absence observation', async t => {

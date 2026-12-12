@@ -5,8 +5,9 @@ import { assertFeatureFileAccess } from '../common/project-file-policy.mjs';
 import { captureWorkspace, diffWorkspaceSnapshots } from '../common/workspace-snapshot.mjs';
 import { assertNoLinkPath } from '../common/paths.mjs';
 import { readJson } from '../kernel/atomic-io.mjs';
-import { matchesDependencyRepairObservation, readDependencyRepairRegistrationStop, readInheritedRepairPathStop, readVerifiedRegistrationHold,
-  validateDependencyRepairObservationSource, validateInheritedRepairDraft, verifiedRegistrationHoldCapability } from '../kernel/verified-registration-hold.mjs';
+import { matchesDependencyRepairObservation, readDependencyRepairRegistrationStop, readHistoricalExpectationRegistrationStop,
+  readInheritedRepairPathStop, readVerifiedRegistrationHold, validateDependencyRepairObservationSource,
+  validateHistoricalExpectationObservationSource, validateInheritedRepairDraft, verifiedRegistrationHoldCapability } from '../kernel/verified-registration-hold.mjs';
 import { previewDependencyRepairs } from '../kernel/dependency-repair.mjs';
 import { ExtensionRegistry } from '../platform/extensions/registry.mjs';
 import { assertDispatchSourceSnapshotEvidence } from './development-run-recovery.mjs';
@@ -102,6 +103,8 @@ export async function holdDevelopmentRegistration({ manifestFile, runId, dispatc
     const observed = nativeHandoff ?? await registration.value('observed');
     const precheckStopRef = checkpoint?.stage === 'observed' && !nativeHandoff
       ? await readDependencyRepairRegistrationStop(evidenceStore, state, dispatch, lease) : null;
+    const historicalExpectationStopRef = checkpoint?.stage === 'observed' && !nativeHandoff && !precheckStopRef
+      ? await readHistoricalExpectationRegistrationStop(evidenceStore, state, dispatch, lease) : null;
     const inheritedPathStopRef = checkpoint?.stage === 'observed' && !nativeHandoff && !precheckStopRef
       && feature.metadata.inheritedDependencyRepair ? await readInheritedRepairPathStop(evidenceStore, state, dispatch, lease) : null;
     require((precheckStopRef ? matchesDependencyRepairObservation(state, feature, observed?.result)
@@ -114,7 +117,8 @@ export async function holdDevelopmentRegistration({ manifestFile, runId, dispatc
       'The native handoff must be independently observed and have no existing registration.');
     } else {
       const receipt = observed.runtimeEvidence?.hostResultReceipt;
-      require((checkpoint?.stage === 'verified' || precheckStopRef || inheritedPathStopRef) && receipt?.resultDigest === nativeResultDigest
+      require((checkpoint?.stage === 'verified' || precheckStopRef || inheritedPathStopRef || historicalExpectationStopRef)
+        && receipt?.resultDigest === nativeResultDigest
         && receipt.effectId === effect.effectId && receipt.dispatchId === dispatchId && receipt.agentId === lease.agentId
         && receipt.observationRequestDigest === effect.outcome.observationRequestDigest,
       'The exact original verified registration checkpoint is required.');
@@ -123,6 +127,8 @@ export async function holdDevelopmentRegistration({ manifestFile, runId, dispatc
     const snapshot = await captureWorkspace(projectRoot, { excluded: project.workspace.excluded ?? [] });
     const changedFiles = precheckStopRef ? validateDependencyRepairObservationSource(state, dispatch, observed.result, before, snapshot, projectRoot)
       : inheritedPathStopRef ? validateInheritedRepairDraft(state, dispatch, observed.result, before, snapshot, projectRoot)
+        : historicalExpectationStopRef ? await validateHistoricalExpectationObservationSource({
+          store: evidenceStore, state, dispatch, result: observed.result, before, after: snapshot, workspaceRoot: projectRoot })
         : diffWorkspaceSnapshots(before, snapshot);
     require((precheckStopRef || changedFiles.length > 0)
       && digestJson(changedFiles) === digestJson([...observed.result.changedFiles].sort())
@@ -135,10 +141,10 @@ export async function holdDevelopmentRegistration({ manifestFile, runId, dispatc
         changedFiles, result: { ...observed.result, status: 'completed' } }, kernel.now, evidenceStore, authorityStore);
       require(repaired.length === 1, 'The observed registration must reconcile its original pending repair.');
     }
-    const verified = nativeHandoff || precheckStopRef || inheritedPathStopRef ? null
+    const verified = nativeHandoff || precheckStopRef || inheritedPathStopRef || historicalExpectationStopRef ? null
       : await readVerifiedRegistration({ registration, resultingSourceDigest: snapshot.digest, evidenceStore, workspaceRoot: projectRoot });
     const checks = feature.metadata.deliveryBatch?.checks ?? [];
-    require(inheritedPathStopRef || precheckStopRef || checks.length && (nativeHandoff
+    require(inheritedPathStopRef || precheckStopRef || historicalExpectationStopRef || checks.length && (nativeHandoff
       ? digestJson(observed.result.verificationRequest?.checkIds ?? []) === digestJson(checks.map(item => item.id))
         && observed.result.verificationRequest?.batchDigest === feature.metadata.deliveryPlanBinding?.batchDigest
       : verified?.result?.status === 'completed' && checks.every(check => verified.receipts.some(item => item.status === 'passed'
@@ -151,13 +157,15 @@ export async function holdDevelopmentRegistration({ manifestFile, runId, dispatc
       hostEffectId: effect.effectId, hostEffectDigest: effect.effectDigest, nativeResultDigest, registrationCommandId,
       ...(nativeHandoff ? { nativeHandoff, nativeObservationRequestDigest: effect.outcome.observationRequestDigest, checkRefs: [] }
         : { checkpointRef: checkpoint.evidenceRef, checkRefs: verified?.receipts.map(item => item.evidenceRef) ?? [],
-          ...(precheckStopRef || inheritedPathStopRef ? { nativeObservationRequestDigest: effect.outcome.observationRequestDigest } : {}),
-          ...(precheckStopRef ? { precheckStopRef } : {}), ...(inheritedPathStopRef ? { inheritedPathStopRef } : {}) }),
+          ...(precheckStopRef || inheritedPathStopRef || historicalExpectationStopRef
+            ? { nativeObservationRequestDigest: effect.outcome.observationRequestDigest } : {}),
+          ...(precheckStopRef ? { precheckStopRef } : {}), ...(historicalExpectationStopRef ? { historicalExpectationStopRef } : {}),
+          ...(inheritedPathStopRef ? { inheritedPathStopRef } : {}) }),
       sourceSnapshotRef: dispatch.sourceSnapshotRef, fromSourceDigest: state.sourceDigest, toSourceDigest: snapshot.digest,
       changedFiles, snapshot, acceptanceCredit: false };
     const summary = { runId, dispatchId, changedFiles, checkIds: checks.map(item => item.id),
       ...(proof.checkpointRef ? { checkpointRef: proof.checkpointRef } : {}),
-      ...(nativeHandoff || precheckStopRef || inheritedPathStopRef ? { verificationPending: true } : {}),
+      ...(nativeHandoff || precheckStopRef || inheritedPathStopRef || historicalExpectationStopRef ? { verificationPending: true } : {}),
       sourceDigest: proof.toSourceDigest, acceptanceCredit: false };
     if (checkOnly) return { ...summary, verified: true, held: false };
     const record = await evidenceStore.put(proof, { projectId, runId, dispatchId, featureId: feature.id,

@@ -8,7 +8,7 @@ import { assert } from '../common/errors.mjs';
 import { resolveLocalSourceProjectBindingsDir } from '../../integrations/codex/agent-harness-codex/hooks/local-source-route.mjs';
 
 /** Inspection has no command admission, native adapter, or execution grant. */
-export const inspectDevelopmentImplementationPreparation = async ({ manifestFile, target, workflowId, cwd = process.cwd() }) => {
+export const inspectDevelopmentImplementationPreparation = async ({ manifestFile, target, workflowId, historicalExpectationDigest, cwd = process.cwd() }) => {
   const verified = await verifyDevelopmentSourceManifest(manifestFile);
   const { manifest } = verified;
   await createLocalDevelopmentInvocation({ projectRoot: manifest.projectRoot, configPath: manifest.configPath,
@@ -27,7 +27,7 @@ export const inspectDevelopmentImplementationPreparation = async ({ manifestFile
     releaseIdentity: verified.releaseIdentity, extensions, strictProjectIdentity: false, initializeStorage: false });
   const plan = await harness.createLifecyclePlan({ projectId: loaded.request.binding.projectId,
     action: 'implement', target, ...(workflowId ? { workflowId } : {}), executionWorkspaceRoot: manifest.projectRoot });
-  const preparation = await harness.inspectImplementationPreparation(plan);
+  const preparation = await harness.inspectImplementationPreparation(plan, { historicalExpectationDigest });
   // Preparation can be lengthy; reject a changed runtime binding as well as source drift.
   const current = await verifyDevelopmentSourceManifest(manifestFile);
   if (current.manifest.manifestDigest !== manifest.manifestDigest) throw Object.assign(

@@ -40,6 +40,9 @@ import { ensurePlanApprovalArtifact, planApprovalSatisfied } from '../../flows/d
 import { previewImplementationBudget, verifyImplementationBudgetScope } from '../../application/implementation-budget.mjs';
 import { inspectDevelopmentAmendment, materializeDevelopmentAmendment } from './commands/plan-amendment.mjs';
 import { inspectDevelopmentImplementationPreparation } from '../../application/development-implementation-preparation.mjs';
+import { EvidenceStore } from '../../kernel/evidence-store.mjs';
+import { readVerifiedRunRecord } from '../../application/authority-history-reader.mjs';
+import { stageHistoricalExpectationChange } from '../../application/historical-expectation-change.mjs';
 
 const argv = process.argv.slice(2);
 const take = name => {
@@ -99,6 +102,7 @@ agent-harness dev amendment-materialize --manifest <json> --run <id> --patch <js
 agent-harness dev migrate --manifest <json> (--run <id> | --no-active-run) --command-id <id> [--decision <json>] [--budget-extension <json|->] [--for-amend <change-id>] [--verification-output-repair <json|->] [--continuous-policy-migration <json|->]
 agent-harness dev recover-run --manifest <json> --run <id> [--verification-output-repair <json|->] [--command-id <id>]
 agent-harness dev hold-registration --manifest <json> --run <id> --dispatch <id> --expected-revision <n> --command-id <id> [--check]
+agent-harness dev stage-historical-expectation --manifest <json> --run <id> --input <json|->
 agent-harness dev preserve-planning-result --manifest <json> --run <id> --command-id <id>
 agent-harness dev patch plan|status --manifest <json>
 agent-harness dev patch apply --manifest <json> --plan <json|-> [--command-id <id>] [--decision <json>]
@@ -250,8 +254,22 @@ if (command === 'dev' && subject === 'amendment-return') {
 }
 if (command === 'dev' && subject === 'implementation-inspect') {
   const output = await inspectDevelopmentImplementationPreparation({ manifestFile: take('--manifest'),
-    target: take('--target'), workflowId: take('--workflow') });
+    target: take('--target'), workflowId: take('--workflow'), historicalExpectationDigest: take('--expectation') });
   console.log(JSON.stringify({ ok: true, ...output }, null, 2));
+  process.exit(0);
+}
+if (command === 'dev' && subject === 'stage-historical-expectation') {
+  const { manifest } = await verifyDevelopmentSourceManifest(take('--manifest'));
+  await createLocalDevelopmentInvocation({ projectRoot: manifest.projectRoot, configPath: manifest.configPath,
+    controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot });
+  const { request } = await loadProjectHarnessConfig(manifest.configPath, { projectRoot: manifest.projectRoot });
+  const authorityStore = new AuthorityStore({ root: manifest.dataRoot, controlRoot: manifest.controlRoot });
+  const evidenceStore = new EvidenceStore({ root: manifest.dataRoot, controlRoot: manifest.controlRoot });
+  const state = await readVerifiedRunRecord(authorityStore, request.binding.projectId, take('--run'));
+  const candidate = await stageHistoricalExpectationChange({
+    dataRoot: manifest.dataRoot, state, evidenceStore, input: await jsonInput('--input'),
+  });
+  console.log(JSON.stringify({ ok: true, candidate }, null, 2));
   process.exit(0);
 }
 if (command === 'dev' && subject === 'migrate') {

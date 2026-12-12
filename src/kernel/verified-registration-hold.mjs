@@ -32,13 +32,20 @@ export const readDependencyRepairRegistrationStop = (store, state, dispatch, lea
 export const readInheritedRepairPathStop = (store, state, dispatch, lease) =>
   readRegistrationStop(store, state, dispatch, lease, 'FEATURE_PATH_NOT_ALLOWED', ['authorization']);
 
+export const readHistoricalExpectationRegistrationStop = (store, state, dispatch, lease) =>
+  readRegistrationStop(store, state, dispatch, lease, 'HISTORICAL_EXPECTATION_CHANGE_INVALID', ['trusted-state-unresolved']);
+
+const matchesBatchVerificationRequest = (feature, result) => {
+  const checks = feature?.metadata.deliveryBatch?.checks;
+  return Boolean(result?.status === 'verification-ready' && checks?.length && Array.isArray(result.verificationRequest?.checkIds)
+    && result.verificationRequest.batchDigest === feature.metadata.deliveryPlanBinding?.batchDigest
+    && digestJson(result.verificationRequest.checkIds) === digestJson(checks.map(item => item.id)));
+};
+
 export function matchesDependencyRepairObservation(state, feature, result) {
   if (!Array.isArray(result?.changedFiles)) return false;
   if (result.status === 'verification-ready') {
-    const checks = feature?.metadata.deliveryBatch?.checks;
-    return Boolean(result.changedFiles.length === 0 && checks?.length && Array.isArray(result.verificationRequest?.checkIds)
-      && result.verificationRequest.batchDigest === feature.metadata.deliveryPlanBinding?.batchDigest
-      && digestJson(result.verificationRequest.checkIds) === digestJson(checks.map(item => item.id)));
+    return result.changedFiles.length === 0 && matchesBatchVerificationRequest(feature, result);
   }
   const proposal = feature?.metadata.approvedProposal;
   const output = result.outputs?.implement;
@@ -58,6 +65,28 @@ export function matchesDependencyRepairObservation(state, feature, result) {
       && matches[0].evidenceRefs.length > 0;
   });
 }
+
+export const validateHistoricalExpectationObservationSource = async ({ store, state, dispatch, result, before, after, workspaceRoot }) => {
+  const feature = state.features.find(item => item.id === dispatch.featureId);
+  const decision = state.decisions.findLast(item => item.kind === 'historical-expectation-approved' && item.featureId === feature?.id);
+  const changedFiles = diffWorkspaceSnapshots(before, after);
+  assert(decision?.actor === 'harness' && decision.decision === 'verified'
+    && feature?.metadata.deliveryBatch?.phase === 'development' && matchesBatchVerificationRequest(feature, result)
+    && Array.isArray(result.changedFiles) && before.root === after.root && before.root === state.metadata.workspace.root
+    && before.digest === dispatch.sourceDigest && digestJson(before.files) === before.digest
+    && changedFiles.length > 0 && digestJson(changedFiles) === digestJson([...result.changedFiles].sort())
+    && changedFiles.every(path => path !== decision.inventoryPath && path !== decision.targetPath
+      && feature.allowedPaths.includes(path) && feature.metadata.deliveryBatch.writePaths.includes(path)),
+  code, 'A historical source draft requires its verified decision, exact original paths and all approved check requests.');
+  const proof = await store.read(decision.evidenceRef);
+  const original = JSON.parse(proof.bytes);
+  assert(proof.metadata.runId === state.runId && proof.metadata.projectId === state.projectId
+    && proof.metadata.featureId === feature.id && proof.metadata.sourceDigest === dispatch.sourceDigest
+    && original.approvalDigest === decision.approvalDigest && original.protection,
+  code, 'A historical source draft must retain the original verified interpretation.');
+  for (const path of changedFiles) assertFeatureFileAccess({ feature, policy: state.metadata.projectFilePolicy, path, workspaceRoot });
+  return changedFiles;
+};
 
 export function validateDependencyRepairObservationSource(state, dispatch, result, before, after, workspaceRoot = null) {
   const feature = state.features.find(item => item.id === dispatch.featureId);
@@ -142,9 +171,13 @@ export const loadVerifiedRegistrationHold = async (store, state, evidenceRef) =>
     const source = await store.read(dispatch.sourceSnapshotRef);
     const changedFiles = validateInheritedRepairDraft(state, dispatch, value.result, JSON.parse(source.bytes), proof.snapshot);
     assert(digestJson(changedFiles) === digestJson(proof.changedFiles), code, 'Preserved draft paths differ from the actual source delta.');
-  } else if (proof.precheckStopRef) {
-    const stopped = await readDependencyRepairRegistrationStop(store, state, dispatch, lease);
-    assert(stopped === proof.precheckStopRef && proof.checkpointRef && !proof.nativeHandoff && proof.checkRefs?.length === 0,
+  } else if (proof.precheckStopRef || proof.historicalExpectationStopRef) {
+    const historical = Boolean(proof.historicalExpectationStopRef);
+    const stopped = historical ? await readHistoricalExpectationRegistrationStop(store, state, dispatch, lease)
+      : await readDependencyRepairRegistrationStop(store, state, dispatch, lease);
+    assert(stopped === (proof.historicalExpectationStopRef ?? proof.precheckStopRef)
+      && !(proof.historicalExpectationStopRef && proof.precheckStopRef)
+      && proof.checkpointRef && !proof.nativeHandoff && proof.checkRefs?.length === 0,
     code, 'An observed registration hold requires a recorded stop and zero acceptance credit.');
     const checkpoint = await store.read(proof.checkpointRef);
     const { version, stage, binding, value } = JSON.parse(checkpoint.bytes);
@@ -164,7 +197,10 @@ export const loadVerifiedRegistrationHold = async (store, state, evidenceRef) =>
     const source = await store.read(dispatch.sourceSnapshotRef);
     assert(source.metadata.projectId === state.projectId && source.metadata.runId === state.runId
       && source.metadata.sourceDigest === dispatch.sourceDigest, code, 'The observed repair needs its original source inventory.');
-    const changedFiles = validateDependencyRepairObservationSource(state, dispatch, result, JSON.parse(source.bytes), proof.snapshot);
+    const before = JSON.parse(source.bytes);
+    const changedFiles = historical
+      ? await validateHistoricalExpectationObservationSource({ store, state, dispatch, result, before, after: proof.snapshot })
+      : validateDependencyRepairObservationSource(state, dispatch, result, before, proof.snapshot);
     assert(digestJson(changedFiles) === digestJson(proof.changedFiles), code, 'Held registration changed paths differ from the observed source delta.');
   } else if (proof.nativeHandoff) {
     const stopped = state.decisions.find(item => item.evidenceRef === proof.nativeHandoff.timeoutEvidenceRef

@@ -24,15 +24,17 @@ export const requestedUnleasedImplementation = state => {
       && item.metadata?.stage === 'implementation') ? dispatch : null;
 };
 
-export const hasUnleasedNativeFence = effect => {
+export const hasUnleasedNativeFence = (effect, { allowUnobservedAbsence = false } = {}) => {
   const agent = effect?.canonicalAgentName, outcome = effect?.outcome;
   if (!agent || effect.state !== 'contained') return false;
-  const requestedName = `ah_${digestJson({ sessionId: effect.sessionId, ...effect.binding }).slice(0, 20)}`;
   const observedWithoutSpawnReceipt = effect.nativeTaskName === null && effect.nativeResult === null
-    && effect.taskName === requestedName && agent.endsWith(`/${requestedName}`)
-    && outcome?.observationSessionId === effect.sessionId && hash(outcome.observationRequestDigest);
+    && typeof effect.sessionId === 'string'
+    && effect.taskName === `ah_${digestJson({ sessionId: effect.sessionId, ...effect.binding }).slice(0, 20)}`
+    && agent.endsWith(`/${effect.taskName}`)
+    && outcome?.observationSessionId === effect.sessionId && hash(outcome.observationRequestDigest)
+    && (outcome.disposition !== 'absent-after-interrupt' || allowUnobservedAbsence);
   return Boolean((effect.nativeTaskName === agent || observedWithoutSpawnReceipt)
-    && ['development-run-recovery-unleased', 'preflight-reconciliation'].includes(outcome?.reason)
+    && ['development-run-recovery-unleased', 'preflight-reconciliation', 'CODEX_ROLLOUT_RESPONSE_TIMEOUT'].includes(outcome?.reason)
     && (outcome.disposition === 'already-terminal' && outcome.observedAgentName === agent
       && hash(outcome.observationRequestDigest)
     || ['interrupted', 'absent-after-interrupt'].includes(outcome.disposition) && outcome.target === agent

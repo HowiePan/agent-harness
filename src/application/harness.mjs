@@ -35,6 +35,9 @@ import { reviewableInterruptions, hasPendingResumableIntervention, scheduleInter
 import { verifyInterruptedImplementationResume, isInterruptedImplementationSubmission } from './lifecycle-interruption.mjs';
 import { buildImplementationContinuation } from './implementation-continuation.mjs';
 import { prepareImplementationEvidenceInputs } from './implementation-evidence-inputs.mjs';
+import { acceptHistoricalExpectationForCommand, applyAutomaticHistoricalExpectation, assertHistoricalExpectationPaths,
+  carryHistoricalExpectationDraft, findAutomaticHistoricalExpectation, pendingHistoricalExpectation, readHistoricalExpectationChange,
+  resumeRecordedHistoricalExpectation } from './historical-expectation-change.mjs';
 import {prepareDiagnosticContext} from './diagnostic-context.mjs';
 import { verifyDeliveryBatchResult } from './delivery-verification.mjs';
 import { withVerificationLease } from './delivery-verification-lease.mjs';
@@ -869,13 +872,20 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       // This is a planning projection only. The persisted stop remains until
       // start verifies fresh readiness and records the user's resume Decision.
       const resumeView=state.metadata?.operatorStop?.requested?{...state,metadata:{...state.metadata,operatorStop:{...state.metadata.operatorStop,requested:false}}}:state;
+      const expectation = await commandBoundary.historicalExpectationProof(plan, { inspect: true });
+      if (expectation) await readHistoricalExpectationChange({
+        dataRoot: globalDataRoot, authorityStore, evidenceStore, state, approvalDigest: expectation.approvalDigest,
+      });
       const memoryRetry = await inspectRecoveredContinuousMemoryRetry({ state, project, authorityStore, evidenceStore });
       const hostCheckReviews = [...(memoryRetry ? [memoryRetry] : []), ...await inspectDevelopmentHostCheckReview(state, authorityStore, evidenceStore),
         ...(await inspectDeliveryFailureRetries(resumeView, evidenceStore))
           .filter(review => review.toolchainResolved || review.headroomRestored || review.ownerRepair),
         ...await inspectHistoricalSealRetries({ state: resumeView, authorityStore, lineageStore, evidenceStore })];
+      const pendingIntervention = await hasPendingResumableIntervention(resumeView, evidenceStore, authorityStore)
+        || Boolean(pendingHistoricalExpectation(resumeView))
+        || Boolean(await findAutomaticHistoricalExpectation({ state: resumeView, authorityStore, evidenceStore }));
       const blockedFeatureId = selectBlockedResumeFeature(resumeView, { inputBindingRepairs, hostCheckReviews,
-        interruptionReviews: reviewableInterruptions(state), pendingIntervention: await hasPendingResumableIntervention(resumeView, evidenceStore, authorityStore) });
+        interruptionReviews: reviewableInterruptions(state), pendingIntervention });
       if (blockedFeatureId) {
         const feature = state.features.find(item => item.id === blockedFeatureId);
         const submission = [...state.submissions].reverse().find(item => item.featureId === blockedFeatureId);
@@ -904,6 +914,16 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       await verifyPlanExecutionAuthorization({ project, plan, manifest: runtimeManifest });
       const commitCommandDecisions = async initialState => {
         let state = await resumeForCurrentUserCommand({state:initialState,plan,commandBoundary,kernel});
+        const expectation = await commandBoundary.historicalExpectationProof(plan);
+        if (expectation) state = await acceptHistoricalExpectationForCommand({
+          state, approval: expectation, dataRoot: globalDataRoot, authorityStore, evidenceStore, kernel,
+          sourceSnapshot: await captureWorkspace(plan.run.executionWorkspaceRoot, { excluded: project.workspace.excluded ?? [] }),
+        });
+        else if (pendingHistoricalExpectation(state)) state = await resumeRecordedHistoricalExpectation({
+          state, evidenceStore, kernel, commandId,
+          sourceSnapshot: await captureWorkspace(plan.run.executionWorkspaceRoot, { excluded: project.workspace.excluded ?? [] }),
+        });
+        state = await carryHistoricalExpectationDraft({ state, authorityStore, evidenceStore, kernel, commandId });
         const profile = profileRegistry.get(state.profile.id);
         const decisions = profile.commandDecisions?.(state) ?? [];
         assert(Array.isArray(decisions), 'PROFILE_COMMAND_DECISIONS_INVALID', `Profile ${profile.id} must return a Decision list.`);
@@ -1110,7 +1130,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
     },
 
     /** Preparation evidence only: never admits a command, persists a Run or invokes an Agent/Gate. */
-    async inspectImplementationPreparation(planInput) {
+    async inspectImplementationPreparation(planInput, { historicalExpectationDigest } = {}) {
       const plan = validateLifecycleCommandPlan(planInput);
       assert(plan.intent.action === 'implement' && plan.run.agentExecutionMode === 'conversation-visible',
         'IMPLEMENTATION_PREPARATION_SCOPE', 'Inspection requires a conversation-visible implementation Plan.');
@@ -1135,6 +1155,19 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         'This Profile requires command-scoped Decisions; preparation cannot synthesize them.');
       const projectedRepair = await preparePendingDependencyRepair({state:model,project,kernel,evidenceStore,authorityStore});
       if (projectedRepair) model = projectedRepair.state;
+      model = await carryHistoricalExpectationDraft({ state: model, authorityStore, evidenceStore, commandId: 'preparation-only', preview: true });
+      const heldHistoricalDraft = model.decisions.find(item => item.kind === 'historical-expectation-approved' && item.heldDraftRef);
+      const expectation = historicalExpectationDigest ? await readHistoricalExpectationChange({
+        dataRoot: globalDataRoot, authorityStore, evidenceStore, state: model, approvalDigest: historicalExpectationDigest,
+      }) : await findAutomaticHistoricalExpectation({ state: model, authorityStore, evidenceStore });
+      if (expectation?.protection) {
+        await applyAutomaticHistoricalExpectation({ state: model, candidate: expectation, evidenceStore,
+          sourceSnapshot: { digest: prepared.sourceDigest }, commandId: 'preparation-only', preview: true });
+      } else if (expectation) {
+        const feature = model.features.find(item => item.id === expectation.featureId);
+        feature.state = 'pending';
+        delete feature.blocker;
+      }
       const outputBindingRetry = await inspectRecoveredOutputBindingRetry({ state: model, project, authorityStore, evidenceStore });
       const memoryRetry = outputBindingRetry ? null : await inspectRecoveredContinuousMemoryRetry({ state: model, project, authorityStore, evidenceStore });
       const headroomRetry = outputBindingRetry || memoryRetry ? null : await findHeadroomRetry(model, evidenceStore, project);
@@ -1168,6 +1201,10 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         harnessArtifactDigest: currentReleaseIdentity.artifactDigest, planDigest: plan.planDigest,
         approvedPlan: { runId: prepared.metadata.approvedPlan.runId, planDigest: prepared.metadata.approvedPlan.planDigest,
           artifactDigest: prepared.metadata.approvedPlan.artifactDigest },
+        ...(expectation ? { historicalExpectation: { approvalDigest: expectation.approvalDigest,
+          featureId: expectation.featureId, approvalRequired: !expectation.protection } }
+          : heldHistoricalDraft ? { historicalExpectation: { featureId: heldHistoricalDraft.featureId,
+            approvalRequired: false, heldDraft: true } } : {}),
         stages: ['lineage','approval-and-source','amendment-baselines-and-graph','counter-and-intervention-carryover',
           'registered-output-bindings','scheduler-and-continuation','packet-and-prompt','source-recheck'],
         ...(projectedRepair?.result.clarification ? { dependencyRepairClarification: {
@@ -1230,6 +1267,18 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       const feature = state.features.find(item => item.id === featureId);
       const project = await projectRegistry.get(projectId);
       return applyInterruptionReview({ state, feature, project, kernel, evidenceStore, authorityStore, commandId });
+    },
+
+    async reconcileHistoricalExpectation(projectId, runId, commandId) {
+      const state = await authorityStore.read(projectId, runId);
+      const pending = pendingHistoricalExpectation(state);
+      const candidate = pending ? null : await findAutomaticHistoricalExpectation({ state, authorityStore, evidenceStore });
+      if (!pending && !candidate) return null;
+      await commandBoundary.assertState(state);
+      const project = await projectRegistry.get(projectId);
+      const sourceSnapshot = await captureWorkspace(state.metadata.workspace.root, { excluded: project.workspace.excluded ?? [] });
+      const input = { state, evidenceStore, kernel, commandId, sourceSnapshot };
+      return pending ? resumeRecordedHistoricalExpectation(input) : applyAutomaticHistoricalExpectation({ ...input, candidate });
     },
 
     async repairVerificationInputBlocker(projectId, runId, featureId, commandId) {
@@ -1448,6 +1497,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       const attributed = attributeExecutionChanges({ state, dispatch, changedPaths: cumulativeChangedFiles });
       const actualChangedFiles = attributed ?? cumulativeChangedFiles.filter(path => !interveningFiles.has(path));
       assertCompatibilityRepairPaths(state, feature, actualChangedFiles);
+      assertHistoricalExpectationPaths(state, feature, actualChangedFiles);
       if (state.metadata?.projectFilePolicy) for (const path of actualChangedFiles) {
         assertFeatureFileAccess({ feature, policy: state.metadata.projectFilePolicy, path, workspaceRoot });
       }

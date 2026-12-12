@@ -66,6 +66,9 @@ export const advanceIdleInterruption = async ({ context, api, state, project, co
   const dependencyReady = featureId => state.features.find(feature => feature.id === featureId)?.dependsOn
     .every(id => state.features.some(feature => feature.id === id && feature.state === 'completed'));
   if (state.metadata?.commandIntent?.action === 'implement') {
+    const reconciled = await api.reconcileHistoricalExpectation?.(state.projectId, state.runId,
+      `${commandId}.idle-historical-expectation.${state.revision}`);
+    if (reconciled) return reconciled;
     const workspaceRoot = state.metadata.workspace.root;
     for (const repair of await inspectVerificationInputRepairs(state, workspaceRoot, project.workspace.excluded ?? [])) {
       if (!dependencyReady(repair.featureId)) continue;
@@ -355,6 +358,11 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
       ? `Repair the failed original Host check ${review.checkId} within the existing project boundary and remaining attempt budget. Failure evidence: ${review.evidenceRef}. Preserve all acceptance and resource limits; rerun fresh original checks. This is not a passing review or completion.`
       : `development-host-check-reviewed:${review.evidenceRef}` : null;
   };
+  const historicalAtEntry = plan.intent.action === 'implement' && (resume || state.metadata?.completionCarryover?.progressOnly)
+    && resume?.blockedFeatureId == null
+    ? await api.reconcileHistoricalExpectation(plan.project.id, activeRunId, `${commandId}.entry-historical-expectation.${state.revision}`)
+    : null;
+  if (historicalAtEntry) state = historicalAtEntry;
   if (resume) {
     assert(activeRunId === resume.runId, 'LIFECYCLE_RESUME_RUN_MISMATCH', 'Lifecycle execution selected a different Run.');
     const inputBindingRepairs = await inspectVerificationInputRepairs(state, plan.run.executionWorkspaceRoot, project.workspace.excluded ?? []);
@@ -362,7 +370,7 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
     // Settling a committed diagnostic can reopen the parent, reserve a
     // clarification, or exhaust its allowance. Let the shared loop resolve
     // that new frontier; it is not drift of the original resume selection.
-    assert(pendingReviewAtEntry ? resume.blockedFeatureId === null
+    assert(pendingReviewAtEntry || historicalAtEntry ? resume.blockedFeatureId === null
       : selectBlockedResumeFeature(state, { inputBindingRepairs, interruptionReviews, hostCheckReviews }) === resume.blockedFeatureId,
       'LIFECYCLE_RESUME_FEATURE_MISMATCH', 'The blocked Feature set changed after resume planning.');
     if (resume.blockedFeatureId) {
@@ -382,7 +390,7 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
         { featureId: blocked.id, reason: reviewedHostReason(blocked.id) ?? 'implement-automatic-continuation' },
         { expectedRevision: state.revision, commandId: `${commandId}.resume.reopen.${blocked.id}` })).state;
     }
-  } else if (state.metadata?.completionCarryover?.progressOnly && !pendingReviewAtEntry) {
+  } else if (state.metadata?.completionCarryover?.progressOnly && !pendingReviewAtEntry && !historicalAtEntry) {
     // Starting the sealed replacement is an explicit implement invocation.
     // Migration itself preserved every blocker and never started work.
     const inputBindingRepairs = await inspectVerificationInputRepairs(state, plan.run.executionWorkspaceRoot, project.workspace.excluded ?? []);
