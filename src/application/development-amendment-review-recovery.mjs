@@ -10,7 +10,7 @@ import { continuousPolicy } from '../common/continuous-execution.mjs';
 import { featureContractDigest } from '../common/interruption-contract.mjs';
 import { diffWorkspaceSnapshots } from '../common/workspace-snapshot.mjs';
 import { readQualityPlanningHistory } from './planning-history-inputs.mjs';
-import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
+import { VISIBLE_HOST_PROVIDERS, listAllVisibleHostEffects, readHostNativeObservation, readVisibleHostEffect } from './visible-host-effect-journal.mjs';
 import { readVerifiedRegistration, registrationBinding, ResultRegistration } from './result-registration.mjs';
 import { readAmendmentReference } from '../flows/delivery-lifecycle/amendment-reference.mjs';
 
@@ -278,8 +278,7 @@ export const verifiedInterruptedReviewFeedback = async ({ state, snapshot, autho
   if (!spawn || !state.metadata.lifecycleInvocationId) return null;
   const { lease, dispatch, review, planner } = draft;
   const { root, controlRoot } = authorityStore;
-  const journal = new CodexHostEffectJournal({ dataRoot: root, controlRoot, contract: spawn.contract });
-  const effect = await journal.read(spawn.effectId);
+  const effect = await readVisibleHostEffect({ controlRoot, dataRoot: root, effectId: spawn.effectId });
   if (effect?.state !== 'settled' || effect.outcome?.disposition !== 'result-observed') return null;
   const fail = condition => assert(condition, 'DEVELOPMENT_AMENDMENT_REVIEW_RESULT_UNVERIFIED',
     'Recovered review feedback must match the settled Host result, verified registration and unchanged candidate.');
@@ -306,7 +305,7 @@ export const verifiedInterruptedReviewFeedback = async ({ state, snapshot, autho
     && snapshot.digest === prechecked?.resultingSourceDigest && prechecked.changedFiles.length === 0
     && result.changedFiles?.length === 0 && review.metadata.sourcePolicy === 'read-only'
     && digestJson(result) === resultDigest && digestJson(verified.result.outputs['plan-review'].value) === digestJson(value)
-    && receipt?.provider === 'codex-host' && receipt.operation === 'result' && receipt.agentId === lease.agentId
+    && VISIBLE_HOST_PROVIDERS.includes(receipt?.provider) && receipt.operation === 'result' && receipt.agentId === lease.agentId
     && receipt.effectId === spawn.effectId && receipt.dispatchId === dispatch.dispatchId
     && receipt.resultDigest === resultDigest && receipt.observationRequestDigest === observationRequestDigest
     && value.basePlanDigest === revision.parentPlanDigest && value.deltaDigest === digestJson(delta)
@@ -372,8 +371,7 @@ export const createAmendmentReviewRecoveryPlan = async ({ state, project, snapsh
     if (draft.priorReview) {
       const { root, controlRoot } = authorityStore;
       const spawn = draft.lease.runtimeReceipt.hostSpawnReceipt;
-      const journal = new CodexHostEffectJournal({ dataRoot: root, controlRoot, contract: spawn.contract });
-      const effects = await journal.list({ include: item => item.binding?.projectId === state.projectId && item.binding?.runId === state.runId });
+      const effects = await listAllVisibleHostEffects({ dataRoot: root, controlRoot, include: item => item.binding?.projectId === state.projectId && item.binding?.runId === state.runId });
       assertDevelopmentRunRecoveryEffects(state, effects);
       const effect = effects.find(item => item.effectId === spawn.effectId);
       const fail = condition => assert(condition, 'DEVELOPMENT_AMENDMENT_DRAFT_RESULT_UNVERIFIED',
@@ -399,9 +397,8 @@ export const createAmendmentReviewRecoveryPlan = async ({ state, project, snapsh
       } else {
         fail(effect?.state === 'settled' && effect.outcome.disposition === 'result-observed'
           && !effect.outcome.rejectionDigest && !effect.outcome.terminalFailureDigest);
-        const { readCodexRolloutObservation } = await import('../../integrations/codex/agent-harness-codex/lib/codex-rollout-host-exchange.mjs');
-        const { result, receipt } = await readCodexRolloutObservation({ dataRoot: root, controlRoot, sessionId: effect.sessionId,
-          expectedCwd: before.root, observationRequestDigest: effect.outcome.observationRequestDigest, agentId: draft.lease.agentId });
+        const { result, receipt } = await readHostNativeObservation({ dataRoot: root, controlRoot, effect,
+          expectedCwd: before.root, agentId: draft.lease.agentId });
         const { validateBusinessResult } = await import('../platform/execution/result-contract.mjs');
         const native = validateBusinessResult(result, { conversationVisible: true, feature: draft.planner });
         const delta = native.outputs?.amendment?.value;

@@ -11,7 +11,7 @@ import { createLocalDevelopmentInvocation } from './local-development-invocation
 import { loadProjectHarnessConfig } from './project-initialization.mjs';
 import { createHarness } from './harness.mjs';
 import { ExtensionRegistry } from '../platform/extensions/registry.mjs';
-import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
+import { listAllVisibleHostEffects, readHostNativeObservation } from './visible-host-effect-journal.mjs';
 import { validateBusinessResult } from '../platform/execution/result-contract.mjs';
 import { prepareDevelopmentCoordinationReview,reviewDevelopmentCoordination,rebindDevelopmentCoordinationReview } from './development-coordination-review.mjs';
 import { expandApprovedImplementation } from '../flows/delivery-lifecycle/approved-implementation.mjs';
@@ -404,9 +404,7 @@ export const retireUnacceptedDevelopmentRun = async ({ manifestFile, runId, comm
   'DEVELOPMENT_RUN_RETIREMENT_FEATURE_MISMATCH', 'The active Feature is not the bound implementation task.');
   const patch = await currentPatchReceipt(manifest, state, harness.evidenceStore);
   assert(['H2', 'H3'].includes(patch.level), 'DEVELOPMENT_RUN_RETIREMENT_PATCH_INVALID', 'Retirement requires a current H2/H3 repair Receipt.');
-  const journal = new CodexHostEffectJournal({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
-    contract: lease.runtimeReceipt.hostSpawnReceipt.contract });
-  const effects = await journal.list();
+  const effects = await listAllVisibleHostEffects({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot });
   assertDevelopmentRunRecoveryEffects(state, effects);
   const effect = effects.find(item => item.effectId === lease.runtimeReceipt.hostSpawnReceipt.effectId);
   assert(effect?.state === 'settled' && effect.outcome?.disposition === 'result-observed'
@@ -414,11 +412,9 @@ export const retireUnacceptedDevelopmentRun = async ({ manifestFile, runId, comm
     && effect.canonicalAgentName === lease.agentId && effect.binding?.dispatchId === dispatch.dispatchId,
   'DEVELOPMENT_RUN_RETIREMENT_HOST_UNVERIFIED', 'The original Agent completion is not bound to this active Lease.');
   // The original Host receipt and JSONL must agree byte-for-byte. A later chat
-  // summary or a fresh list_agents result cannot substitute for that observation.
-  const { readCodexRolloutObservation } = await import('../../integrations/codex/agent-harness-codex/lib/codex-rollout-host-exchange.mjs');
-  const observed = await readCodexRolloutObservation({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
-    sessionId: effect.sessionId, expectedCwd: state.metadata.workspace.root,
-    observationRequestDigest: effect.outcome.observationRequestDigest, agentId: lease.agentId });
+  // summary or a fresh native observation cannot substitute for that observation.
+  const observed = await readHostNativeObservation({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
+    effect, expectedCwd: state.metadata.workspace.root, agentId: lease.agentId });
   assert(digestJson(observed.result) === effect.outcome.resultDigest,
   'DEVELOPMENT_RUN_RETIREMENT_RESULT_MISMATCH', 'The original completed Agent result differs from the settled Host Effect.');
   const sourceEvidence = await harness.evidenceStore.read(dispatch.sourceSnapshotRef);
@@ -546,8 +542,7 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
       'DEVELOPMENT_H4_SOURCE_CHANGED', 'H4 quality restart requires the exact authoritative project source.');
     const hostContract = state.leases.find(lease => lease.runtimeReceipt?.hostSpawnReceipt)?.runtimeReceipt.hostSpawnReceipt.contract;
     assert(hostContract, 'DEVELOPMENT_RUN_HOST_CONTRACT_REQUIRED', 'Recovery requires the bound Host contract.');
-    const effects = new CodexHostEffectJournal({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot, contract: hostContract });
-    assertDevelopmentRunRecoveryEffects(state, await effects.list());
+    assertDevelopmentRunRecoveryEffects(state, await listAllVisibleHostEffects({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot }));
     const evidenceRefs = [...new Set(state.submissions.flatMap(item => item.evidenceRefs ?? []))];
     assert(evidenceRefs.length > 0, 'DEVELOPMENT_H4_QUALITY_EVIDENCE_REQUIRED', 'The stopped quality Run has no submission evidence.');
     const finished = await harness.kernel.finishRun(projectId, runId,
@@ -566,8 +561,7 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
     if (state.dispatches.length > 0 || state.leases.length > 0) {
       const hostContract = state.leases.find(lease => lease.runtimeReceipt?.hostSpawnReceipt)?.runtimeReceipt.hostSpawnReceipt.contract;
       assert(hostContract, 'DEVELOPMENT_RUN_HOST_CONTRACT_REQUIRED', 'Recovery requires the bound Host contract.');
-      const effects = new CodexHostEffectJournal({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot, contract: hostContract });
-      assertDevelopmentRunRecoveryEffects(state, await effects.list());
+      assertDevelopmentRunRecoveryEffects(state, await listAllVisibleHostEffects({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot }));
     }
     const finished = await harness.kernel.finishRun(projectId, runId,
       { status: 'incomplete', reason: 'quality-review-limit-reached',
@@ -673,8 +667,7 @@ async function verifyRecoveryHostEffects(manifest, state, onProgress, options) {
   onProgress?.({ phase: 'host-effect-fence', status: 'checking', runId });
   const hostContract = state.leases.find(lease => lease.runtimeReceipt?.hostSpawnReceipt)?.runtimeReceipt.hostSpawnReceipt.contract;
   assert(hostContract, 'DEVELOPMENT_RUN_HOST_CONTRACT_REQUIRED', 'Recovery requires the bound Host contract.');
-  const effects = new CodexHostEffectJournal({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot, contract: hostContract });
-  assertDevelopmentRunRecoveryEffects(state, await effects.list({ include: effect =>
+  assertDevelopmentRunRecoveryEffects(state, await listAllVisibleHostEffects({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot, include: effect =>
     effect.binding?.projectId === projectId && effect.binding?.runId === runId }), options);
   onProgress?.({ phase: 'host-effect-fence', status: 'verified', runId });
 }

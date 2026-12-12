@@ -46,7 +46,7 @@ export const createTabletopCollectionProjectDescriptor = ({
   batches = [],
 } = {}) => {
   assert(workspaceRoot && isAbsolute(workspaceRoot), 'COLLECTION_WORKSPACE_REQUIRED', 'Collection descriptor requires an absolute workspaceRoot.');
-  if (runtimePluginId !== 'codex-conversation-runtime') assert(agentExecutionMode, 'HEADLESS_EXECUTION_MODE_EXPLICIT_REQUIRED', 'Selecting a non-default Runtime requires an explicit agentExecutionMode; headless execution is never inferred from a Runtime ID.');
+  if (!['codex-conversation-runtime', 'visible-conversation-runtime'].includes(runtimePluginId)) assert(agentExecutionMode, 'HEADLESS_EXECUTION_MODE_EXPLICIT_REQUIRED', 'Selecting a non-default Runtime requires an explicit agentExecutionMode; headless execution is never inferred from a Runtime ID.');
   const resolvedAgentExecutionMode = agentExecutionMode ?? 'conversation-visible';
   const gameIds = [...new Set(batches.flatMap(batch => batch.gameIds ?? []))];
   for (const gameId of gameIds) assert(/^[a-z0-9][a-z0-9-]*$/.test(gameId), 'COLLECTION_GAME_ID_INVALID', `Invalid Collection game ID: ${gameId}`);
@@ -57,9 +57,10 @@ export const createTabletopCollectionProjectDescriptor = ({
   const runtimePlugins = [...new Set(runtimePluginIds)];
   assert(runtimePlugins.includes(runtimePluginId), 'PROJECT_RUNTIME_ALLOWLIST_INVALID', 'runtimePluginIds must include the default Runtime.');
   const selectedRuntimeExtensions = [];
+  if (runtimePlugins.includes('visible-conversation-runtime')) selectedRuntimeExtensions.push(runtimeExtension === undefined ? { id: 'visible-runtime', version: '1.0.0' } : runtimeExtension);
   if (runtimePlugins.includes('codex-conversation-runtime')) selectedRuntimeExtensions.push(runtimeExtension === undefined ? { id: 'codex-runtime', version: '1.0.0' } : runtimeExtension);
   if (runtimePlugins.some(id => ['codex-cli-runtime', 'codex-isolated-runtime'].includes(id))) selectedRuntimeExtensions.push(headlessRuntimeExtension === undefined ? { id: 'codex-headless-runtime', version: '1.0.0' } : headlessRuntimeExtension);
-  if (!runtimePlugins.some(id => ['codex-conversation-runtime', 'codex-cli-runtime', 'codex-isolated-runtime'].includes(id)) && runtimeExtension) selectedRuntimeExtensions.push(runtimeExtension);
+  if (!runtimePlugins.some(id => ['visible-conversation-runtime', 'codex-conversation-runtime', 'codex-cli-runtime', 'codex-isolated-runtime'].includes(id)) && runtimeExtension) selectedRuntimeExtensions.push(runtimeExtension);
   const runtimeConfigs = Object.fromEntries(runtimePlugins.map(id => {
     const processBacked = ['codex-cli-runtime', 'codex-isolated-runtime'].includes(id);
     const config = { ...(processBacked ? { sandbox: 'workspace-write', ephemeral: true } : {}), ...(runtimeConfigOverrides[id] ?? {}) };

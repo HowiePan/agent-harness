@@ -1,4 +1,5 @@
 import { digestJson } from '../common/canonical.mjs';
+import { VISIBLE_HOST_PROVIDERS } from './visible-host-effect-journal.mjs';
 import { assert } from '../common/errors.mjs';
 
 /** Only the adapter's original, settled native result may enter normal result validation. */
@@ -29,7 +30,7 @@ export const assertRecoverableNativeImplementationResult = ({ transported, effec
     && effect.canonicalAgentName === lease.agentId && effect.binding?.dispatchId === dispatch.dispatchId
     && effect.binding.packetDigest === dispatch.packetDigest
     && effect.binding.promptDigest === lease.runtimeReceipt?.prompt?.promptDigest
-    && receipt?.provider === 'codex-host' && receipt.operation === 'result'
+    && VISIBLE_HOST_PROVIDERS.includes(receipt?.provider) && receipt.operation === 'result'
     && receipt.agentId === lease.agentId && receipt.dispatchId === dispatch.dispatchId
     && receipt.effectId === lease.runtimeReceipt?.hostSpawnReceipt?.effectId
     && receipt.resultDigest === effect.outcome.resultDigest && receipt.resultDigest === digestJson(result)

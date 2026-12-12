@@ -6,6 +6,7 @@ import { featureContractDigest } from '../common/interruption-contract.mjs';
 import {continuousPolicy} from '../common/continuous-execution.mjs';
 import { AMENDMENT_RETURN_DECISION } from '../flows/delivery-lifecycle/plan-approval.mjs';
 import { completedRevalidationScopeCorrection } from './amendment-completed-revalidation.mjs';
+import { VISIBLE_HOST_CONVERSATION_RUNTIMES, VISIBLE_HOST_FAILED_CODES } from './visible-host-effect-journal.mjs';
 
 const idle = state => !state.leases.some(row => row.status === 'active')
   && !state.dispatches.some(row => ['requested', 'assigned'].includes(row.status));
@@ -21,13 +22,13 @@ const failedNativeDiagnostic = (state, auxiliary, feature, blocked) => {
   const dispatch = state.dispatches.find(row => row.dispatchId === submission.dispatchId);
   const result = submission.result;
   if (probe?.state !== 'failed-budget' || result?.status !== 'failed' || result.failureClass !== 'runtime-provider'
-    || result.blocker?.kind !== 'runtime-provider' || result.blocker.code !== 'CODEX_COLLABORATION_AGENT_FAILED'
+    || result.blocker?.kind !== 'runtime-provider' || !VISIBLE_HOST_FAILED_CODES.includes(result.blocker.code)
     || Object.keys(result.outputs ?? {}).length || submission.changedFiles?.length !== 0
     || submission.inputSourceDigest !== state.sourceDigest || submission.outputSourceDigest !== state.sourceDigest
     || spec?.sourceFeatureId !== feature.id || spec.sourceSubmissionId !== blocked.submissionId
     || spec.sourceDigest !== state.sourceDigest || spec.contractDigest !== featureContractDigest(feature)
     || !submission.evidenceRefs?.length || submission.submissionDigest !== digestJson(withoutKeys(submission, ['submissionDigest']))
-    || dispatch?.runtimePluginId !== 'codex-conversation-runtime' || dispatch.status !== 'committed'
+    || !VISIBLE_HOST_CONVERSATION_RUNTIMES.includes(dispatch?.runtimePluginId) || dispatch.status !== 'committed'
     || dispatch.featureId !== probe.id || dispatch.sourceDigest !== state.sourceDigest
     || dispatch.submissionId !== submission.submissionId) return null;
   return submission;

@@ -1,0 +1,18 @@
+{
+  "agent-harness-antigravity-local": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/bootstrap-local-hook.mjs",
+        "timeout": 120
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/bootstrap-local-hook.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

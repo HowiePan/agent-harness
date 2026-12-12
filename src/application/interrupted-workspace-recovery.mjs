@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { assert } from '../common/errors.mjs';
 import { digestJson } from '../common/canonical.mjs';
 import { captureWorkspace, diffWorkspaceSnapshots } from '../common/workspace-snapshot.mjs';
-import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
+import { listAllVisibleHostEffects, readVisibleHostEffect } from './visible-host-effect-journal.mjs';
 
 const code = 'INTERRUPTED_SOURCE_RECOVERY_UNVERIFIED';
 const safe = path => typeof path === 'string' && path.length > 0 && !/[\\:*]/.test(path)
@@ -161,16 +161,14 @@ export const recoverInterruptedWorkspace = async ({ state, project, authoritySto
   if (unleased) {
     assert(hash(patchReceiptDigest) && !amendmentPreparation && !maintenanceFiles.length, code,
       'Unleased draft preservation requires a verified maintenance patch and the original source scope.');
-    const contract = state.leases.find(item => item.runtimeReceipt?.hostSpawnReceipt)?.runtimeReceipt.hostSpawnReceipt.contract;
-    const journal = new CodexHostEffectJournal({ controlRoot, dataRoot, contract });
-    const effects = await journal.list({ include: item => item.binding?.projectId === state.projectId
+    const effects = await listAllVisibleHostEffects({ controlRoot, dataRoot, include: item => item.binding?.projectId === state.projectId
       && item.binding.runId === state.runId && item.binding.dispatchId === dispatch.dispatchId });
     assert(effects.length === 1, code, 'Source drift has no unique unleased Host binding.');
     [effect] = effects;
   } else {
     assert(spawn?.effectId && spawn.contract, code, 'Source drift has no native Host binding.');
     effect = readHostEffect ? await readHostEffect(spawn.effectId, spawn.contract)
-      : await new CodexHostEffectJournal({ controlRoot, dataRoot, contract: spawn.contract }).read(spawn.effectId, { required: true });
+      : await readVisibleHostEffect({ controlRoot, dataRoot, effectId: spawn.effectId, required: true });
   }
   const record = await evidenceStore.read(dispatch.sourceSnapshotRef);
   assertSnapshotEvidence(record, state, dispatch);
@@ -251,7 +249,7 @@ export const readInterruptedWorkspaceDraft = async ({ state, evidenceStore, cont
   const effectId = unleased ? body.hostEffectId : spawn.effectId;
   const contract = unleased ? state.leases.find(item => item.runtimeReceipt?.hostSpawnReceipt)?.runtimeReceipt.hostSpawnReceipt.contract : spawn.contract;
   const effect = readHostEffect ? await readHostEffect(effectId, contract)
-    : await new CodexHostEffectJournal({ controlRoot, dataRoot, contract }).read(effectId, { required: true });
+    : await readVisibleHostEffect({ controlRoot, dataRoot, effectId, required: true });
   assert(effect.effectDigest === body.hostEffectDigest, code, 'Draft containment proof changed.');
   const baselineRecord = await evidenceStore.read(body.sourceSnapshotRef);
   assertSnapshotEvidence(baselineRecord, state, dispatch);

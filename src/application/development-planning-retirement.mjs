@@ -6,7 +6,7 @@ import { createLocalDevelopmentInvocation } from './local-development-invocation
 import { loadProjectHarnessConfig } from './project-initialization.mjs';
 import { createHarness } from './harness.mjs';
 import { ExtensionRegistry } from '../platform/extensions/registry.mjs';
-import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
+import { listAllVisibleHostEffects, readHostNativeObservation } from './visible-host-effect-journal.mjs';
 import { currentPatchReceipt, assertDevelopmentRunRecoveryEffects, assertDispatchSourceSnapshotEvidence } from './development-run-recovery.mjs';
 import { validateBusinessResult } from '../platform/execution/result-contract.mjs';
 import { resolvedPlanAmendment } from '../flows/delivery-lifecycle/plan-amendment.mjs';
@@ -95,16 +95,13 @@ export const retirePlanningOutput = async ({ manifestFile, runId, commandId, cwd
   const lease = leases[0], dispatch = dispatches[0], feature = state.features.find(item => item.id === dispatch.featureId);
   const patch = await currentPatchReceipt(manifest, state, harness.evidenceStore);
   assert(['H2', 'H3'].includes(patch.level), 'DEVELOPMENT_PLANNING_RETIREMENT_PATCH', 'A verified H2/H3 patch must cover this Run.');
-  const effects = await new CodexHostEffectJournal({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
-    contract: lease.runtimeReceipt.hostSpawnReceipt.contract }).list();
+  const effects = await listAllVisibleHostEffects({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot });
   assertDevelopmentRunRecoveryEffects(state, effects);
   const effect = effects.find(item => item.effectId === lease.runtimeReceipt.hostSpawnReceipt.effectId);
   assert(effect.state === 'settled' && effect.outcome.disposition === 'result-observed',
     'DEVELOPMENT_PLANNING_RETIREMENT_HOST', 'Require the original settled native result.');
-  const { readCodexRolloutObservation } = await import('../../integrations/codex/agent-harness-codex/lib/codex-rollout-host-exchange.mjs');
-  const observed = await readCodexRolloutObservation({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
-    sessionId: effect.sessionId, expectedCwd: state.metadata.workspace.root,
-    observationRequestDigest: effect.outcome.observationRequestDigest, agentId: lease.agentId });
+  const observed = await readHostNativeObservation({ controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
+    effect, expectedCwd: state.metadata.workspace.root, agentId: lease.agentId });
   assert(digestJson(observed.result) === effect.outcome.resultDigest,
     'DEVELOPMENT_PLANNING_RETIREMENT_HOST', 'Native result must match its original Host observation.');
   const before = assertDispatchSourceSnapshotEvidence({ evidence: await harness.evidenceStore.read(dispatch.sourceSnapshotRef), state, dispatch });

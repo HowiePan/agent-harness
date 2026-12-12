@@ -5,6 +5,7 @@ import { capacityBlockedAmendmentDraft, interruptedAmendmentPlanningDraft, inter
   interruptedLeasedAmendmentDraft } from './development-amendment-review-recovery.mjs';
 import { diffWorkspaceSnapshots } from '../common/workspace-snapshot.mjs';
 import { assessPlanArchiveSourceCompatibility, planArchivePath } from './plan-archive.mjs';
+import { VISIBLE_HOST_PROVIDERS } from './visible-host-effect-journal.mjs';
 
 const within = (root, path) => path === root || path.startsWith(`${root}/`);
 
@@ -20,7 +21,7 @@ const verifyNativeDiagnosticFailure = (draft, dispatch, value) => {
     && receipt.packetDigest === dispatch.packetDigest && receipt.promptDigest === lease.runtimeReceipt?.prompt?.promptDigest
     && receipt.resultContractDigest === dispatch.execution?.result?.contractDigest
     && receipt.code === value.result.blocker.code && receipt.resultDigest === digestJson(value.result)
-    && observed?.provider === 'codex-host' && observed.operation === 'result'
+    && VISIBLE_HOST_PROVIDERS.includes(observed?.provider) && observed.operation === 'result'
     && observed.agentId === receipt.agentId && observed.dispatchId === receipt.dispatchId
     && observed.terminalFailureDigest === receipt.receiptDigest && observed.resultDigest === receipt.resultDigest
     && observed.observationRequestDigest === receipt.observationRequestDigest);

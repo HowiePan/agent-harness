@@ -41,11 +41,11 @@ export const inspectDevelopmentAmendment = async ({ manifestFile, selector, work
   assert(project.extensions.some(item => item.id === boundExtension.id && item.digest === boundExtension.digest),
     'PLAN_AMENDMENT_WORKFLOW_REQUIRED', 'The bound Extension identity must match the Project.');
   const selectedWorkflow = resolveAmendmentWorkflow({ project, boundExtension, workflowId, profileId: config.request.binding.profileId });
-  const bindingsDir = resolve(manifest.dataRoot, 'development', 'local-codex', '.plugin-data');
   let localRouteVerified = null;
-  try { await readFile(resolve(bindingsDir, 'bindings.json')); localRouteVerified = false; }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
-  if (localRouteVerified === false) {
+  for (const channelDir of ['local-codex', 'local-antigravity']) {
+    const bindingsDir = resolve(manifest.dataRoot, 'development', channelDir, '.plugin-data');
+    try { await readFile(resolve(bindingsDir, 'bindings.json')); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
     const { resolveLocalSourceProjectBindingsDir } = await import('../../../../integrations/codex/agent-harness-codex/hooks/local-source-route.mjs');
     const selected = await resolveLocalSourceProjectBindingsDir({ cwd: manifest.projectRoot,
       projectAlias: config.request.binding.alias, defaultBindingsDir: bindingsDir });

@@ -131,6 +131,17 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
       ...(developmentMode ? { waitTimeoutMs: 30000, observeAfterLocalWait: true } : {}),
       memoryRoot: intent.harness.memoryRoot ?? null,
     });
+    const installedRuntimeIds = new Set(
+      extensions.flatMap(extension => (extension.plugins ?? [])
+        .filter(plugin => plugin.manifest?.kind === 'agent-runtime')
+        .map(plugin => plugin.manifest.id)),
+    );
+    const agentAdapters = Object.fromEntries(
+      ['codex-conversation-runtime', 'visible-conversation-runtime']
+        .filter(id => installedRuntimeIds.has(id))
+        .map(id => [id, host.adapter]),
+    );
+    if (!Object.keys(agentAdapters).length) agentAdapters['codex-conversation-runtime'] = host.adapter;
     const harness = await createHarness({
       controlRoot: intent.harness.controlRoot,
       dataRoot: intent.harness.dataRoot,
@@ -138,7 +149,7 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
       releaseIdentity,
       extensions,
       strictProjectIdentity: !developmentMode,
-      agentAdapters: { 'codex-conversation-runtime': host.adapter },
+      agentAdapters,
       lifecycleCommandBoundary,
     });
     const descriptor = await harness.projectRegistry.get(intent.project.projectId);

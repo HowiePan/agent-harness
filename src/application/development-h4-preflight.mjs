@@ -10,7 +10,7 @@ import { loadExtensionPack } from '../platform/extensions/contract.mjs';
 import { expandApprovedImplementation } from '../flows/delivery-lifecycle/approved-implementation.mjs';
 import { createHarness } from './harness.mjs';
 import { loadProjectHarnessConfig } from './project-initialization.mjs';
-import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
+import { listAllVisibleHostEffects } from './visible-host-effect-journal.mjs';
 import { assertDevelopmentRunRecoveryEffects, assertH4QualityRestartable } from './development-run-recovery.mjs';
 import { inspectPlanAmendment } from './plan-amendment-inspection.mjs';
 import { prepareVerificationOutputSourceRecovery } from './verification-output-source-recovery.mjs';
@@ -44,8 +44,7 @@ export const previewDevelopmentH4Migration = async ({ plan, manifest, runId, for
   if (prior.dispatches.length || prior.leases.length) {
     const contract = prior.leases.find(lease => lease.runtimeReceipt?.hostSpawnReceipt)?.runtimeReceipt.hostSpawnReceipt.contract;
     assert(contract, 'DEVELOPMENT_RUN_HOST_CONTRACT_REQUIRED', 'H4 migration requires the original Host contract.');
-    const effects = new CodexHostEffectJournal({ controlRoot, dataRoot: manifest.dataRoot, contract });
-    assertDevelopmentRunRecoveryEffects(prior, await effects.list());
+    assertDevelopmentRunRecoveryEffects(prior, await listAllVisibleHostEffects({ controlRoot, dataRoot: manifest.dataRoot }));
   }
   const loaded = await loadProjectHarnessConfig(manifest.configPath, { projectRoot: manifest.projectRoot });
   const extensions = await Promise.all(loaded.request.extensions.map(item => loadExtensionPack(item.module,

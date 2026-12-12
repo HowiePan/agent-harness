@@ -109,6 +109,10 @@ export const writeDevelopmentSourceManifest = async ({ bindingId, sourceRoot: so
         coordinatorEntrypoint: resolve(source.sourceRoot, 'integrations', 'codex', 'agent-harness-codex', 'scripts', 'visible-lifecycle-coordinator.mjs'),
         hostBridgeModule: resolve(source.sourceRoot, 'integrations', 'codex', 'agent-harness-codex', 'lib', 'hook-host-exchange.mjs'),
       },
+      antigravity: {
+        coordinatorEntrypoint: resolve(source.sourceRoot, 'integrations', 'antigravity', 'scripts', 'antigravity-lifecycle-coordinator.mjs'),
+        hostExchangeModule: resolve(source.sourceRoot, 'integrations', 'antigravity', 'lib', 'antigravity-transcript-host-exchange.mjs'),
+      },
     },
     files: source.files,
     createdAt: now(),

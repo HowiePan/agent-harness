@@ -4,7 +4,7 @@ import { assert } from '../common/errors.mjs';
 import { diffWorkspaceSnapshots } from '../common/workspace-snapshot.mjs';
 import { resolve } from 'node:path';
 import { planApprovalSnapshot, reviewedPlanProposal } from '../flows/delivery-lifecycle/plan-approval.mjs';
-import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
+import { readVisibleHostEffect } from './visible-host-effect-journal.mjs';
 import { readInterruptedWorkspaceDraft } from './interrupted-workspace-recovery.mjs';
 import { readVerifiedRegistrationHold } from '../kernel/verified-registration-hold.mjs';
 import { completionCarryoverDigest, implementationGraphDigest } from '../kernel/completion-carryover.mjs';
@@ -269,7 +269,7 @@ export const assessRecoveredImplementationContinuation = async ({ planRun, planA
     if (!lease || !feature || !spawn?.effectId || !spawn.contract) continue;
     const effect = readHostEffect
       ? await readHostEffect(spawn.effectId, spawn.contract)
-      : await new CodexHostEffectJournal({ controlRoot, dataRoot, contract: spawn.contract }).read(spawn.effectId, { required: true });
+      : await readVisibleHostEffect({ controlRoot, dataRoot, effectId: spawn.effectId, required: true });
     if (effect.state !== 'contained' || effect.outcome?.reason !== 'development-run-recovery'
       || !['absent-after-interrupt', 'interrupted', 'already-terminal'].includes(effect.outcome.disposition)
       || effect.canonicalAgentName !== lease.agentId || effect.binding?.projectId !== run.projectId

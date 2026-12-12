@@ -16,7 +16,12 @@ import { createDevelopmentPatchPlan, verifyDevelopmentPatchPlan } from './develo
 import { createLocalDevelopmentInvocation } from './local-development-invocation.mjs';
 import { loadProjectHarnessConfig } from './project-initialization.mjs';
 import { createHarness } from './harness.mjs';
-import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
+import {
+  VISIBLE_HOST_EXCHANGE_CLOSED_CODES,
+  VISIBLE_HOST_RESPONSE_TIMEOUT_CODES,
+  VISIBLE_HOST_USER_COMMAND_PROVIDERS,
+  readVisibleHostEffect,
+} from './visible-host-effect-journal.mjs';
 import { ResultRegistration, readVerifiedRegistration, registrationBinding } from './result-registration.mjs';
 
 const require = (condition, message) => assert(condition, 'DEVELOPMENT_REGISTRATION_HOLD_UNVERIFIED', message);
@@ -64,28 +69,28 @@ export async function holdDevelopmentRegistration({ manifestFile, runId, dispatc
     && feature?.metadata?.stage === 'implementation' && feature.state === 'running'
     && !state.submissions.some(item => item.dispatchId === dispatchId), 'The original unsubmitted Lease and Dispatch must be uniquely active.');
 
-  const provider = 'codex-native-user-command', reference = state.metadata.lifecycleUserReference;
+  const provider = state.metadata.lifecycleUserProvider ?? 'codex-native-user-command', reference = state.metadata.lifecycleUserReference;
   const commandKey = digestJson({ provider, reference });
   const ledger = await readJson(assertNoLinkPath(dataRoot, resolve(dataRoot, 'lifecycle-commands', `${commandKey}.json`)));
-  require(reference && ledger.reference === reference && ledger.provider === provider
+  require(reference && ledger.reference === reference && VISIBLE_HOST_USER_COMMAND_PROVIDERS.includes(ledger.provider)
     && ledger.commandId === state.metadata.lifecycleUserCommandId && ledger.activeRunId === runId
     && ledger.status === 'interrupted' && ledger.recordDigest === digestJson(withoutKeys(ledger, ['recordDigest'])),
   'The exact original lifecycle command must have exited before its transport can be held.');
   const spawn = lease.runtimeReceipt?.hostSpawnReceipt;
-  const journal = new CodexHostEffectJournal({ controlRoot, dataRoot, contract: spawn?.contract });
+  assert(spawn?.contract, 'VISIBLE_HOST_CONTRACT_REQUIRED', 'Registration hold requires the bound Host contract.');
   let nativeHandoff = null;
   if (readNativeHandoff) {
     const stopped = state.decisions.findLast(item => item.kind === 'execution-action-recovery'
       && item.recovery.operation === 'host.wait' && item.recovery.action === 'stop'
-      && item.recovery.code === 'CODEX_ROLLOUT_EXCHANGE_CLOSED' && item.recovery.sourceDigest === state.sourceDigest
+      && VISIBLE_HOST_EXCHANGE_CLOSED_CODES.includes(item.recovery.code) && item.recovery.sourceDigest === state.sourceDigest
       && digestJson(item.recovery.effects) === digestJson({ dispatches: [dispatchId], leases: [lease.leaseId] }));
     require(stopped && state.decisions.some(item => item.kind === 'execution-action-recovery'
-      && item.recovery.problemId === stopped.recovery.problemId && item.recovery.code === 'CODEX_ROLLOUT_RESPONSE_TIMEOUT'),
+      && item.recovery.problemId === stopped.recovery.problemId && VISIBLE_HOST_RESPONSE_TIMEOUT_CODES.includes(item.recovery.code)),
     'An interrupted Host wait and its exact transport must be recorded in Authority.');
     await evidenceStore.read(stopped.evidenceRef);
     nativeHandoff = { ...await readNativeHandoff({ lease, dispatch, manifest, spawn }), timeoutEvidenceRef: stopped.evidenceRef };
   }
-  const effect = await journal.read(spawn.effectId, { required: true });
+  const effect = await readVisibleHostEffect({ controlRoot, dataRoot, effectId: spawn.effectId, required: true });
   require(effect.state === 'settled' && effect.outcome?.disposition === 'result-observed'
     && !effect.outcome.rejectionDigest && !effect.outcome.terminalFailureDigest
     && effect.canonicalAgentName === lease.agentId && effect.nativeTaskName === spawn.nativeTaskName

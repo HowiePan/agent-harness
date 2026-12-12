@@ -4,6 +4,7 @@ import { createCodexVisibleHostAdapter } from '../../runtime/codex-runtime.mjs';
 import { digestJson, sha256 } from '../../../../src/common/canonical.mjs';
 import { assertJsonSchema } from '../../../../src/common/json-schema.mjs';
 import { CodexHostEffectJournal } from './codex-host-effect-journal.mjs';
+import { listAllVisibleHostEffects } from '../../../../src/application/visible-host-effect-journal.mjs';
 
 // The CLI provider schema is a separate, narrower wire dialect. Native visible
 // Agents return the portable visible result, including typed workflow outputs.
@@ -275,6 +276,13 @@ export const createCodexCollaborationHostAdapter = ({ exchange, controlRoot, dat
         }
       } catch (error) {
         issues.push({ effectId: effect.effectId, code: error.code ?? 'CODEX_HOST_EFFECT_RECONCILIATION_FAILED', message: error.message });
+      }
+    }
+    for (const effect of await listAllVisibleHostEffects({ controlRoot, dataRoot, include: item => !['settled', 'contained'].includes(item.state) && item.contract?.id !== CODEX_COLLABORATION_NATIVE_CONTRACT.id })) {
+      if (active.has(effect.effectId)) {
+        issues.push({ effectId: effect.effectId, code: 'FOREIGN_HOST_LEASE_ACTIVE', message: `Active Lease belongs to another host contract (${effect.contract?.id ?? 'unknown'}); finish or contain it in that host first.` });
+      } else {
+        issues.push({ effectId: effect.effectId, code: 'FOREIGN_HOST_EFFECT_UNRESOLVED', message: `Unresolved Host Effect from another host contract (${effect.contract?.id ?? 'unknown'}) must be contained in that host first.` });
       }
     }
     return {

@@ -27,7 +27,11 @@ export const refreshLocalSourceRoute = async ({ bindingsDir, controlRoot, initia
       && samePath(matches[0].bindingsDir, bindingsDir),
     'LOCAL_SOURCE_ROUTE_IDENTITY_MISMATCH', 'A refresh cannot add, redirect or reidentify a route.');
     const selected = matches[0];
-    const { configureLocalSourceRoutes } = await import('../../../integrations/codex/agent-harness-codex/hooks/local-source-route.mjs');
+    const { configureLocalSourceRoutes } = await import(
+      bindingsDir.includes('local-antigravity')
+        ? '../../../integrations/antigravity/hooks/local-source-route.mjs'
+        : '../../../integrations/codex/agent-harness-codex/hooks/local-source-route.mjs'
+    );
     const verified = await configureLocalSourceRoutes({ defaultBindingsDir: bindingsDir, routes: [selected] });
     const next = verified.entries[0];
     assert(next.configSha256 === receipt.configDigest, 'LOCAL_SOURCE_ROUTE_REFRESH_CONFIG_CHANGED',
