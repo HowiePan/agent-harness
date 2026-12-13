@@ -16,7 +16,7 @@ import { assertVisibleHostReceiptOwner } from '../src/platform/plugins/runtime/v
 import { writeDevelopmentSourceManifest } from '../src/application/development-source.mjs';
 import { VisibleHostEffectJournal, listAllVisibleHostEffects } from '../src/application/visible-host-effect-journal.mjs';
 import { CodexHostEffectJournal } from '../src/application/codex-host-effect-journal.mjs';
-import { createAntigravityTranscriptHostExchange, recordAntigravitySession } from '../integrations/antigravity/lib/antigravity-transcript-host-exchange.mjs';
+import { createAntigravityTranscriptHostExchange, extractTranscriptTimeline, parseAntigravitySystemMessage, recordAntigravitySession } from '../integrations/antigravity/lib/antigravity-transcript-host-exchange.mjs';
 import { createAntigravityUserCommandHost } from '../integrations/antigravity/lib/antigravity-user-command.mjs';
 import { createAntigravitySubagentHostAdapter } from '../integrations/antigravity/lib/antigravity-subagent-host-adapter.mjs';
 import { handleAntigravityLocalSourceHook } from '../integrations/antigravity/hooks/local-source-hook.mjs';
@@ -276,6 +276,9 @@ test('Antigravity transcript host exchange and subagent adapter handle truncated
 
     const spawned = await adapter.spawn(binding);
     await pumpTranscript;
+    const spawnRequest = emitted.find(item => item.tool === 'invoke_subagent');
+    assert.ok(spawnRequest?.arguments?.Prompt?.includes(`Recipient: "${conversationId}"`));
+    assert.ok(spawnRequest?.arguments?.Prompt?.includes('JSON.parse'));
     assert.equal(spawned.agentId, subagentConvId);
     assert.equal(spawned.visibility.surface, 'antigravity-subagent');
     assert.ok(spawned.receipt?.effectId);
@@ -893,5 +896,154 @@ test('Antigravity Stop hook ignores internal wait_subagent pending requests', as
   } finally {
     await rm(projectRoot, { recursive: true, force: true });
     await rm(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity SYSTEM_MESSAGE parser skips prose prefix mentioning <SYSTEM_MESSAGE>', () => {
+  const payload = { status: 'completed', summary: 'Plan ready' };
+  const prefixed = [
+    'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+    '',
+    '<SYSTEM_MESSAGE>',
+    `[Message] timestamp=2026-12-13T01:58:30Z sender=3efd89ab-81b4-45ae-bf2d-52ab12436c20 priority=MESSAGE_PRIORITY_HIGH content=${JSON.stringify(payload)}`,
+    '</SYSTEM_MESSAGE>',
+  ].join('\n');
+
+  const parsed = parseAntigravitySystemMessage(prefixed);
+  assert.deepEqual(parsed, {
+    timestamp: '2026-12-13T01:58:30Z',
+    sender: '3efd89ab-81b4-45ae-bf2d-52ab12436c20',
+    priority: 'MESSAGE_PRIORITY_HIGH',
+    content: JSON.stringify(payload),
+  });
+
+  const timeline = extractTranscriptTimeline([
+    { step_index: 1984, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-13T01:58:31Z', content: prefixed },
+  ]);
+  assert.equal(timeline.systemMessages.length, 1);
+  assert.equal(timeline.systemMessages[0].sender, '3efd89ab-81b4-45ae-bf2d-52ab12436c20');
+  assert.deepEqual(JSON.parse(timeline.systemMessages[0].content), payload);
+
+  assert.equal(parseAntigravitySystemMessage('[Message] timestamp=t1 sender=a1 priority=P0 content={"ok":true}')?.sender, 'a1');
+});
+
+test('Antigravity SYSTEM_MESSAGE parser unwraps sender=system idle response wrapper', () => {
+  const agentId = '4d2cab30-e46a-4687-baa8-d1a685ed067e';
+  const payload = JSON.stringify({ status: 'completed', summary: 'Finished', changedFiles: [] });
+  const idleMsg = [
+    'The following is a <SYSTEM_MESSAGE> not actually sent by the user.',
+    '',
+    '<SYSTEM_MESSAGE>',
+    `[Message] timestamp=2026-12-13T04:07:40Z sender=system priority=MESSAGE_PRIORITY_HIGH content=Subagent ${agentId} has gone idle. This was the subagent's most recent response: ${payload}`,
+    '</SYSTEM_MESSAGE>',
+  ].join('\n');
+
+  assert.deepEqual(parseAntigravitySystemMessage(idleMsg), {
+    timestamp: '2026-12-13T04:07:40Z',
+    sender: agentId,
+    priority: 'MESSAGE_PRIORITY_HIGH',
+    content: payload,
+  });
+
+  const otherSystemMsg = '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-13T04:17:41Z sender=system priority=MESSAGE_PRIORITY_HIGH content=Task finished\n</SYSTEM_MESSAGE>';
+  assert.deepEqual(parseAntigravitySystemMessage(otherSystemMsg), {
+    timestamp: '2026-12-13T04:17:41Z',
+    sender: 'system',
+    priority: 'MESSAGE_PRIORITY_HIGH',
+    content: 'Task finished',
+  });
+});
+
+test('Antigravity host adapter emits Harness-compliant result-rejected-receipt v1.0 for malformed JSON output', async () => {
+  const workRoot = await makeTempRoot('agy-rej-work');
+  const harnessDataRoot = await makeTempRoot('agy-rej-data');
+  try {
+    const subagentConvId = 'sub-agent-bad-json';
+    const resultContractDigest = 'd'.repeat(64);
+    const binding = {
+      projectId: 'demo',
+      runId: 'run-1',
+      dispatchId: 'dispatch-rej-1',
+      packetDigest: 'b'.repeat(64),
+      promptDigest: 'c'.repeat(64),
+      prompt: 'return valid JSON',
+    };
+    const fakeExchange = async request => {
+      if (request.tool === 'invoke_subagent') {
+        return { conversationId: subagentConvId, logAbsoluteUri: 'file:///tmp/bad.jsonl', workspaceUris: [] };
+      }
+      if (request.tool === 'manage_subagents' && request.arguments?.Action === 'list') {
+        return { agents: [{ conversationId: subagentConvId, state: 'idle', role: request.binding?.effectId ?? 'ah', type: 'self' }] };
+      }
+      if (request.tool === 'wait_subagent') {
+        return { timed_out: false, message: '{"status":"completed","summary":"truncated"' };
+      }
+      throw new Error(`Unexpected tool ${request.tool}`);
+    };
+
+    const { adapter } = createAntigravitySubagentHostAdapter({
+      exchange: fakeExchange,
+      controlRoot: repoRoot,
+      dataRoot: harnessDataRoot,
+      sessionId: 'agy-rej-session',
+      waitTimeoutMs: 5000,
+    });
+
+    const spawned = await adapter.spawn(binding);
+    await adapter.confirm({
+      agentId: spawned.agentId,
+      dispatch: { dispatchId: binding.dispatchId, packetDigest: binding.packetDigest },
+      prompt: { promptDigest: binding.promptDigest },
+      runtimeReceipt: { hostSpawnReceipt: spawned.receipt },
+      lease: { leaseId: 'lease-rej-1' },
+    });
+    const waited = await adapter.wait({
+      agentId: spawned.agentId,
+      dispatch: { dispatchId: binding.dispatchId, packetDigest: binding.packetDigest, execution: { result: { contractDigest: resultContractDigest } } },
+      prompt: { promptDigest: binding.promptDigest },
+      runtimeReceipt: { hostSpawnReceipt: spawned.receipt, prompt: { packetDigest: binding.packetDigest, promptDigest: binding.promptDigest }, resultContractDigest },
+    });
+    assert.equal(waited.status, 'completed');
+
+    const res = await adapter.result({
+      agentId: spawned.agentId,
+      dispatch: { dispatchId: binding.dispatchId, packetDigest: binding.packetDigest, execution: { result: { contractDigest: resultContractDigest } } },
+      prompt: { promptDigest: binding.promptDigest },
+      runtimeReceipt: {
+        dispatchId: binding.dispatchId,
+        packetDigest: binding.packetDigest,
+        resultContractDigest,
+        prompt: { packetDigest: binding.packetDigest, promptDigest: binding.promptDigest },
+        hostSpawnReceipt: spawned.receipt,
+      },
+    });
+
+    assert.equal(res.result.status, 'failed');
+    assert.equal(res.result.failureClass, 'runtime-contract');
+    assert.equal(res.result.blocker?.code, 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID');
+
+    const rejection = res.runtimeEvidence?.resultRejection;
+    assert.ok(rejection);
+    const { receiptDigest, ...rejectionBody } = rejection;
+    assert.equal(rejection.kind, 'result-rejected-receipt');
+    assert.equal(rejection.version, '1.0');
+    assert.equal(receiptDigest, digestJson(rejectionBody));
+    assert.equal(rejection.agentId, spawned.agentId);
+    assert.equal(rejection.dispatchId, binding.dispatchId);
+    assert.equal(rejection.packetDigest, binding.packetDigest);
+    assert.equal(rejection.promptDigest, binding.promptDigest);
+    assert.equal(rejection.resultContractDigest, resultContractDigest);
+    assert.equal(rejection.code, 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID');
+    assert.equal(res.receipt.rejectionDigest, receiptDigest);
+    assert.equal(res.runtimeEvidence.hostResultReceipt.rejectionDigest, receiptDigest);
+
+    const effects = await listAllVisibleHostEffects({ controlRoot: repoRoot, dataRoot: harnessDataRoot });
+    assert.equal(effects.length, 1);
+    assert.equal(effects[0].state, 'settled');
+    assert.equal(effects[0].outcome.disposition, 'result-rejected');
+    assert.equal(effects[0].outcome.rejectionDigest, receiptDigest);
+  } finally {
+    await rm(workRoot, { recursive: true, force: true });
+    await rm(harnessDataRoot, { recursive: true, force: true });
   }
 });

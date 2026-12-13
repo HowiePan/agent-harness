@@ -5,6 +5,7 @@ import { approvalSatisfied } from '../../../flow-kit/primitives.mjs';
 import { createQualityFollowUpFeatures, createQualityGateDiagnosticReview, hasCurrentCleanQualityReview, qualityReviewNoProgress, validateQualityReviewPolicies } from '../../../flow-kit/profiles/quality-loop.mjs';
 import { normalizeQualityReviewLimit, qualityReviewBudgetExhausted } from '../../../flow-kit/profiles/quality-budget.mjs';
 import { planApprovalSatisfied, reviewedPlanProposal } from '../plan-approval.mjs';
+import { resolvePlanOutput } from '../plan-reference.mjs';
 import { resolvedPlanAmendment, validateAmendmentGraph } from '../plan-amendment.mjs';
 import { createPlanReviewFollowUps, DEFAULT_PLAN_REVIEW_LIMIT } from '../plan-review-loop.mjs';
 import { uniqueProposalIds } from '../proposal-id.mjs';
@@ -124,9 +125,18 @@ export const createDeliveryLifecycleProfile = (id = 'delivery-lifecycle') => Obj
     }
     if (feature.metadata?.stage === 'version-planning' && result.status === 'completed') {
       const isAmendment = state.metadata?.commandIntent?.action === 'amend';
-      const proposals = isAmendment
-        ? resolvedPlanAmendment(state.metadata.planRevision, result.outputs?.amendment?.value, { workspaceRoot: state.metadata.workspace?.root }).proposedFeatures
-        : result.outputs?.plan?.value?.proposedFeatures ?? [];
+      let proposals = [];
+      if (isAmendment) {
+        proposals = resolvedPlanAmendment(state.metadata.planRevision, result.outputs?.amendment?.value, { workspaceRoot: state.metadata.workspace?.root }).proposedFeatures;
+      } else {
+        let planValue;
+        try {
+          planValue = resolvePlanOutput(result.outputs?.plan?.value, { state, feature, workspaceRoot: state.metadata?.workspace?.root });
+        } catch (error) {
+          return { ok: false, reason: `${error.code ?? 'PLAN_REFERENCE_INVALID'}: ${error.message}` };
+        }
+        proposals = planValue?.proposedFeatures ?? [];
+      }
       if (proposals.some(item => (item.projectId === state.projectId) !== (item.disposition === 'project-owned'))) {
         return { ok: false, reason: 'planning-proposal-project-disposition-mismatch' };
       }

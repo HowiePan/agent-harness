@@ -87,6 +87,14 @@ export const assessDiagnosis = async ({ value, parent, snapshot, workspaceRoot, 
           deliveryPrerequisites.push({ ...item, completionCredit: false });
         } else if (result.discovery.status !== 'found') {
           boundaries.push({classification:'input-discovery',actionId:action.id,status:result.discovery.status});
+          if (result.discovery.status === 'unavailable' && value.conclusion === 'in-scope'
+            && item?.classification === 'delivery-prerequisite') {
+            issues.push({
+              code: 'PLANNING_PREREQUISITE_CONTRACT_INCOMPLETE',
+              actionId: action.id,
+              instruction: 'When conclusion is in-scope and deliveryPrerequisites records an unavailable future delivery input, include a separate feasible planning alternative (state: "remaining") in contractReview.alternatives alongside the unavailable input-discovery alternative, link an external-prerequisite unknown with unitsIncluded: false, bind the evidence path in diagnosis.evidence, and fill contractReview.escalation.',
+            });
+          }
         }
       }
     }

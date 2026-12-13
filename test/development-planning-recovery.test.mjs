@@ -78,3 +78,40 @@ test('planning recovery rejects source tampering, path widening, a changed comma
     assert.throws(() => assertPlanningReplacementScope(input));
   }
 });
+
+test('planning recovery retires a planning run interrupted during read-only execution-diagnostic without losing scope guarantees', () => {
+  const input = fixture();
+  input.retired.metadata.commandIntent.action = 'plan';
+  input.retired.metadata.commandIntent.preset = 'default';
+  delete input.retired.metadata.commandIntent.requestedPreset;
+  delete input.retired.metadata.commandIntent.argumentPrefix;
+  delete input.retired.metadata.commandIntent.selector;
+  delete input.retired.metadata.commandIntent.changeRequest;
+  input.plan.intent = structuredClone(input.retired.metadata.commandIntent);
+  input.retired.features = [
+    { ...input.plan.run.features[0], state: 'blocked' },
+    { ...input.plan.run.features[1], state: 'pending' },
+    {
+      id: 'diagnostic/1',
+      logicalRoot: 'diagnostic:1',
+      allowedPaths: [],
+      forbiddenPaths: [],
+      dependsOn: [],
+      metadata: { stage: 'execution-diagnostic' },
+      state: 'running',
+    },
+  ];
+  input.after = structuredClone(input.before);
+  input.plan.run.sourceDigest = input.after.digest;
+
+  const assessed = assertPlanningReplacementScope(input);
+  assert.deepEqual(assessed.changedPaths, []);
+  assert.equal(assessed.disposition, 'unaccepted-draft-requires-new-planning-and-review');
+
+  const drifted = structuredClone(input);
+  drifted.after.files.push({ path: 'docs/extra.json', sha256: 'c'.repeat(64), size: 5 });
+  drifted.after.digest = digestJson(drifted.after.files);
+  drifted.plan.run.sourceDigest = drifted.after.digest;
+  assert.throws(() => assertPlanningReplacementScope(drifted),
+    error => error.code === 'DEVELOPMENT_PLANNING_RECOVERY_SCOPE_CHANGED');
+});

@@ -98,10 +98,11 @@ export const createAntigravitySubagentHostAdapter = ({
   const terminalMessages = new Map();
 
   /** Resolves binding identifiers from either flat Harness args or nested test fixtures. */
-  const resolveBindingIds = ({ dispatchId, packetDigest, promptDigest, dispatch, prompt, runtimeReceipt } = {}) => ({
-    dispatchId: dispatchId ?? dispatch?.dispatchId ?? runtimeReceipt?.hostSpawnReceipt?.dispatchId ?? null,
-    packetDigest: packetDigest ?? dispatch?.packetDigest ?? runtimeReceipt?.prompt?.packetDigest ?? runtimeReceipt?.packetDigest ?? null,
-    promptDigest: promptDigest ?? prompt?.promptDigest ?? runtimeReceipt?.prompt?.promptDigest ?? null,
+  const resolveBindingIds = ({ dispatchId, packetDigest, promptDigest, resultContractDigest, dispatch, prompt, runtimeReceipt } = {}) => ({
+    dispatchId: dispatchId ?? dispatch?.dispatchId ?? runtimeReceipt?.dispatchId ?? runtimeReceipt?.hostSpawnReceipt?.dispatchId ?? null,
+    packetDigest: packetDigest ?? dispatch?.packetDigest ?? runtimeReceipt?.prompt?.packetDigest ?? runtimeReceipt?.packetDigest ?? runtimeReceipt?.hostSpawnReceipt?.packetDigest ?? null,
+    promptDigest: promptDigest ?? prompt?.promptDigest ?? runtimeReceipt?.prompt?.promptDigest ?? runtimeReceipt?.hostSpawnReceipt?.promptDigest ?? null,
+    resultContractDigest: resultContractDigest ?? runtimeReceipt?.resultContractDigest ?? dispatch?.execution?.result?.contractDigest ?? null,
   });
 
   const createRequest = ({ operation, tool, arguments: args, binding = null }) => {
@@ -264,10 +265,18 @@ export const createAntigravitySubagentHostAdapter = ({
         });
       }
       const taskName = `ah_${digestJson({ sessionId, ...binding }).slice(0, 20)}`;
+      const deliveryNote = [
+        'Antigravity Host Delivery Requirements:',
+        `1. Send the terminal result JSON via send_message with exact Recipient: "${sessionId}" (copy verbatim; do not alter any character).`,
+        '2. Validate your exact JSON payload with JSON.parse before sending so no bracket or string syntax errors occur.',
+        ...(prompt.includes('delivery-plan-v1')
+          ? ['3. Before submitting a delivery-plan-v1 artifact via planRef, verify with a read-only check that checks[].inputs exist or have upstream producers, any executionAccess.readPaths covers its batch checks[].inputs, and all dependency edges are acyclic without convergence-to-descendant inversions.']
+          : []),
+      ].join('\n');
       const request = createRequest({
         operation: 'spawn',
         tool: 'invoke_subagent',
-        arguments: { TypeName: 'self', Role: taskName, Prompt: prompt },
+        arguments: { TypeName: 'self', Role: taskName, Prompt: `${prompt}\n\n${deliveryNote}` },
         binding,
       });
       let effect = (await journal.prepare({ request, taskName, binding })).effect;
@@ -421,18 +430,27 @@ export const createAntigravitySubagentHostAdapter = ({
           assertJsonSchema(parsedResult, visibleResultSchema, { code: 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID', label: 'Antigravity visible result' });
         } catch (error) {
           const rawMessage = String(message);
-          rejection = {
-            code: error.code ?? 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID',
-            message: error.message,
-            rawTextDigest: sha256(rawMessage),
-            rawTextBytes: Buffer.byteLength(rawMessage),
+          const errorCode = error.code ?? 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID';
+          const rejectionBody = {
+            kind: 'result-rejected-receipt',
+            version: '1.0',
+            agentId,
+            dispatchId: expected.dispatchId,
+            packetDigest: expected.packetDigest,
+            promptDigest: expected.promptDigest,
+            resultContractDigest: expected.resultContractDigest,
+            code: errorCode,
+            nativeOutputDigest: sha256(rawMessage),
+            errors: structuredClone(error.details?.errors ?? []),
+            observationRequestDigest,
           };
+          rejection = { ...rejectionBody, receiptDigest: digestJson(rejectionBody) };
           parsedResult = hostFailureResult({
             agentId,
             status: 'failed',
             summary: `Antigravity subagent output did not conform to visible-agent-result schema: ${error.message}`,
             failureClass: 'runtime-contract',
-            code: rejection.code,
+            code: errorCode,
           });
         }
       }
@@ -455,7 +473,7 @@ export const createAntigravitySubagentHostAdapter = ({
       }
 
       const resultDigest = digestJson(parsedResult);
-      const rejectionDigest = rejection ? digestJson(rejection) : null;
+      const rejectionDigest = rejection ? rejection.receiptDigest : null;
       const terminalFailureDigest = terminalFailure ? terminalFailure.receiptDigest : null;
       if (effect && effect.state !== 'settled' && effect.state !== 'contained') {
         await transition(effect, 'settled', {

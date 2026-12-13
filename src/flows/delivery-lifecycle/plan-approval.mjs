@@ -4,6 +4,7 @@ import { safeSegment } from '../../common/paths.mjs';
 import { atomicWrite } from '../../kernel/atomic-io.mjs';
 import { diffPlanFeatures } from './plan-diff.mjs';
 import { resolvedPlanAmendment } from './plan-amendment.mjs';
+import { resolvePlanOutput } from './plan-reference.mjs';
 
 const latestOutput = (state, stage, port) => {
   const ids = new Set(state.features.filter(feature => feature.metadata?.stage === stage && feature.state === 'completed').map(feature => feature.id));
@@ -12,8 +13,9 @@ const latestOutput = (state, stage, port) => {
 
 export const reviewedPlanProposal = state => {
   const patch = latestOutput(state, 'version-planning', 'amendment');
-  return patch ? resolvedPlanAmendment(state.metadata.planRevision, patch, { workspaceRoot: state.metadata.workspace?.root })
-    : latestOutput(state, 'version-planning', 'plan');
+  if (patch) return resolvedPlanAmendment(state.metadata.planRevision, patch, { workspaceRoot: state.metadata.workspace?.root });
+  const plan = latestOutput(state, 'version-planning', 'plan');
+  return plan ? resolvePlanOutput(plan, { state, workspaceRoot: state.metadata?.workspace?.root }) : null;
 };
 
 // Values follow fixed Markdown prefixes. Keep inline punctuation literal so

@@ -285,7 +285,7 @@ export const planningRecoverySnapshots = async ({ state, plan, project, evidence
   const transportDraft = interruptedAmendmentTransportDraft(state);
   const partial = recoverableAmendmentPlanningDraft(state);
   const leased = interruptedLeasedAmendmentDraft(state);
-  assert(leased || partial || transportDraft || running.length === 1 && (running[0].metadata?.stage === 'version-planning' || reviewDraft),
+  assert(leased || partial || transportDraft || running.length === 1 && (running[0].metadata?.stage === 'version-planning' || running[0].metadata?.stage === 'execution-diagnostic' || reviewDraft),
     'DEVELOPMENT_PLANNING_RECOVERY_DISPATCH_REQUIRED', 'Planning recovery requires exactly one interrupted planning Feature.');
   const feature = partial?.planner ?? (transportDraft ? state.features.find(row => row.metadata?.stage === 'version-planning') : running[0]);
   const dispatches = leased || partial ? [(leased ?? partial).transport] : state.dispatches.filter(dispatch => dispatch.featureId === feature.id

@@ -1,6 +1,7 @@
 import { assert } from '../../common/errors.mjs';
 import { defineNodeTaskContract, taskFeatureProjection } from '../../common/task-contract.mjs';
 import { reviewedPlanProposal } from './plan-approval.mjs';
+import { compactPlanReference, isPlanReference } from './plan-reference.mjs';
 import {continuousPolicy} from '../../common/continuous-execution.mjs';
 import {digestJson} from '../../common/canonical.mjs';
 import { normalizeFeature } from '../../kernel/work-graph.mjs';
@@ -68,9 +69,13 @@ export const createPlanReviewFollowUps = ({ state, feature, result }) => {
   const reviewerId = `${reviewer.id}--review-revision-${next}`;
   assert(!state.features.some(item => item.id === plannerId || item.id === reviewerId),
     'PLAN_REVIEW_ROUND_DUPLICATE', `Plan review round ${next} already exists.`);
+  const rawPlan = [...(state.submissions ?? [])].reverse().find(submission => !submission.supersededAt
+    && submission.result?.status === 'completed'
+    && state.features.some(item => item.id === submission.featureId && item.metadata?.stage === 'version-planning')
+    && submission.result.outputs?.plan?.value !== undefined)?.result.outputs.plan.value ?? null;
   const priorPlan = amendment && plan.amendment
     ? { amendment: plan.amendment, readablePlan: plan.readablePlan }
-    : plan;
+    : isPlanReference(rawPlan) ? compactPlanReference(rawPlan) : plan;
   const feedback = { priorPlan, findings: review.findings ?? [],
     findingDetails: details, priorReviewFeatureId: feature.id };
   return buildPlanReviewPair({ planner, reviewer, next, sourceReviewId: feature.id, feedback, amendment });

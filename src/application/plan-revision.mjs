@@ -1,6 +1,7 @@
 import { digestJson } from '../common/canonical.mjs';
 import { assert } from '../common/errors.mjs';
 import { planApprovalSnapshot, planApprovalSatisfied, reviewedPlanProposal } from '../flows/delivery-lifecycle/plan-approval.mjs';
+import { resolvePlanOutput } from '../flows/delivery-lifecycle/plan-reference.mjs';
 import { validateAmendmentScope } from '../flows/delivery-lifecycle/plan-amendment.mjs';
 import { rejectedAmendmentDraftEvidence, returnedAmendmentDraft, selectAmendmentRetry } from './plan-amendment-retry.mjs';
 import { pendingImplementationReplacement } from './pending-implementation-revision.mjs';
@@ -8,8 +9,9 @@ export { diffPlanFeatures } from '../flows/delivery-lifecycle/plan-diff.mjs';
 
 const planOutput = state => {
   const ids = new Set(state.features.filter(feature => feature.metadata?.stage === 'version-planning').map(feature => feature.id));
-  return reviewedPlanProposal(state) ?? [...state.submissions].reverse().find(submission => ids.has(submission.featureId)
+  const fallback = [...state.submissions].reverse().find(submission => ids.has(submission.featureId)
     && submission.result?.status === 'completed' && !submission.supersededAt)?.result.outputs?.plan?.value ?? null;
+  return reviewedPlanProposal(state) ?? (fallback ? resolvePlanOutput(fallback, { state, workspaceRoot: state.metadata?.workspace?.root }) : null);
 };
 
 const unstartedDevelopmentReplacement = (state, states) => state.status === 'superseded'

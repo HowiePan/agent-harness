@@ -63,6 +63,8 @@ export const assertPlanningReplacementScope = ({ retired, plan, project, before,
     || active.length === 1 && (active[0].metadata?.stage === 'version-planning'
     && paths.every(path => active[0].allowedPaths.some(root => within(root, path))
       && !active[0].forbiddenPaths.some(root => within(root, path)))
+    || active[0].metadata?.stage === 'execution-diagnostic'
+    && active[0].allowedPaths.length === 0 && paths.length === 0
     || active[0].metadata?.stage === 'plan-review' && active[0].allowedPaths.length === 0
       && paths.length === 0 && retired.metadata.commandIntent.action === 'amend'
       && reviewRecovery?.kind === 'interrupted-amendment-review/1'

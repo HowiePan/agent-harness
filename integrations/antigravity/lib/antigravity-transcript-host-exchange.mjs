@@ -115,15 +115,24 @@ export const parseAntigravityToolOutput = (toolName, args, rawContent) => {
 
 export const parseAntigravitySystemMessage = content => {
   const text = String(content ?? '');
-  const innerMatch = text.match(/<SYSTEM_MESSAGE>\s*([\s\S]*?)\s*<\/SYSTEM_MESSAGE>/);
+  const innerMatch = text.match(/<SYSTEM_MESSAGE>\s*(\[Message\][\s\S]*)\s*<\/SYSTEM_MESSAGE>/);
   const inner = (innerMatch ? innerMatch[1] : text).trim();
   const match = inner.match(/^\[Message\]\s+timestamp=([^\s]+)\s+sender=([^\s]+)\s+priority=([^\s]+)\s+content=([\s\S]*)$/);
   if (!match) return null;
+  let sender = match[2];
+  let messageContent = match[4];
+  if (sender === 'system') {
+    const idleMatch = messageContent.match(/^Subagent\s+([A-Za-z0-9_-]+)\s+has gone idle\.\s+This was the subagent's most recent response:\s*([\s\S]*)$/);
+    if (idleMatch) {
+      sender = idleMatch[1];
+      messageContent = idleMatch[2];
+    }
+  }
   return {
     timestamp: match[1],
-    sender: match[2],
+    sender,
     priority: match[3],
-    content: match[4],
+    content: messageContent,
   };
 };
 

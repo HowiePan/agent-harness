@@ -119,12 +119,13 @@ test('supplemental strategy review reopens the same task without granting extra 
 test('a future delivery prerequisite does not block in-scope planning with an executable next strategy', async t => {
   const cases = [
     { name: 'future delivery input', planning: true, marked: true, conclusion: 'in-scope', reopens: true },
+    { name: 'missing remaining alternative', planning: true, marked: true, remainingAlternative: false, conclusion: 'in-scope', reopens: false },
     { name: 'current planning input', planning: true, marked: true, conclusion: 'external-prerequisite', reopens: false },
     { name: 'unclassified input', planning: true, marked: false, conclusion: 'in-scope', reopens: false },
     { name: 'unbound evidence', planning: true, marked: true, bound: false, conclusion: 'in-scope', reopens: false },
     { name: 'implementation input', planning: false, marked: true, conclusion: 'in-scope', reopens: false },
   ];
-  for (const { name, planning, marked, conclusion, reopens, bound = true } of cases) await t.test(name, async t => {
+  for (const { name, planning, marked, conclusion, reopens, bound = true, remainingAlternative = true } of cases) await t.test(name, async t => {
     const f = await fixture(t, { continuous: true, projectOwned: true, planning });
     await schedule(f);
     const d = await dispatchAndBind(f, 'run');
@@ -140,8 +141,10 @@ test('a future delivery prerequisite does not block in-scope planning with an ex
           action: 'Obtain the original receiver.', verification: 'Verify the original receiver identity.',
           unitsIncluded: false, actionId: 'historic' }] }] });
     const value = result.outputs.diagnosis.value;
-    value.contractReview.alternatives.push({ actionId: 'local-order', state: 'remaining',
-      reason: 'The draft can be reconciled with current project inputs.', attemptSubmissionIds: [] });
+    if (remainingAlternative) {
+      value.contractReview.alternatives.push({ actionId: 'local-order', state: 'remaining',
+        reason: 'The draft can be reconciled with current project inputs.', attemptSubmissionIds: [] });
+    }
     if (marked) result.deliveryPrerequisites = [{ id: 'historic', classification: 'delivery-prerequisite',
       summary: 'Exact old receiver is unavailable.', reason: 'Required at the later delivery check.',
       evidence: [bound ? path : 'src/unbound.json'], affectedPaths: [path] }];
