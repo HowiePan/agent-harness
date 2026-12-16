@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { assert } from '../common/errors.mjs';
 import { digestJson } from '../common/canonical.mjs';
 import { captureWorkspace, diffWorkspaceSnapshots } from '../common/workspace-snapshot.mjs';
+import { assertFeatureFileAccess } from '../common/project-file-policy.mjs';
 import { listAllVisibleHostEffects, readVisibleHostEffect } from './visible-host-effect-journal.mjs';
 
 const code = 'INTERRUPTED_SOURCE_RECOVERY_UNVERIFIED';
@@ -24,6 +25,22 @@ export const requestedUnleasedImplementation = state => {
       && item.metadata?.stage === 'implementation') ? dispatch : null;
 };
 
+export const settledActiveImplementation = state => {
+  const active = state.dispatches.filter(activeDispatch);
+  const activeLeases = state.leases.filter(item => item.status === 'active');
+  const dispatch = active[0];
+  const lease = activeLeases[0];
+  return state.metadata?.commandIntent?.action === 'implement' && state.status === 'running'
+    && active.length === 1 && activeLeases.length === 1
+    && dispatch.status === 'assigned' && lease.dispatchId === dispatch.dispatchId
+    && dispatch.epoch === state.epoch && dispatch.generation === state.generation
+    && lease.epoch === state.epoch && lease.generation === state.generation
+    && dispatch.sourceDigest === state.sourceDigest && dispatch.sourceSnapshotRef
+    && !state.submissions.some(item => item.dispatchId === dispatch.dispatchId)
+    && state.features.some(item => item.id === dispatch.featureId && item.state === 'running'
+      && item.metadata?.stage === 'implementation') ? dispatch : null;
+};
+
 export const hasUnleasedNativeFence = (effect, { allowUnobservedAbsence = false } = {}) => {
   const agent = effect?.canonicalAgentName, outcome = effect?.outcome;
   if (!agent || effect.state !== 'contained') return false;
@@ -33,7 +50,11 @@ export const hasUnleasedNativeFence = (effect, { allowUnobservedAbsence = false 
     && agent.endsWith(`/${effect.taskName}`)
     && outcome?.observationSessionId === effect.sessionId && hash(outcome.observationRequestDigest)
     && (outcome.disposition !== 'absent-after-interrupt' || allowUnobservedAbsence);
-  return Boolean((effect.nativeTaskName === agent || observedWithoutSpawnReceipt)
+  const observedAntigravitySpawn = effect.nativeTaskName === null
+    && effect.contract?.id === 'antigravity-subagent-native'
+    && effect.nativeResult?.conversationId === agent
+    && hash(outcome?.observationRequestDigest);
+  return Boolean((effect.nativeTaskName === agent || observedWithoutSpawnReceipt || observedAntigravitySpawn)
     && ['development-run-recovery-unleased', 'preflight-reconciliation', 'CODEX_ROLLOUT_RESPONSE_TIMEOUT'].includes(outcome?.reason)
     && (outcome.disposition === 'already-terminal' && outcome.observedAgentName === agent
       && hash(outcome.observationRequestDigest)
@@ -52,16 +73,22 @@ const assessDraftSource = ({ state, before, after, dispatch, feature, preparatio
     && after?.root === before.root && after.digest === digestJson(after.files), code,
   'Source snapshots must bind the Dispatch baseline and the actual workspace.');
   const changedFiles = diffWorkspaceSnapshots(before, after);
-  assert(changedFiles.length > 0 && changedFiles.every(path => safe(path)
-    && (feature.allowedPaths.some(scope => within(scope, path)) || preparationPaths.includes(path))
-    && !(feature.forbiddenPaths ?? []).some(scope => within(scope, path))
-    && !(feature.metadata?.verificationOutputPaths ?? []).some(scope => within(scope, path))), code,
-  'Every preserved draft change must be inside the original source scope.', { changedFiles });
+  const policy = state.metadata?.projectFilePolicy ?? null;
+  assert(changedFiles.length > 0 && changedFiles.every(path => {
+    if (!safe(path) || (feature.metadata?.verificationOutputPaths ?? []).some(scope => within(scope, path))) return false;
+    if (preparationPaths.includes(path)) return true;
+    if (policy) {
+      try { assertFeatureFileAccess({ feature, policy, path }); return true; }
+      catch { return false; }
+    }
+    return feature.allowedPaths.some(scope => within(scope, path))
+      && !(feature.forbiddenPaths ?? []).some(scope => within(scope, path));
+  }), code, 'Every preserved draft change must be inside the original source scope.', { changedFiles });
   return changedFiles;
 };
 
 /** A contained, abandoned Dispatch may leave a draft, never a completion. */
-export const assessInterruptedWorkspace = ({ state, before, after, effect, preparationPaths = [], unleased = false }) => {
+export const assessInterruptedWorkspace = ({ state, before, after, effect, preparationPaths = [], unleased = false, settledActive = false }) => {
   if (unleased) {
     const dispatch = requestedUnleasedImplementation(state);
     assert(dispatch && !preparationPaths.length, code, 'An unleased draft requires one requested implementation Dispatch.');
@@ -73,6 +100,26 @@ export const assessInterruptedWorkspace = ({ state, before, after, effect, prepa
     assert(hasUnleasedNativeFence(effect), 'DEVELOPMENT_RUN_HOST_EFFECT_PENDING',
       'The unleased draft requires a verified native fence.', { effectId: effect.effectId });
     return { dispatch, lease: null, feature, changedFiles };
+  }
+  if (settledActive) {
+    const dispatch = settledActiveImplementation(state);
+    assert(dispatch && !preparationPaths.length, code, 'A settled active draft requires one assigned implementation Dispatch.');
+    const lease = state.leases.find(item => item.dispatchId === dispatch.dispatchId && item.status === 'active');
+    const feature = state.features.find(item => item.id === dispatch.featureId);
+    const spawn = lease?.runtimeReceipt?.hostSpawnReceipt;
+    assert(lease && spawn?.effectId === effect?.effectId && spawn.agentId === lease.agentId
+      && spawn.dispatchId === dispatch.dispatchId && spawn.packetDigest === dispatch.packetDigest
+      && spawn.promptDigest === lease.runtimeReceipt?.prompt?.promptDigest, code,
+    'The settled active Lease and Feature must retain their original Dispatch identity and paths.');
+    assert(effect.state === 'settled' && ['result-observed', 'result-rejected'].includes(effect.outcome?.disposition)
+      && effect.canonicalAgentName === lease.agentId && effect.nativeTaskName === spawn.nativeTaskName
+      && effect.sessionId === spawn.sessionId && effect.requestDigest === spawn.requestDigest
+      && effect.binding?.projectId === state.projectId && effect.binding.runId === state.runId
+      && effect.binding.dispatchId === dispatch.dispatchId && effect.binding.packetDigest === dispatch.packetDigest
+      && effect.binding.promptDigest === spawn.promptDigest, code,
+    'Settled active source recovery requires a settled native Host Effect bound to this Lease.');
+    const changedFiles = assessDraftSource({ state, before, after, dispatch, feature });
+    return { dispatch, lease, feature, changedFiles };
   }
   assert(Array.isArray(preparationPaths) && new Set(preparationPaths).size === preparationPaths.length
     && preparationPaths.every(path => safe(path) && (path === 'harness.json' || path.startsWith('docs/versions/')))
@@ -137,7 +184,7 @@ const assertSnapshotEvidence = (record, state, dispatch) => {
 /** Application maintenance transaction: source provenance only; no Submission is invented. */
 export const recoverInterruptedWorkspace = async ({ state, project, authorityStore, evidenceStore,
   controlRoot, dataRoot, commandId, patchReceiptDigest = null, readHostEffect = null,
-  amendmentPreparation = null, maintenanceFiles = [], unleased = false }) => {
+  amendmentPreparation = null, maintenanceFiles = [], unleased = false, settledActive = false }) => {
   let preparationPaths = [];
   if (amendmentPreparation) {
     const { readPlanAmendmentScope } = await import('./plan-amendment-artifacts.mjs');
@@ -150,9 +197,12 @@ export const recoverInterruptedWorkspace = async ({ state, project, authoritySto
   const after = await captureWorkspace(state.metadata.workspace.root, { excluded: project.workspace.excluded ?? [] });
   if (after.digest === state.sourceDigest) return state;
   const requested = unleased ? requestedUnleasedImplementation(state) : null;
-  const candidates = unleased ? [requested].filter(Boolean) : state.dispatches.filter(item => item.status === 'superseded'
-    && item.sourceDigest === state.sourceDigest && item.generation === state.generation - 1
-    && !state.submissions.some(submission => submission.dispatchId === item.dispatchId));
+  const active = settledActive ? settledActiveImplementation(state) : null;
+  const candidates = unleased ? [requested].filter(Boolean)
+    : settledActive ? [active].filter(Boolean)
+      : state.dispatches.filter(item => item.status === 'superseded'
+        && item.sourceDigest === state.sourceDigest && item.generation === state.generation - 1
+        && !state.submissions.some(submission => submission.dispatchId === item.dispatchId));
   assert(candidates.length === 1, code, 'Source drift has no unique interrupted Dispatch.');
   const dispatch = candidates[0];
   const lease = state.leases.find(item => item.dispatchId === dispatch.dispatchId);
@@ -166,6 +216,8 @@ export const recoverInterruptedWorkspace = async ({ state, project, authoritySto
     assert(effects.length === 1, code, 'Source drift has no unique unleased Host binding.');
     [effect] = effects;
   } else {
+    if (settledActive) assert(hash(patchReceiptDigest) && !amendmentPreparation && !maintenanceFiles.length, code,
+      'Settled active draft preservation requires a verified maintenance patch and the original source scope.');
     assert(spawn?.effectId && spawn.contract, code, 'Source drift has no native Host binding.');
     effect = readHostEffect ? await readHostEffect(spawn.effectId, spawn.contract)
       : await readVisibleHostEffect({ controlRoot, dataRoot, effectId: spawn.effectId, required: true });
@@ -173,7 +225,7 @@ export const recoverInterruptedWorkspace = async ({ state, project, authoritySto
   const record = await evidenceStore.read(dispatch.sourceSnapshotRef);
   assertSnapshotEvidence(record, state, dispatch);
   const before = JSON.parse(record.bytes.toString('utf8'));
-  const { feature, changedFiles } = assessInterruptedWorkspace({ state, before, after, effect, preparationPaths, unleased });
+  const { feature, changedFiles } = assessInterruptedWorkspace({ state, before, after, effect, preparationPaths, unleased, settledActive });
   assert(Array.isArray(maintenanceFiles) && new Set(maintenanceFiles.map(f => f.path)).size === maintenanceFiles.length
     && (!maintenanceFiles.length || hash(patchReceiptDigest) && state.metadata?.operatorStop?.requested === true)
     && maintenanceFiles.every(f => changedFiles.includes(f.path) && !preparationPaths.includes(f.path)
@@ -186,6 +238,7 @@ export const recoverInterruptedWorkspace = async ({ state, project, authoritySto
     priorAuthorityDigest: state.authorityDigest, priorRevision: state.revision,
     dispatchId: dispatch.dispatchId, leaseId: lease?.leaseId ?? null, featureId: feature.id,
     ...(unleased ? { hostEffectId: effect.effectId } : {}),
+    ...(settledActive ? { settledActive: true } : {}),
     packetDigest: dispatch.packetDigest, hostEffectDigest: effect.effectDigest,
     sourceSnapshotRef: dispatch.sourceSnapshotRef, fromSourceDigest: before.digest, toSourceDigest: after.digest,
     changedFiles, changedFilesDigest: digestJson(changedFiles), snapshot: after,
@@ -240,8 +293,11 @@ export const readInterruptedWorkspaceDraft = async ({ state, evidenceStore, cont
   const dispatch = state.dispatches.find(item => item.dispatchId === body.dispatchId);
   const lease = state.leases.find(item => item.leaseId === body.leaseId);
   const unleased = body.leaseId === null;
+  const settledActive = body.settledActive === true;
   assert(dispatch && (unleased ? typeof body.hostEffectId === 'string' && !state.leases.some(item => item.dispatchId === dispatch.dispatchId)
     && ['requested', 'superseded'].includes(dispatch.status)
+    : settledActive ? lease?.dispatchId === dispatch.dispatchId && ['active', 'superseded'].includes(lease.status)
+      && ['assigned', 'superseded'].includes(dispatch.status)
     : lease?.dispatchId === dispatch.dispatchId && lease.status === 'superseded')
     && dispatch.packetDigest === body.packetDigest && dispatch.sourceSnapshotRef === body.sourceSnapshotRef, code,
   'Draft provenance lost its original Dispatch.');
@@ -254,16 +310,18 @@ export const readInterruptedWorkspaceDraft = async ({ state, evidenceStore, cont
   const baselineRecord = await evidenceStore.read(body.sourceSnapshotRef);
   assertSnapshotEvidence(baselineRecord, state, dispatch);
   // Reconstruct only the pre-preservation view; the immutable event binds that view.
-  const prior = { ...state, status: unleased ? 'running' : 'ready', generation: body.generation, sourceDigest: body.fromSourceDigest,
-    features: state.features.map(item => item.id === body.featureId ? { ...item, state: unleased ? 'dispatched' : 'pending' } : item),
-    leases: state.leases.filter(item => unleased || item.generation < body.generation),
-    dispatches: unleased ? state.dispatches.map(item => item.dispatchId === body.dispatchId ? { ...item, status: 'requested' } : item)
-      : state.dispatches.filter(item => item.generation < body.generation),
-    submissions: state.submissions.filter(item => unleased || item.generation < body.generation),
+  const prior = { ...state, status: (unleased || settledActive) ? 'running' : 'ready', generation: body.generation, sourceDigest: body.fromSourceDigest,
+    features: state.features.map(item => item.id === body.featureId ? { ...item, state: settledActive ? 'running' : unleased ? 'dispatched' : 'pending' } : item),
+    leases: settledActive ? state.leases.map(item => item.leaseId === body.leaseId ? { ...item, status: 'active' } : item)
+      : state.leases.filter(item => unleased || item.generation < body.generation),
+    dispatches: settledActive ? state.dispatches.map(item => item.dispatchId === body.dispatchId ? { ...item, status: 'assigned' } : item)
+      : unleased ? state.dispatches.map(item => item.dispatchId === body.dispatchId ? { ...item, status: 'requested' } : item)
+        : state.dispatches.filter(item => item.generation < body.generation),
+    submissions: state.submissions.filter(item => unleased || settledActive || item.generation < body.generation),
     events: state.events.filter(item => item.sequence < event.sequence) };
   const assessed = assessInterruptedWorkspace({ state: prior,
     before: JSON.parse(baselineRecord.bytes.toString('utf8')), after: body.snapshot, effect,
-    preparationPaths: body.preparationPaths ?? [], unleased });
+    preparationPaths: body.preparationPaths ?? [], unleased, settledActive });
   const original = JSON.parse(baselineRecord.bytes.toString('utf8'));
   assert((body.maintenanceFiles ?? []).every(f => body.changedFiles.includes(f.path)
     && !(body.preparationPaths ?? []).includes(f.path)

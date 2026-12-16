@@ -24,8 +24,8 @@ const extractUserPrompt = content => {
 export const createAntigravityUserCommandHost = ({ intent, transcriptPath = null, resolveProject = null } = {}) => {
   let activeReference = null;
   let activeRecordIndex = -1;
+  let activeEntry = null;
   let revoked = false;
-  let latest = null;
 
   const observe = async () => {
     const session = await resolveAntigravitySession({
@@ -36,6 +36,7 @@ export const createAntigravityUserCommandHost = ({ intent, transcriptPath = null
       transcriptPath: transcriptPath ?? intent.transcriptPath ?? null,
     });
     const { records } = await loadAntigravityTranscriptRecords(session.transcriptPath);
+    let latest = activeRecordIndex >= 0 ? activeEntry : null;
     if (activeRecordIndex >= 0) {
       const admitted = records[activeRecordIndex];
       const admittedPrompt = admitted?.type === 'USER_INPUT' && admitted?.source === 'USER_EXPLICIT'
@@ -58,17 +59,20 @@ export const createAntigravityUserCommandHost = ({ intent, transcriptPath = null
       if (record?.type !== 'USER_INPUT' || record?.source !== 'USER_EXPLICIT') continue;
       const prompt = extractUserPrompt(record.content);
       if (!prompt) continue;
+      const promptDigest = sha256(prompt);
+      // Context compaction re-emits the active turn's USER_INPUT under the same step_index with a later timestamp.
+      if (latest && record.step_index === latest.stepIndex && promptDigest === latest.promptDigest) continue;
       const timestamp = record.created_at;
       const reference = digestJson({
         sessionId: intent.conversationId,
         stepIndex: record.step_index,
         timestamp,
-        prompt: sha256(prompt),
+        prompt: promptDigest,
       });
       if (activeReference && reference !== activeReference && (parse(prompt)?.kind === 'command' || isStop(prompt))) {
         revoked = true;
       }
-      latest = { prompt, timestamp, stepIndex: record.step_index, recordIndex: index, reference };
+      latest = { prompt, promptDigest, timestamp, stepIndex: record.step_index, recordIndex: index, reference };
     }
     return latest;
   };
@@ -112,6 +116,7 @@ export const createAntigravityUserCommandHost = ({ intent, transcriptPath = null
       assert((await observe())?.reference === observed.reference, 'CURRENT_USER_COMMAND_REQUIRED', 'The native user command changed during admission.');
       activeReference = observed.reference;
       activeRecordIndex = observed.recordIndex;
+      activeEntry = observed;
       return {
         verified: true,
         purpose: 'business',

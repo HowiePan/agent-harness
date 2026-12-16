@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { digestJson, sha256 } from '../../../src/common/canonical.mjs';
 import { assertHarnessWritePath } from '../../../src/common/write-boundary.mjs';
 import { atomicWriteJson, readJson } from '../../../src/kernel/atomic-io.mjs';
@@ -18,7 +19,9 @@ const samePath = (left, right) => process.platform === 'win32'
   ? resolve(normalizeHostPath(left)).toLowerCase() === resolve(normalizeHostPath(right)).toLowerCase()
   : resolve(left) === resolve(right);
 const inside = (root, path) => {
-  const rel = relative(root, path);
+  const rel = process.platform === 'win32'
+    ? relative(normalizeHostPath(root).toLowerCase(), normalizeHostPath(path).toLowerCase())
+    : relative(root, path);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 };
 
@@ -51,6 +54,29 @@ export const decodeAntigravityToolArgs = args => {
 
 const stripStepTimestamps = content => String(content ?? '')
   .replace(/^Created At:[^\r\n]*\r?\nCompleted At:[^\r\n]*\r?\n/, '');
+
+const truncatedOutputFilePattern = /^The tool's output was truncated due to being too long\. You can find the full output in a file at (file:\/\/[^\r\n]+?)\.(?:\r?\n|$)/m;
+
+export const resolveAntigravityToolOutput = async (rawContent, resolvedTranscriptPath = null) => {
+  const body = stripStepTimestamps(rawContent).trim();
+  const match = body.match(truncatedOutputFilePattern);
+  if (!match) return rawContent;
+  if (!resolvedTranscriptPath) {
+    fail('ANTIGRAVITY_TRANSCRIPT_RESULT_INVALID', 'Truncated Antigravity tool output requires a bound transcript path to read its full output file.');
+  }
+  let candidatePath;
+  try { candidatePath = fileURLToPath(match[1]); }
+  catch { fail('ANTIGRAVITY_TRANSCRIPT_RESULT_INVALID', 'Truncated Antigravity tool output specifies an invalid file URI.'); }
+  const stepsRoot = await realpath(resolve(dirname(resolvedTranscriptPath), '..', 'steps')).catch(() => null);
+  if (!stepsRoot) {
+    fail('ANTIGRAVITY_TRANSCRIPT_PATH_INVALID', 'Antigravity transcript steps directory is unavailable for truncated tool output.');
+  }
+  const canonical = await assertNoSymlinkFile(candidatePath);
+  if (!inside(stepsRoot, canonical)) {
+    fail('ANTIGRAVITY_TRANSCRIPT_PATH_INVALID', 'Truncated Antigravity tool output file escapes the bound conversation steps directory.');
+  }
+  return readFile(canonical, 'utf8');
+};
 
 export const parseAntigravityToolOutput = (toolName, args, rawContent) => {
   const body = stripStepTimestamps(rawContent).trim();
@@ -461,7 +487,8 @@ export const createAntigravityTranscriptHostExchange = ({
             const matched = matches[0];
             consumedCalls.add(matched.callKey);
             watermarkStep = Math.max(watermarkStep, matched.plannerStepIndex);
-            const result = parseAntigravityToolOutput(request.tool, request.arguments, matched.outputContent);
+            const resolvedOutput = await resolveAntigravityToolOutput(matched.outputContent, resolvedPath);
+            const result = parseAntigravityToolOutput(request.tool, request.arguments, resolvedOutput);
             await writeAntigravityReceipt({ controlRoot, dataRoot, request, callEvent: matched, result, transcriptPath: resolvedPath });
             return structuredClone(result);
           }

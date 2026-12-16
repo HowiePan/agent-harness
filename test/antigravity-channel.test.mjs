@@ -16,7 +16,7 @@ import { assertVisibleHostReceiptOwner } from '../src/platform/plugins/runtime/v
 import { writeDevelopmentSourceManifest } from '../src/application/development-source.mjs';
 import { VisibleHostEffectJournal, listAllVisibleHostEffects } from '../src/application/visible-host-effect-journal.mjs';
 import { CodexHostEffectJournal } from '../src/application/codex-host-effect-journal.mjs';
-import { createAntigravityTranscriptHostExchange, extractTranscriptTimeline, parseAntigravitySystemMessage, recordAntigravitySession } from '../integrations/antigravity/lib/antigravity-transcript-host-exchange.mjs';
+import { createAntigravityTranscriptHostExchange, extractTranscriptTimeline, parseAntigravitySystemMessage, recordAntigravitySession, resolveAntigravityToolOutput } from '../integrations/antigravity/lib/antigravity-transcript-host-exchange.mjs';
 import { createAntigravityUserCommandHost } from '../integrations/antigravity/lib/antigravity-user-command.mjs';
 import { createAntigravitySubagentHostAdapter } from '../integrations/antigravity/lib/antigravity-subagent-host-adapter.mjs';
 import { handleAntigravityLocalSourceHook } from '../integrations/antigravity/hooks/local-source-hook.mjs';
@@ -695,6 +695,68 @@ test('Antigravity user command host ignores earlier h:local commands in the same
   }
 });
 
+test('Antigravity user command host ignores same-step context-compaction duplicate USER_INPUT timestamps', async () => {
+  const workRoot = await makeTempRoot('agy-cmd-compact');
+  const dataRoot = await makeTempRoot('agy-cmd-compact-data');
+  try {
+    const transcriptFullPath = resolve(workRoot, 'transcript_full.jsonl');
+    const transcriptPath = resolve(workRoot, 'transcript.jsonl');
+    const baseMs = Date.now();
+    const initialUserAt = new Date(baseMs - 2000).toISOString();
+    const intentCreatedAt = new Date(baseMs - 1000).toISOString();
+    const compactedUserAt = new Date(baseMs + 26000).toISOString();
+    const lines = [
+      JSON.stringify({ step_index: 6504, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: initialUserAt, content: '<USER_REQUEST>\nh:local demo plan V1.0.0   \n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 6504, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: compactedUserAt, content: '<USER_REQUEST>\nh:local demo plan V1.0.0\n</USER_REQUEST>' }),
+    ].join('\n') + '\n';
+    await writeFile(transcriptFullPath, lines, 'utf8');
+    await writeFile(transcriptPath, lines, 'utf8');
+
+    const intent = {
+      commandId: 'cmd-compacted',
+      conversationId: 'conv-compacted-cmd',
+      executionWorkspaceRoot: workRoot,
+      createdAt: intentCreatedAt,
+      admissionPolicy: 'native-current-command/1',
+      command: { action: 'plan', target: 'V1.0.0', arguments: [] },
+      project: { projectId: 'demo', profileId: 'feature-delivery', extensionId: 'demo-ext', workflowId: 'demo-wf' },
+      harness: { controlRoot: repoRoot, dataRoot },
+    };
+    const host = createAntigravityUserCommandHost({
+      intent,
+      transcriptPath: transcriptFullPath,
+      resolveProject: async () => ({
+        projectId: 'demo',
+        workflows: [{ id: 'demo-wf', profileId: 'feature-delivery', extensionId: 'demo-ext' }],
+      }),
+    });
+    const attestation = await host.verifyCommand({ commandId: 'cmd-compacted' });
+    assert.equal(attestation.verified, true);
+    assert.equal(attestation.userIssuedAt, initialUserAt);
+
+    // A compaction re-emission after admission must not revoke the active turn either.
+    await writeFile(
+      transcriptFullPath,
+      `${JSON.stringify({ step_index: 6504, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: new Date(baseMs + 40000).toISOString(), content: '<USER_REQUEST>\nh:local demo plan V1.0.0\n</USER_REQUEST>' })}\n`,
+      { flag: 'a', encoding: 'utf8' },
+    );
+    const activeAfterEcho = await host.verifyActive(attestation);
+    assert.equal(activeAfterEcho.active, true);
+
+    // An explicit stop under a new step_index still revokes immediately.
+    await writeFile(
+      transcriptFullPath,
+      `${JSON.stringify({ step_index: 6505, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: new Date(baseMs + 45000).toISOString(), content: '<USER_REQUEST>\nstop\n</USER_REQUEST>' })}\n`,
+      { flag: 'a', encoding: 'utf8' },
+    );
+    const afterStop = await host.verifyActive(attestation);
+    assert.equal(afterStop.active, false);
+  } finally {
+    await rm(workRoot, { recursive: true, force: true });
+    await rm(dataRoot, { recursive: true, force: true });
+  }
+});
+
 test('Antigravity subagent host adapter accepts flat Harness confirm/wait/result arguments', async () => {
   const workRoot = await makeTempRoot('agy-flat-work');
   const harnessDataRoot = await makeTempRoot('agy-flat-data');
@@ -1042,6 +1104,120 @@ test('Antigravity host adapter emits Harness-compliant result-rejected-receipt v
     assert.equal(effects[0].state, 'settled');
     assert.equal(effects[0].outcome.disposition, 'result-rejected');
     assert.equal(effects[0].outcome.rejectionDigest, receiptDigest);
+  } finally {
+    await rm(workRoot, { recursive: true, force: true });
+    await rm(harnessDataRoot, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity transcript host exchange reads full steps/<n>/output.txt when manage_subagents output is truncated >10KB', async () => {
+  const workRoot = await makeTempRoot('agy-trunc-work');
+  const harnessDataRoot = await makeTempRoot('agy-trunc-data');
+  try {
+    const conversationId = 'agy-trunc-conv';
+    const systemDir = resolve(workRoot, conversationId, '.system_generated');
+    const logsDir = resolve(systemDir, 'logs');
+    const stepDir = resolve(systemDir, 'steps', '5422');
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(stepDir, { recursive: true });
+
+    const transcriptPath = resolve(logsDir, 'transcript.jsonl');
+    const transcriptFullPath = resolve(logsDir, 'transcript_full.jsonl');
+    const fullOutputPath = resolve(stepDir, 'output.txt');
+
+    const agents = Array.from({ length: 35 }, (_, i) => ({
+      role: `ah_role_${i}`,
+      type: 'self',
+      conversationId: `sub-${i}`,
+      transcript: `file:///C:/logs/sub-${i}.jsonl`,
+      state: 'idle',
+      lastStepTime: '2026-12-13T12:00:00Z',
+    }));
+    const fullBody = `You have ${agents.length} active subagent(s):\n${JSON.stringify(agents)}`;
+    await writeFile(fullOutputPath, fullBody, 'utf8');
+
+    const fileUri = `file:///${fullOutputPath.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    const preview = [
+      'Created At: 2026-12-13T21:02:00+08:00',
+      'Completed At: 2026-12-13T21:02:00+08:00',
+      `The tool's output was truncated due to being too long. You can find the full output in a file at ${fileUri}.`,
+      '',
+      'Here is a preview with the middle of the output truncated:',
+      `You have ${agents.length} active subagent(s):`,
+      '[{"role":"ah_role_0"',
+      '<truncated 416 of 10308 bytes from the middle of the output>',
+      '{"role":"ah_role_34"}]',
+    ].join('\n');
+
+    const resolvedDirect = await resolveAntigravityToolOutput(preview, transcriptPath);
+    assert.equal(resolvedDirect, fullBody);
+
+    const emitted = [];
+    const exchange = createAntigravityTranscriptHostExchange({
+      controlRoot: repoRoot,
+      dataRoot: harnessDataRoot,
+      conversationId,
+      transcriptPath,
+      expectedCwd: workRoot,
+      output: { write: chunk => emitted.push(JSON.parse(chunk)) },
+      responseTimeoutMs: 5000,
+      pollMs: 25,
+      requestReminderMs: 5000,
+    });
+
+    await writeFile(transcriptPath, '', 'utf8');
+    await writeFile(transcriptFullPath, '', 'utf8');
+
+    const callLine = {
+      step_index: 10,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      tool_calls: [{ name: 'manage_subagents', args: { Action: '"list"' } }],
+    };
+    const genLine = {
+      step_index: 11,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      content: preview,
+      truncated_fields: ['content'],
+    };
+    const genFullLine = {
+      step_index: 11,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      content: preview,
+    };
+
+    const request = {
+      protocolVersion: '1.0',
+      kind: 'antigravity-visible-host-request',
+      tool: 'manage_subagents',
+      arguments: { Action: 'list' },
+      sessionId: conversationId,
+      requestId: 'host_req_trunc_list_1',
+      operation: 'inspect',
+    };
+    const bodyForDigest = { ...request };
+    const reqWithDigest = { ...request, requestDigest: digestJson(bodyForDigest) };
+
+    const pendingExchange = exchange.exchange(reqWithDigest);
+    await new Promise(r => setTimeout(r, 40));
+    await writeFile(transcriptFullPath, `${JSON.stringify(callLine)}\n${JSON.stringify(genFullLine)}\n`, { flag: 'a', encoding: 'utf8' });
+    await writeFile(transcriptPath, `${JSON.stringify(callLine)}\n${JSON.stringify(genLine)}\n`, { flag: 'a', encoding: 'utf8' });
+
+    const res = await pendingExchange;
+    assert.equal(res.agents.length, 35);
+    assert.equal(res.agents[34].conversationId, 'sub-34');
+
+    // Reject path escaping the conversation's .system_generated/steps directory.
+    const outsideFile = resolve(workRoot, 'secret.txt');
+    await writeFile(outsideFile, 'secret', 'utf8');
+    const outsideUri = `file:///${outsideFile.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    const escapePreview = `The tool's output was truncated due to being too long. You can find the full output in a file at ${outsideUri}.\n`;
+    await assert.rejects(() => resolveAntigravityToolOutput(escapePreview, transcriptPath), err => err.code === 'ANTIGRAVITY_TRANSCRIPT_PATH_INVALID');
   } finally {
     await rm(workRoot, { recursive: true, force: true });
     await rm(harnessDataRoot, { recursive: true, force: true });

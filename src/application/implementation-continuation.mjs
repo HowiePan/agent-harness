@@ -1,6 +1,6 @@
 import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { digestJson, sha256 } from '../common/canonical.mjs';
+import { digestJson, matchesPinnedTextDigest, sha256 } from '../common/canonical.mjs';
 import { assert } from '../common/errors.mjs';
 import { assertNoLinkPath } from '../common/paths.mjs';
 import { HANDOFF_CORRECTION_POLICY } from './implementation-handoff.mjs';
@@ -17,6 +17,35 @@ import {continuousPolicy} from '../common/continuous-execution.mjs';
 export const ACCEPTANCE_CONTINUATION_POLICY = 'approved-obligation-progress/1';
 const obligation = (kind, key, detail) => ({ id: `obligation:${digestJson({ kind, key })}`, kind, key, ...detail });
 const completed = checkpoint => checkpoint.status === 'completed' && checkpoint.evidence?.length > 0;
+const SHA_OBLIGATION_ID = /^obligation:[a-f0-9]{64}$/u;
+
+/** Deterministically realign unambiguous 1:1 stale SHA-256 obligation IDs on an already-approved compiled inline Run. */
+const reconcileCompiledInlineObligations = ({ state, feature, proposal, sourceOwner, expanded, inventory, obligations }) => {
+  const expectedDigest = feature.metadata.deliveryPlanBinding?.obligationSetDigest;
+  if (!state.metadata?.approvedPlan?.runId || sourceOwner.id !== proposal.id || expanded || inventory) return null;
+  const siblings = (state.features ?? []).filter(item => item.logicalRoot === feature.logicalRoot && item.metadata?.deliveryBatch);
+  if (!siblings.length) return null;
+  const compiledEntries = siblings.flatMap(item => item.metadata.deliveryBatch.obligationIds.map(id => ({ id, phase: item.metadata.deliveryBatch.phase })));
+  const compiledIds = compiledEntries.map(item => item.id);
+  if (compiledIds.length !== obligations.length || new Set(compiledIds).size !== compiledIds.length) return null;
+  if (!compiledIds.every(id => SHA_OBLIGATION_ID.test(id)) || digestJson([...compiledIds].sort()) !== expectedDigest) return null;
+  const computedIdSet = new Set(obligations.map(item => item.id));
+  const compiledIdSet = new Set(compiledIds);
+  const missing = obligations.filter(item => !compiledIdSet.has(item.id));
+  const stale = compiledEntries.filter(item => !computedIdSet.has(item.id));
+  if (!missing.length || missing.length !== stale.length) return null;
+  if (missing.some(item => !['contract', 'verification'].includes(item.kind))) return null;
+  const missingContracts = missing.filter(item => item.kind === 'contract');
+  const missingVerifications = missing.filter(item => item.kind === 'verification');
+  const staleDev = stale.filter(item => item.phase === 'development');
+  const staleNonDev = stale.filter(item => item.phase !== 'development');
+  if (missingContracts.length > 1 || missingVerifications.length > 1) return null;
+  if (staleDev.length !== missingContracts.length || staleNonDev.length !== missingVerifications.length) return null;
+  const remap = new Map();
+  if (missingContracts.length === 1) remap.set(missingContracts[0].id, staleDev[0].id);
+  if (missingVerifications.length === 1) remap.set(missingVerifications[0].id, staleNonDev[0].id);
+  return obligations.map(item => remap.has(item.id) ? { ...item, id: remap.get(item.id), canonicalId: item.id } : item);
+};
 
 /** Resolve only hash-pinned local plan data, never a conversational replacement plan. */
 export const buildImplementationContinuation = async (state, feature, workspaceRoot, { readPinnedBytes = null, excluded = [], requiredEvidenceInputs = [], project = null } = {}) => {
@@ -29,7 +58,7 @@ export const buildImplementationContinuation = async (state, feature, workspaceR
       'IMPLEMENTATION_CONTINUATION_PIN_REQUIRED', 'Referenced implementation inputs require a pinned path and SHA-256.');
     const bytes = readPinnedBytes ? await readPinnedBytes(ref)
       : await readFile(assertNoLinkPath(workspaceRoot, resolve(workspaceRoot, ref.path), 'implementation input'));
-    assert(sha256(bytes) === ref.sha256, 'IMPLEMENTATION_CONTINUATION_INPUT_STALE', `Implementation input changed: ${ref.path}`);
+    assert(matchesPinnedTextDigest(bytes, ref.sha256), 'IMPLEMENTATION_CONTINUATION_INPUT_STALE', `Implementation input changed: ${ref.path}`);
     return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
   };
   const expanded = typed?.expandedPlan ? await readPinned(typed.expandedPlan) : null;
@@ -90,8 +119,14 @@ export const buildImplementationContinuation = async (state, feature, workspaceR
   }
   const batch = feature.metadata.deliveryBatch;
   if (planned && proposal.deliveryBatches) validateDeliveryBatches(proposal, { obligations });
-  else if (planned) assert(feature.metadata.deliveryPlanBinding?.obligationSetDigest === digestJson(obligations.map(item => item.id).sort()),
-    'DELIVERY_BATCH_OBLIGATION_COVERAGE', 'Compiled deliveries must still cover the exact pinned obligations.');
+  else if (planned) {
+    if (feature.metadata.deliveryPlanBinding?.obligationSetDigest !== digestJson(obligations.map(item => item.id).sort())) {
+      const reconciled = reconcileCompiledInlineObligations({ state, feature, proposal, sourceOwner, expanded, inventory, obligations });
+      if (reconciled) obligations = reconciled;
+    }
+    assert(feature.metadata.deliveryPlanBinding?.obligationSetDigest === digestJson(obligations.map(item => item.id).sort()),
+      'DELIVERY_BATCH_OBLIGATION_COVERAGE', 'Compiled deliveries must still cover the exact pinned obligations.');
+  }
   const historyIds = new Set(planned ? state.features.filter(item => item.logicalRoot === feature.logicalRoot).map(item => item.id) : [feature.id]);
   const history = state.submissions.filter(item => historyIds.has(item.featureId) && !item.supersededAt);
   const latest = history.at(-1);
@@ -217,11 +252,15 @@ export const buildImplementationContinuation = async (state, feature, workspaceR
       'Automatic continuation requires a newly closed approved obligation, or a changed approved final target plus completed implementation and focused-verification checkpoints, with bound evidence. Source edits alone are insufficient. An unproductive implementation-only handoff receives at most one corrective retry per explicit invocation, consuming the existing budget. These reports never waive full completion or final Gates; actual protected blockers and exhausted budgets stop execution.',
     ],
   };
-  const additionalChecks = batch?.phase === 'convergence' ? state.features.filter(item => item.logicalRoot === feature.logicalRoot
-    && item.id !== feature.id && item.state === 'completed').flatMap(item => item.metadata?.deliveryBatch?.checks ?? []) : [];
+  const producers = batch?.phase === 'convergence' ? state.features.filter(item => item.logicalRoot === feature.logicalRoot
+    && item.id !== feature.id && item.state === 'completed') : [];
+  const additionalChecks = producers.flatMap(item => item.metadata?.deliveryBatch?.checks ?? []);
+  const producerWritePaths = new Map(producers.flatMap(item => (item.metadata?.deliveryBatch?.checks ?? [])
+    .map(check => [digestJson(check), item.metadata?.deliveryBatch?.writePaths ?? []])));
   return bindContinuationVerificationInputs({ continuation, feature, workspaceRoot, excluded, additionalChecks,
     projectFilePolicy:state.metadata?.projectFilePolicy, continuousExecution:state.metadata?.continuousExecution,
-    effectiveCheck: registeredVerificationOutputs(state, project) });
+    effectiveCheck: registeredVerificationOutputs(state, project),
+    removablePathsForCheck: check => [...new Set([...(batch?.writePaths ?? []), ...(producerWritePaths.get(digestJson(check)) ?? [])])] });
 };
 
 /** A partial milestone report is continuation evidence, never final acceptance. */

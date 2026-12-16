@@ -4,7 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { digestJson } from '../src/common/canonical.mjs';
 import { captureWorkspace } from '../src/common/workspace-snapshot.mjs';
-import { assessInterruptedWorkspace, recoverInterruptedWorkspace, readInterruptedWorkspaceDraft } from '../src/application/interrupted-workspace-recovery.mjs';
+import { assessInterruptedWorkspace, recoverInterruptedWorkspace, readInterruptedWorkspaceDraft, settledActiveImplementation } from '../src/application/interrupted-workspace-recovery.mjs';
 import { assessRecoveredImplementationContinuation } from '../src/application/plan-source-compatibility.mjs';
 import { makeFixture } from './test-support.mjs';
 import { verifyInterruptedBaseline, captureAmendmentBaselines } from '../src/application/plan-amendment-baseline.mjs';
@@ -219,5 +219,55 @@ test('a fenced missing or observed terminal Agent preserves only an unsubmitted 
       assert.deepEqual(recovered.submissions, []);
       assert.equal(recovered.features[1].state, 'pending');
     }
+  } finally { await f.cleanup(); }
+});
+
+test('settled active implementation preserves project-local edits across reference lists during H2/H3 recovery', async () => {
+  const f = await fixture();
+  try {
+    const policy = { version: 'project-files/1', mode: 'project-owned', roots: ['src', 'scripts/check.ps1'], protectedPaths: ['src/private'] };
+    f.state.status = 'running';
+    f.state.generation = 1;
+    f.state.events.pop();
+    f.state.metadata.projectFilePolicy = policy;
+    f.state.features[1].state = 'running';
+    f.state.dispatches[0].status = 'assigned';
+    f.state.leases[0].status = 'active';
+    await mkdir(resolve(f.workspace, 'scripts'), { recursive: true });
+    await writeFile(resolve(f.workspace, 'scripts/check.ps1'), 'Write-Output ok');
+    const after = await captureWorkspace(f.workspace);
+    const settledEffect = {
+      ...f.effect,
+      state: 'settled',
+      outcome: {
+        disposition: 'result-observed',
+        agentId: 'agent',
+        observationRequestDigest: H,
+        resultDigest: H,
+      },
+    };
+    assert.ok(settledActiveImplementation(f.state));
+    const assessed = assessInterruptedWorkspace({ state: f.state, before: f.before, after, effect: settledEffect, settledActive: true });
+    assert.deepEqual(assessed.changedFiles, ['scripts/check.ps1', 'src/runtime.txt']);
+    assert.throws(() => assessInterruptedWorkspace({ state: f.state, before: f.before, after,
+      effect: { ...settledEffect, state: 'lease-bound', outcome: null }, settledActive: true }),
+    { code: 'INTERRUPTED_SOURCE_RECOVERY_UNVERIFIED' });
+    const outside = { ...after, files: [...after.files, { path: 'other/outside.txt', sha256: H, size: 1 }] };
+    outside.digest = digestJson(outside.files);
+    assert.throws(() => assessInterruptedWorkspace({ state: f.state, before: f.before, after: outside, effect: settledEffect, settledActive: true }),
+      { code: 'INTERRUPTED_SOURCE_RECOVERY_UNVERIFIED' });
+    const authorityStore = { async transact(projectId, runId, command, update) {
+      const next = structuredClone(f.state);
+      update(next);
+      next.revision++;
+      return { state: next };
+    } };
+    const recovered = await recoverInterruptedWorkspace({ ...f, after, authorityStore, evidenceStore: f.harness.evidenceStore,
+      commandId: 'recover-settled-active', patchReceiptDigest: H, readHostEffect: async () => settledEffect, settledActive: true });
+    assert.equal(recovered.sourceDigest, after.digest);
+    const claim = await readInterruptedWorkspaceDraft({ state: recovered, evidenceStore: f.harness.evidenceStore,
+      readHostEffect: async () => settledEffect, settledActive: true });
+    assert.deepEqual(claim.changedFiles, ['scripts/check.ps1', 'src/runtime.txt']);
+    assert.equal(claim.patchReceiptDigest, H);
   } finally { await f.cleanup(); }
 });

@@ -53,7 +53,7 @@ export const executeScriptRequest = async request => {
   const inventory = await validateScriptRequest(request);
   const root = harnessControlRoot(request.controlRoot);
   const result = await runResourceBounded({ launch: { executable: request.executable, args: request.args, cwd: request.cwd,
-    environment: process.env }, limits: inventory.limits, resourceRoot: resolve(root, '.tmp', 'bounded-processes') });
+    environment: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }, limits: inventory.limits, resourceRoot: resolve(root, '.tmp', 'bounded-processes') });
   return { ...result, shard: request.shard, inputBytes: inventory.inputBytes, inputFiles: inventory.inputFiles,
     policyBinding:inventory.policyBinding??null,inputMode:inventory.inputMode };
 };

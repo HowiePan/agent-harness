@@ -198,3 +198,19 @@ test('partial target handoff selects the next existing owner before a missing th
   assert.equal(final.obligations.length, context.obligations.length);
   assert.equal(s.features[0].state, 'blocked');
 });
+
+test('continuation pinned inputs tolerate Windows Git CRLF checkout expansion without relaxing real edits', async t => {
+  const { s, workspace } = await fixture(t);
+  const rawPlan = await readFile(resolve(workspace, 'plan.json'), 'utf8');
+  const rawInventory = await readFile(resolve(workspace, 'inventory.json'), 'utf8');
+  const lfPlan = `${JSON.stringify(JSON.parse(rawPlan), null, 2)}\n`;
+  const lfInventory = `${JSON.stringify(JSON.parse(rawInventory), null, 2)}\n`;
+  s.features[0].metadata.approvedDeliveryPlan.expandedPlan.sha256 = sha256(lfPlan);
+  s.features[0].metadata.approvedDeliveryPlan.sourceInventory.sha256 = sha256(lfInventory);
+  await writeFile(resolve(workspace, 'plan.json'), lfPlan.replaceAll('\n', '\r\n'), 'utf8');
+  await writeFile(resolve(workspace, 'inventory.json'), lfInventory.replaceAll('\n', '\r\n'), 'utf8');
+  const context = await buildImplementationContinuation(s, s.features[0], workspace);
+  assert.equal(context.obligations.length, 4);
+  await writeFile(resolve(workspace, 'inventory.json'), `${lfInventory} \r\n`.replaceAll('\n', '\r\n'), 'utf8');
+  await assert.rejects(buildImplementationContinuation(s, s.features[0], workspace), { code: 'IMPLEMENTATION_CONTINUATION_INPUT_STALE' });
+});

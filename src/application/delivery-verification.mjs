@@ -7,6 +7,7 @@ import { DEFAULT_PROCESS_OUTPUTS } from '../platform/plugins/execution/managed-o
 import { inspectDeliveryToolchain } from './delivery-toolchain.mjs';
 import { classifyFragmentedDeliveryHandoff } from '../flows/delivery-lifecycle/delivery-feedback.mjs';
 import { assertVerificationReady, completeVerifiedDelivery } from '../platform/execution/delivery-verification-ready.mjs';
+import { markResultCorrection } from '../platform/execution/result-correction.mjs';
 import { envelope } from '../platform/plugins/contracts.mjs';
 import { fingerprintDeliveryPaths, fingerprintSealedFiles, inspectDeliveryPaths } from './delivery-paths.mjs';
 import { assertDeliverySealsMatch, bindDeliverySeals, isDeliverySealFailure } from './delivery-sealed-inputs.mjs';
@@ -35,7 +36,8 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
   const inputBinding = await resolveVerificationInputs({ check: outputBinding?.check ?? approvedCheck, approvedCheck, workspaceRoot,
     deferGeneratedInputs: Boolean(sealError && !outputBinding),
     allowedPaths: inputScope?.allowedPaths ?? [], forbiddenPaths: inputScope?.forbiddenPaths ?? [], excluded,
-    projectFilePolicy:inputScope?.projectFilePolicy,continuousExecution:executionPolicy });
+    projectFilePolicy:inputScope?.projectFilePolicy,continuousExecution:executionPolicy,
+    removablePaths: inputScope?.removablePaths ?? [] });
   let bindingError = null;
   try { assertVerificationBindingStable(pinnedInputBinding, inputBinding); }
   catch (error) {
@@ -90,7 +92,7 @@ export const executeDeliveryCheck = async ({ check: approvedCheck, workspaceRoot
     policyDigest: digestJson({ projectId: sourceContext.projectId, workspaceRoot, declared: sourceContext.policyDigest ?? null }),
     toolchainDigest, environmentDigest, pluginDigest: digestJson(manifest) };
   const cache = new GateCache({ root: dataRoot, controlRoot });
-  const reuse = check.cacheable && !sealedFiles.length && !expectedSealedFiles.length;
+  const reuse = check.cacheable && !sealedFiles.length && !expectedSealedFiles.length && !(inputBinding.removedInputs?.length);
   const candidate = await cache.get(key, { forceFresh: forceFresh || !reuse || Boolean(toolError) });
   let receipt = null;
   let cacheOriginRef = null;
@@ -157,12 +159,16 @@ export const verifyDeliveryBatchResult = async ({ state, feature, dispatch, resu
     const classified = classifyFragmentedDeliveryHandoff(state, feature, result);
     return { result: classified, receipts: [], ...(classified !== result ? { nativeResult: result } : {}) };
   }
-  assert(ready || digestJson([...(result.outputs?.implement?.value?.changedFiles ?? [])].sort()) === digestJson([...result.changedFiles].sort()),
-    'DELIVERY_BATCH_OUTPUT_SOURCE_MISMATCH', 'Typed delivery output must report the same actual source delta as the managed result.');
+  try {
+    assert(ready || digestJson([...(result.outputs?.implement?.value?.changedFiles ?? [])].sort()) === digestJson([...result.changedFiles].sort()),
+      'DELIVERY_BATCH_OUTPUT_SOURCE_MISMATCH', 'Typed delivery output must report the same actual source delta as the managed result.');
+    const claims = new Map((result.checkpoints ?? []).map(item => [item.id, item]));
+    assert(batch.obligationIds.every(id => claims.get(id)?.status === (ready ? 'implemented' : 'completed') && claims.get(id).evidence?.length),
+      'DELIVERY_BATCH_ACCEPTANCE_INCOMPLETE', 'A completed batch requires evidence checkpoints for every assigned obligation.');
+  } catch (error) {
+    throw markResultCorrection(error);
+  }
   const context = dispatch.execution.implementationContinuation;
-  const claims = new Map((result.checkpoints ?? []).map(item => [item.id, item]));
-  assert(batch.obligationIds.every(id => claims.get(id)?.status === (ready ? 'implemented' : 'completed') && claims.get(id).evidence?.length),
-    'DELIVERY_BATCH_ACCEPTANCE_INCOMPLETE', 'A completed batch requires evidence checkpoints for every assigned obligation.');
   const checks = [...batch.checks];
   const originalOwners = new Map(checks.map(check => [check, feature]));
   const sealOwners = new Map();
@@ -215,10 +221,12 @@ export const verifyDeliveryBatchResult = async ({ state, feature, dispatch, resu
       if (!isDeliverySealFailure(error) && error.code !== 'DELIVERY_GENERATED_INPUT_UNAVAILABLE') throw error;
       sealError = { code: error.code, message: error.message };
     }
+    const ownerBatch = originalOwners.get(check)?.metadata?.deliveryBatch;
+    const removablePaths = [...new Set([...(ownerBatch?.writePaths ?? []), ...(batch.writePaths ?? []), ...(result.changedFiles ?? [])])];
     const receipt = await executeCheck({ check, workspaceRoot, excluded: project.workspace.excluded, snapshotWindow,
       expectedSealedFiles, sealError, outputBinding,
       sealingPlanDigest: check.sealInputs?.length && !inheritedFrom ? feature.metadata.deliveryPlanBinding?.planDigest : null,
-      inputScope: { allowedPaths: feature.allowedPaths, forbiddenPaths: feature.forbiddenPaths,projectFilePolicy:state.metadata?.projectFilePolicy },
+      inputScope: { allowedPaths: feature.allowedPaths, forbiddenPaths: feature.forbiddenPaths,projectFilePolicy:state.metadata?.projectFilePolicy, removablePaths },
       pinnedInputBinding,
       evidenceStore, dataRoot, controlRoot, executionPolicy:state.metadata?.continuousExecution, forceFresh: batch.checks.includes(check) && batch.phase === 'convergence'
         ||Boolean(state.metadata?.dependencyRepairs?.some(r=>r.status==='pending'&&r.ownerFeatureId===feature.id

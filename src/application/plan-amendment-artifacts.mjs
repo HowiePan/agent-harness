@@ -3,7 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { assert } from '../common/errors.mjs';
 import { buildImplementationContinuation } from './implementation-continuation.mjs';
 import { DELIVERY_BATCH_POLICY } from '../flows/delivery-lifecycle/delivery-batches.mjs';
-import { digestJson, sha256 } from '../common/canonical.mjs';
+import { digestJson, matchesPinnedTextDigest, sha256 } from '../common/canonical.mjs';
 import { assertNoLinkPath } from '../common/paths.mjs';
 import { parseAmendmentJson, stringifyAmendmentJson } from '../flows/delivery-lifecycle/amendment-json.mjs';
 import { assertAmendmentMembership } from '../flows/delivery-lifecycle/amendment-feature-splits.mjs';
@@ -34,7 +34,7 @@ const readPinned = async (root, ref) => {
   assert((await stat(path)).size <= 128 * 1024 * 1024,
     'PLAN_AMENDMENT_INPUT_TOO_LARGE', 'Amendment input exceeds 128 MiB.');
   const bytes = await readFile(path);
-  assert(sha256(bytes) === ref.sha256, 'PLAN_AMENDMENT_INPUT_STALE', `Pinned input changed: ${ref.path}`);
+  assert(matchesPinnedTextDigest(bytes, ref.sha256), 'PLAN_AMENDMENT_INPUT_STALE', `Pinned input changed: ${ref.path}`);
   return parseAmendmentJson(bytes.toString('utf8').replace(/^\uFEFF/, ''));
 };
 

@@ -1,5 +1,5 @@
 import { decideInterruption, interventionHistory } from './interruption-policy.mjs';
-import { interruptionContext } from './interruption-review.mjs';
+import { interruptionContext, needsProjectLocalScopeClarification } from './interruption-review.mjs';
 import { isExecutionComplete } from '../kernel/intervention.mjs';
 import { coordinationRecoveryDirective } from './coordination-recovery.mjs';
 import {executionFault} from './execution-fault.mjs';
@@ -38,7 +38,8 @@ export const sealInterruptionOutcome = async (context, api, plan, result, onProg
   const contractChangeVerified = assessment?.disposition === 'blocked' && Boolean(assessment.evidenceRef) && Boolean(reviewFeature)
     && assessment.assessment.contractReviewVerified === true && assessment.assessment.issues.length === 0
     && assessment.assessment.boundaries.some(boundary => boundary.classification === 'contract-change')
-    && !dependencyStopFeedback(state, reviewFeature, sourceSubmission, review.result.outputs?.diagnosis?.value).length;
+    && !dependencyStopFeedback(state, reviewFeature, sourceSubmission, review.result.outputs?.diagnosis?.value).length
+    && !needsProjectLocalScopeClarification(state, reviewFeature, feature, sourceSubmission, review.result.outputs?.diagnosis?.value);
   const evidenceStore = context.evidenceStore ?? api.evidenceStore;
   const outputInspection = !state?.metadata?.operatorStop?.requested && input.facts.recordedPrerequisite
     ? await inspectBlockedVerificationOutput({ state, feature, evidenceStore, authorityStore: context.authorityStore,

@@ -39,11 +39,57 @@ const diagnosedExternalPrerequisite = (value, blocked) => value?.conclusion === 
     && value.contractReview?.alternatives?.some(alternative => alternative.actionId === action.id
       && alternative.state === 'protected' && alternative.attemptSubmissionIds?.includes(blocked.submissionId)));
 
+/** Accept an earlier contract-change diagnosis only when a verified follow-up
+ *  correction diagnostic was abandoned unleased by ordinary-resume. */
+const interruptedContractChangeDiagnosis = ({ state, auxiliary, feature, blocked, diagnostic, row }) => {
+  const value = diagnostic?.result?.outputs?.diagnosis?.value;
+  if (row.state !== 'completed' || row.allowedPaths?.length !== 0 || diagnostic?.result?.status !== 'completed'
+    || value?.conclusion !== 'contract-change' || !Array.isArray(value.repairPaths) || value.repairPaths.length === 0
+    || !value.repairPaths.every(path => path === 'harness.json'
+      || feature.allowedPaths.some(root => path === root || path.startsWith(`${root}/`)))
+    || !value.contractReview?.alternatives?.some(alt => alt.state === 'protected'
+      && alt.attemptSubmissionIds?.includes(blocked.submissionId))) return false;
+  const assessed = state.decisions?.some(decision => decision.id === `intervention-assessed/${diagnostic.submissionId}`
+    && decision.decision === 'verified'
+    && decision.assessment?.disposition === 'correction-required'
+    && decision.assessment?.contractReviewVerified === true
+    && Array.isArray(decision.assessment?.issues) && decision.assessment.issues.length > 0
+    && decision.assessment.issues.every(issue => issue.code === 'REPAIR_SCOPE_EXPANSION' && issue.path === 'harness.json'));
+  if (!assessed) return false;
+  const contract = featureContractDigest(feature);
+  return state.features.some(followUp => auxiliary.has(followUp.id) && followUp.state === 'pending' && !followUp.submissionId
+    && followUp.metadata?.intervention?.sourceFeatureId === feature.id
+    && followUp.metadata.intervention.sourceSubmissionId === blocked.submissionId
+    && followUp.metadata.intervention.sourceDigest === state.sourceDigest
+    && followUp.metadata.intervention.contractDigest === contract
+    && (followUp.metadata.intervention.correctionOf === diagnostic.submissionId
+      || state.metadata?.interruptionLedger?.some(entry => entry.id === followUp.id
+        && entry.correctionOf === diagnostic.submissionId))
+    && state.dispatches.some(dispatch => dispatch.featureId === followUp.id && dispatch.status === 'superseded'
+      && !state.leases.some(lease => lease.dispatchId === dispatch.dispatchId)
+      && state.recoveryArchives?.some(archive => archive.mode === 'ordinary-resume'
+        && archive.generation === dispatch.generation)));
+};
+
+const verifiedInScopeContractChange = ({ state, feature, blocked, diagnostic, row, value }) =>
+  row?.state === 'completed' && row.allowedPaths?.length === 0 && diagnostic?.result?.status === 'completed'
+  && value?.conclusion === 'contract-change' && Array.isArray(value.repairPaths)
+  && (value.repairPaths.length === 0 || (
+    (feature.allowedPaths ?? []).length > 0
+    && value.repairPaths.every(path => feature.allowedPaths.some(root => path === root || path.startsWith(`${root}/`)))
+    && state.decisions?.some(decision => decision.id === `intervention-assessed/${diagnostic.submissionId}`
+      && decision.decision === 'verified'
+      && decision.assessment?.disposition === 'blocked'
+      && decision.assessment?.contractReviewVerified === true)
+    && value.contractReview?.alternatives?.some(alt => alt.state === 'protected'
+      && alt.attemptSubmissionIds?.includes(blocked.submissionId))
+  ));
+
 const matchesCarriedFinding = (finding, saved) => {
   const original = saved?.openFindings?.find(row => row.id === finding.id);
-  const review = saved?.rejectedReview?.submission;
+  const reviews = [saved?.rejectedReview?.submission, ...(saved?.priorRejectedReviews ?? []).map(row => row.submission)].filter(Boolean);
   return original?.status === 'open' && finding.status === 'open'
-    && typeof finding.openedAt === 'string' && review?.result?.findings?.some(row => row.id === finding.id)
+    && typeof finding.openedAt === 'string' && reviews.some(review => review?.result?.findings?.some(row => row.id === finding.id))
     && digestJson(finding) === digestJson(validateFinding({ ...original, source: 'authority-snapshot', openedAt: finding.openedAt }));
 };
 
@@ -105,8 +151,8 @@ export const rejectedAmendmentDraftEvidence = state => {
       const value = diagnostic?.result?.outputs?.diagnosis?.value;
       const external = prerequisiteKey && !priorPrerequisites.includes(prerequisiteKey)
         && diagnosedExternalPrerequisite(value, blocked);
-      const scopeChange = value?.conclusion === 'contract-change' && value.repairPaths?.length === 0
-        && row.state === 'completed' && row.allowedPaths?.length === 0 && diagnostic?.result?.status === 'completed';
+      const scopeChange = verifiedInScopeContractChange({ state, feature, blocked, diagnostic, row, value })
+        || interruptedContractChangeDiagnosis({ state, auxiliary, feature, blocked, diagnostic, row });
       const valid = spec.sourceFeatureId === feature.id && spec.sourceSubmissionId === blocked.submissionId
         && spec.sourceDigest === state.sourceDigest && spec.contractDigest === featureContractDigest(feature)
         && value?.sourceSubmissionId === spec.sourceSubmissionId && value.contractDigest === spec.contractDigest
@@ -150,18 +196,32 @@ export const rejectedAmendmentDraftEvidence = state => {
         && dispatch.submissionId === row.submissionId))) return null;
   // A review can reaffirm a carried Finding without opening a duplicate.
   const openFindings = (state.findings ?? []).filter(row => row.status !== 'resolved');
-  const carried = scopeDiagnosis && openFindings.length > 0 && openFindings.every(row =>
-    decision.findings.includes(row.id) && matchesCarriedFinding(row, priorDraft));
-  if (!carried && openFindings.some(row => row.status !== 'open' || typeof row.openedAt !== 'string'
-    || !(review.result.findings ?? []).some(intent => digestJson(row) === digestJson(validateFinding({
+  const matchesNewFinding = row => row.status === 'open' && typeof row.openedAt === 'string'
+    && (review.result.findings ?? []).some(intent => digestJson(row) === digestJson(validateFinding({
       ...intent, source: 'review', featureId: review.featureId, evidenceRefs: review.evidenceRefs,
       status: 'open', openedAt: row.openedAt,
-    }))))) return null;
+    })));
+  const decisionFindingIds = new Set((decision.findings ?? []).map(item => typeof item === 'string'
+    ? /^([A-Za-z0-9][A-Za-z0-9._/-]*)(?:$|\s+\[P[0-3]\](?::|\s|$))/.exec(item)?.[1] ?? item
+    : item?.id).filter(Boolean));
+  const isCarriedFinding = row => Boolean(scopeDiagnosis) && decisionFindingIds.has(row.id)
+    && matchesCarriedFinding(row, priorDraft);
+  if (openFindings.some(row => !isCarriedFinding(row) && !matchesNewFinding(row))) return null;
+  const hasCarried = openFindings.some(isCarriedFinding);
+  const allCarriedOnly = hasCarried && openFindings.every(isCarriedFinding);
+  const priorOriginEntry = hasCarried && !allCarriedOnly ? {
+    submissionId: priorDraft.rejectedReview.submissionId,
+    evidenceRefs: priorDraft.rejectedReview.evidenceRefs,
+    originRunId: priorDraft.rejectedReview.originRunId ?? revision.replacesAmendment.runId,
+    submission: priorDraft.rejectedReview.submission,
+  } : null;
+  const priorRejectedReviews = priorOriginEntry ? [priorOriginEntry, ...(priorDraft.priorRejectedReviews ?? [])] : [];
   return { planner, review, blocked, openFindings,
     ...(reconciliationBlocked ? { reviewRoundsUsed: rounds } : {}),
     ...(scopeDiagnosis ? { scopeDiagnosis } : {}),
-    ...(carried ? { findingOrigin: { ...priorDraft.rejectedReview,
+    ...(allCarriedOnly ? { findingOrigin: { ...priorDraft.rejectedReview,
       originRunId: priorDraft.rejectedReview.originRunId ?? revision.replacesAmendment.runId } } : {}),
+    ...(priorRejectedReviews.length ? { priorRejectedReviews } : {}),
     ...(externalDiagnosis ? { externalDiagnosis } : {}),
     ...(providerFailure ? { providerFailure, earlierPlanners: submitted.filter(row => row !== planner
       && stage(row) === 'version-planning' && row.result?.status === 'completed') } : {}),
@@ -179,6 +239,7 @@ const preserveRejectedDraft = evidence => ({ acceptance: 'unaccepted-requires-pl
   rejectedReview: structuredClone(evidence.findingOrigin ?? { submissionId: evidence.review.submissionId, evidenceRefs: evidence.review.evidenceRefs,
     value: structuredClone(evidence.review.result.outputs['plan-review'].value),
     ...(evidence.openFindings.length ? { submission: structuredClone(evidence.review) } : {}) }),
+  ...(evidence.priorRejectedReviews?.length ? { priorRejectedReviews: structuredClone(evidence.priorRejectedReviews) } : {}),
   ...(evidence.findingOrigin ? { latestRejectedReview: { submissionId: evidence.review.submissionId,
     evidenceRefs: [...evidence.review.evidenceRefs], value: structuredClone(evidence.review.result.outputs['plan-review'].value),
     checkpoints: structuredClone(evidence.review.result.checkpoints ?? []) } } : {}),
@@ -224,13 +285,13 @@ export const diagnosedAmendmentScopeEvidence = state => {
     || !local && open.some(row => !matchesCarriedFinding(row, saved))) return null;
   // Use the latest diagnostic, including any bounded correction; an earlier
   // scope-expanding repairPaths claim cannot override its corrected outcome.
-  const diagnostic = state.submissions.findLast(row => !row.supersededAt && auxiliary.has(row.featureId));
+  const diagnostic = local?.scopeDiagnosis ?? state.submissions.findLast(row => !row.supersededAt && auxiliary.has(row.featureId));
   const probe = state.features.find(row => row.id === diagnostic?.featureId), spec = probe?.metadata.intervention;
   const value = diagnostic?.result?.outputs?.diagnosis?.value;
   if (probe?.state !== 'completed' || probe.allowedPaths?.length !== 0 || diagnostic?.result?.status !== 'completed'
     || spec.sourceFeatureId !== feature.id || spec.sourceSubmissionId !== blocked.submissionId
     || spec.sourceDigest !== state.sourceDigest || spec.contractDigest !== featureContractDigest(feature)
-    || value?.conclusion !== 'contract-change' || value.repairPaths?.length !== 0
+    || value?.conclusion !== 'contract-change' || (!verifiedInScopeContractChange({ state, feature, blocked, diagnostic, row: probe, value }) && diagnostic !== local?.scopeDiagnosis)
     || value.sourceSubmissionId !== blocked.submissionId || value.contractDigest !== spec.contractDigest
     || diagnostic.changedFiles?.length !== 0 || diagnostic.inputSourceDigest !== state.sourceDigest
     || diagnostic.outputSourceDigest !== state.sourceDigest || !committed(diagnostic)) return null;
@@ -276,12 +337,36 @@ export const incompleteAmendmentDraft = state => {
     || state.features.some(row => !isBoundIntervention(state, row)
       && row !== planners[0] && !(row.metadata?.stage === 'plan-review' && row.state === 'pending'))) return false;
   const last = state.submissions.findLast(row => row.featureId === planners[0].id && !row.supersededAt);
-  return Boolean(last && last.result?.failureClass === 'planning-incomplete'
+  return Boolean(last && ['planning-incomplete', 'environment-blocker'].includes(last.result?.failureClass)
     && ['failed', 'blocked'].includes(last.result.status) && last.outputSourceDigest === state.sourceDigest
     && digestJson(last.result.blocker) === digestJson(planners[0].blocker)
     && last.evidenceRefs?.length && last.submissionDigest === digestJson(withoutKeys(last, ['submissionDigest']))
     && state.dispatches.some(row => row.dispatchId === last.dispatchId && row.status === 'committed'
       && row.submissionId === last.submissionId));
+};
+
+const diagnosedExternalToolchainExpansion = state => {
+  if (!incompleteAmendmentDraft(state)) return false;
+  const planner = state.features.find(row => row.metadata?.stage === 'version-planning');
+  const blocked = state.submissions.findLast(row => row.featureId === planner?.id && !row.supersededAt);
+  if (!blocked || blocked.result?.failureClass !== 'environment-blocker' || blocked.result?.blocker?.kind !== 'toolchain') return false;
+  const auxiliary = new Set(state.features.filter(row => isBoundIntervention(state, row)).map(row => row.id));
+  return state.features.filter(row => auxiliary.has(row.id)).some(row => {
+    const spec = row.metadata?.intervention;
+    const diagnostic = state.submissions.find(item => item.submissionId === row.submissionId);
+    const value = diagnostic?.result?.outputs?.diagnosis?.value;
+    return row.state === 'completed' && row.allowedPaths?.length === 0
+      && spec?.sourceFeatureId === planner.id && spec.sourceSubmissionId === blocked.submissionId
+      && spec.sourceDigest === state.sourceDigest && spec.contractDigest === featureContractDigest(planner)
+      && diagnostic?.result?.status === 'completed' && diagnostic.changedFiles?.length === 0
+      && diagnostic.inputSourceDigest === state.sourceDigest && diagnostic.outputSourceDigest === state.sourceDigest
+      && diagnostic.evidenceRefs?.length
+      && diagnostic.submissionDigest === digestJson(withoutKeys(diagnostic, ['submissionDigest']))
+      && state.dispatches.some(item => item.dispatchId === diagnostic.dispatchId
+        && item.status === 'committed' && item.submissionId === diagnostic.submissionId)
+      && value?.sourceSubmissionId === blocked.submissionId && value.contractDigest === spec.contractDigest
+      && value.conclusion === 'external-prerequisite' && value.repairPaths?.length === 0;
+  });
 };
 
 const repairableRejectedDraft = state => {
@@ -346,10 +431,21 @@ const extendsScope = (state, after) => {
       const match = /^\/proposedFeatures\/(0|[1-9][0-9]*)\/deliveryBatches$/.exec(path);
       return match && ownsIncompleteProposal(revision.parentPlan?.proposedFeatures?.[Number(match[1])]);
     });
+    const addedFeatures = same(before.featureIds, after.featureIds.slice(0, before.featureIds.length))
+      ? after.featureIds.slice(before.featureIds.length) : [];
+    const coversProposalBatch = (pointers, index) => pointers.includes('/proposedFeatures')
+      || pointers.includes(`/proposedFeatures/${index}`)
+      || pointers.includes(`/proposedFeatures/${index}/deliveryBatches`);
+    const coveredExpansion = added.length === 0 && addedFeatures.length > 0 && addedFeatures.every(id => {
+      const index = (revision.parentPlan?.proposedFeatures ?? []).findIndex(item => item.id === id);
+      return index >= 0 && ownsIncompleteProposal(revision.parentPlan.proposedFeatures[index])
+        && coversProposalBatch(before.planPointers, index)
+        && before.documents.every(doc => coversProposalBatch(doc.allowedPointers, index));
+    });
     const commandCorrection = sameFeatures && diagnosed.preservedDraft.latestRejectedReview
       && same(before.planPointers, after.planPointers.slice(0, before.planPointers.length))
       && ownsIncompleteProposal(batchCheckCommandCorrection({ added, before, revision }));
-    if (!wholeBatches && !commandCorrection) return false;
+    if (!wholeBatches && !commandCorrection && !coveredExpansion) return false;
     return before.documents.every((doc, index) => {
       const next = after.documents[index];
       return next && same(next.allowedPointers.filter(path => !doc.allowedPointers.includes(path)).sort(), [...added].sort())
@@ -357,7 +453,7 @@ const extendsScope = (state, after) => {
     });
   };
   const expandsFeatures = () => (isBlockedAmendmentDraft(state) && !state.metadata.unacceptedPlanningResult
-    && !state.submissions.some(row => row.changedFiles?.length) || batchCorrection())
+    && !state.submissions.some(row => row.changedFiles?.length) || batchCorrection() || diagnosedExternalToolchainExpansion(state))
     && !state.decisions?.some(row => row.id === 'implementation-plan-approved' && row.decision === 'approved')
     && after.featureIds.length > before.featureIds.length
     && same(before.featureIds, after.featureIds.slice(0, before.featureIds.length))
@@ -417,7 +513,8 @@ export const selectAmendmentRetry = ({ states, intent, parentRunId, parentPlanDi
     && diagnosedPreparationRepair(prior, scope);
   assert((isBlockedAmendmentDraft(prior) || sameRequest && returned || sameRequest && runtimeChanged && repairableRejectedDraft(prior)
     || preparationRepair
-    || !sameRequest && idle(prior) && prior.status === 'ready' && diagnosedAmendmentScopeEvidence(prior))
+    || !sameRequest && idle(prior) && prior.status === 'ready'
+      && (diagnosedAmendmentScopeEvidence(prior) || diagnosedExternalToolchainExpansion(prior)))
     && prior.metadata.commandIntent.selector === intent.selector
     && revision.parentRunId === parentRunId && revision.parentPlanDigest === parentPlanDigest
     && (!providerFailure || sameRequest && runtimeChanged)
@@ -445,7 +542,8 @@ export const matchesAmendmentRetry = (state, plan) => {
   return Boolean(ref && ref.runId === state.runId && ref.revision === state.revision
     && ref.authorityDigest === state.authorityDigest && ref.lifecyclePlanDigest === state.metadata.lifecyclePlanDigest
     && ref.sourceDigest === state.sourceDigest && (isBlockedAmendmentDraft(state)
-      || idle(state) && ['ready', 'superseded'].includes(state.status) && diagnosedAmendmentScopeEvidence(state)
+      || idle(state) && ['ready', 'superseded'].includes(state.status)
+        && (diagnosedAmendmentScopeEvidence(state) || diagnosedExternalToolchainExpansion(state))
       || runtimeRepair && repairableRejectedDraft(state) || returned)
     && digestJson(ref.preservedDraft ?? null) === digestJson(preservedDraft(state))
     && state.metadata.commandIntent.selector === plan.intent.selector

@@ -25,7 +25,7 @@ export const optionalImplementationCarryoverPlan = input => {
 };
 import { assertPlanningReplacementScope, developmentRecoveryArguments, isPlanningRecovery } from './development-planning-recovery.mjs';
 import { hasUnleasedNativeFence, recoverInterruptedWorkspace, readInterruptedWorkspaceDraft,
-  requestedUnleasedImplementation } from './interrupted-workspace-recovery.mjs';
+  requestedUnleasedImplementation, settledActiveImplementation } from './interrupted-workspace-recovery.mjs';
 import { approvedBudgetExtensionProgress, approvedPostPatchBudgetProgress } from './development-budget-migration.mjs';
 import { environmentBlockedFeatures, reviewDevelopmentEnvironment } from './development-environment-review.mjs';
 import { reviewDevelopmentHostCheck } from './development-host-check-review.mjs';
@@ -505,11 +505,13 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
     'Output binding maintenance requires its own recovery operation.');
   const unleased = receipt && !sourceRecovery && !environmentReview && ['H2', 'H3'].includes(receipt.level)
     && Boolean(requestedUnleasedImplementation(state));
+  const settledActive = receipt && !sourceRecovery && !environmentReview && !unleased && ['H2', 'H3'].includes(receipt.level)
+    && Boolean(settledActiveImplementation(state));
   if (state.metadata.commandIntent.action === 'implement'
-    && receipt && (unleased || state.events.at(-1)?.type === 'run.recovered' && state.events.at(-1).mode === 'ordinary-resume'))
+    && receipt && (unleased || settledActive || state.events.at(-1)?.type === 'run.recovered' && state.events.at(-1).mode === 'ordinary-resume'))
     state = await recoverInterruptedWorkspace({ state, project, authorityStore: harness.authorityStore,
     evidenceStore: harness.evidenceStore, controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
-    commandId: `${commandId}.interrupted-source`, patchReceiptDigest: receipt.receiptDigest, unleased });
+    commandId: `${commandId}.interrupted-source`, patchReceiptDigest: receipt.receiptDigest, unleased, settledActive });
   const extension = selectDevelopmentRecoveryExtension({ state, intent, project, installedExtensions });
   if(environmentReview?.kind==='delivery-coordination-review') {
     onEnvironmentProgress?.({phase:'coordination-input-preflight',status:'checking',runId});

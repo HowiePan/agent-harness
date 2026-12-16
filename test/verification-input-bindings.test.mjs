@@ -86,3 +86,47 @@ test('Host fingerprints resolved sources and manifest proof, reuses genuine evid
   assert.equal(drift.executorReceipt.payload.environmentError.code, 'DELIVERY_INPUT_BINDING_DRIFT');
   assert.doesNotMatch(drift.executorReceipt.payload.stderr, /MUST_NOT_RUN/);
 });
+
+test('project-owned verification permits removed batch-owned non-sealed inputs while rejecting sealed, command, manifest and legacy removals', async t => {
+  const f = await fixture(t);
+  await mkdir(resolve(f.workspace, 'engine/src'), { recursive: true });
+  await writeFile(resolve(f.workspace, 'engine/src/mod.rs'), 'pub mod kept;\n');
+  await writeFile(resolve(f.workspace, 'engine/src/old_test.rs'), 'fn old() {}\n');
+  await writeFile(resolve(f.workspace, 'verify_compile.mjs'), "import { existsSync } from 'node:fs'; import assert from 'node:assert/strict'; assert.equal(existsSync('engine/src/old_test.rs'), false);");
+  const projectFilePolicy = { version: 'project-files/1', mode: 'project-owned', roots: ['engine', 'verify_compile.mjs'], protectedPaths: ['.git', '.agent-harness-data'], artifactRoots: [] };
+  const compileCheck = { id: 'compile', command: [process.execPath, 'verify_compile.mjs'],
+    inputs: ['engine/Cargo.toml', 'engine/src/mod.rs', 'engine/src/old_test.rs', 'verify_compile.mjs'], outputs: [],
+    covers: ['compile'], executionClass: 'deterministic-process', cacheable: true, toolchainFiles: [process.execPath] };
+  const preDelete = await resolveVerificationInputs({ check: compileCheck, workspaceRoot: f.workspace,
+    projectFilePolicy, removablePaths: ['engine/src/old_test.rs'] });
+  assert.deepEqual(preDelete.missingInputs, []);
+  assert.equal(preDelete.removedInputs, undefined);
+  await unlink(resolve(f.workspace, 'engine/src/old_test.rs'));
+  const postDelete = await resolveVerificationInputs({ check: compileCheck, workspaceRoot: f.workspace,
+    projectFilePolicy, removablePaths: ['engine/src/old_test.rs'] });
+  assert.deepEqual(postDelete.missingInputs, []);
+  assert.deepEqual(postDelete.removedInputs, ['engine/src/old_test.rs']);
+  assertVerificationBindingStable(preDelete, postDelete);
+  const receipt = await executeDeliveryCheck({ check: compileCheck, workspaceRoot: f.workspace,
+    inputScope: { allowedPaths: ['engine'], projectFilePolicy, removablePaths: ['engine/src/old_test.rs'] },
+    pinnedInputBinding: preDelete, dataRoot: f.dataRoot, controlRoot: f.harness.controlRoot,
+    evidenceStore: f.harness.evidenceStore, sourceContext: { projectId: f.projectId, runId: 'fixture-removed', epoch: 1, generation: 1 } });
+  assert.equal(receipt.status, 'passed');
+  assert.equal(receipt.cacheHit, false);
+  const rerun = await executeDeliveryCheck({ check: compileCheck, workspaceRoot: f.workspace,
+    inputScope: { allowedPaths: ['engine'], projectFilePolicy, removablePaths: ['engine/src/old_test.rs'] },
+    pinnedInputBinding: postDelete, dataRoot: f.dataRoot, controlRoot: f.harness.controlRoot,
+    evidenceStore: f.harness.evidenceStore, sourceContext: { projectId: f.projectId, runId: 'fixture-removed', epoch: 1, generation: 1 } });
+  assert.equal(rerun.status, 'passed');
+  assert.equal(rerun.cacheHit, false);
+  for (const [label, opts] of [
+    ['legacy-without-policy', { check: compileCheck, allowedPaths: ['engine', 'verify_compile.mjs'], removablePaths: ['engine/src/old_test.rs'] }],
+    ['not-in-removablePaths', { check: compileCheck, projectFilePolicy, removablePaths: ['engine/src/mod.rs'] }],
+    ['sealed-input', { check: { ...compileCheck, sealInputs: ['engine/src/old_test.rs'] }, projectFilePolicy, removablePaths: ['engine/src/old_test.rs'] }],
+    ['command-referenced', { check: { ...compileCheck, command: [process.execPath, 'verify_compile.mjs', 'engine/src/old_test.rs'] }, projectFilePolicy, removablePaths: ['engine/src/old_test.rs'] }],
+    ['zero-existing-inputs', { check: { ...compileCheck, inputs: ['engine/src/old_test.rs'] }, projectFilePolicy, removablePaths: ['engine/src/old_test.rs'] }],
+  ]) {
+    const blocked = await resolveVerificationInputs({ workspaceRoot: f.workspace, ...opts });
+    assert.deepEqual(blocked.missingInputs, ['engine/src/old_test.rs'], label);
+  }
+});

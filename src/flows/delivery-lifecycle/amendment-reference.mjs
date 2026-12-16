@@ -2,7 +2,7 @@ import { openSync, closeSync, fstatSync, readSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { assert } from '../../common/errors.mjs';
 import { assertNoLinkPath } from '../../common/paths.mjs';
-import { sha256 } from '../../common/canonical.mjs';
+import { matchesPinnedTextDigest } from '../../common/canonical.mjs';
 import { parseAmendmentJson } from './amendment-json.mjs';
 
 /** Read a fixed delta on demand; the complete derived plan never enters the result port. */
@@ -27,7 +27,7 @@ export const readAmendmentDeltaFile = (path, expectedDigest) => {
     assert(length === info.size && fstatSync(fd).size === info.size,
       'PLAN_AMENDMENT_INPUT_STALE', 'The pinned delta changed during reading.');
     const bytes = buffer.subarray(0, length);
-    if (expectedDigest) assert(sha256(bytes) === expectedDigest,
+    if (expectedDigest) assert(matchesPinnedTextDigest(bytes, expectedDigest),
       'PLAN_AMENDMENT_INPUT_STALE', 'The pinned delta bytes changed.');
     return parseAmendmentJson(bytes.toString('utf8').replace(/^\uFEFF/, ''));
   } finally { closeSync(fd); }

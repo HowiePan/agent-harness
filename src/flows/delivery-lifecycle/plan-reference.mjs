@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
-import { sha256 } from '../../common/canonical.mjs';
+import { matchesPinnedTextDigest } from '../../common/canonical.mjs';
 import { assert } from '../../common/errors.mjs';
 import { assertJsonSchema } from '../../common/json-schema.mjs';
 import { assertFeatureFileAccess, withinOriginalFeatureScope } from '../../common/project-file-policy.mjs';
@@ -42,7 +42,7 @@ export const readPlanReferenceFile = (path, expectedDigest) => {
   assert(!stat.isSymbolicLink() && stat.isFile(), 'PLAN_REFERENCE_INVALID', 'Plan reference must resolve to a regular file.');
   assert(stat.size <= MAX_PLAN_FILE_BYTES, 'PLAN_REFERENCE_TOO_LARGE', 'Plan reference file exceeds the 16 MiB limit.');
   const bytes = readFileSync(path);
-  assert(bytes.length === stat.size && sha256(bytes) === expectedDigest,
+  assert(bytes.length === stat.size && matchesPinnedTextDigest(bytes, expectedDigest),
     'PLAN_REFERENCE_INPUT_STALE', 'Plan reference file does not match its pinned SHA-256 digest.');
   let parsed;
   try { parsed = JSON.parse(bytes.toString('utf8')); } catch (error) {

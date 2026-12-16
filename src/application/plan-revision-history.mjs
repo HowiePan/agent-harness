@@ -73,6 +73,7 @@ export const readPlanRevisionHistory = async (store, projectId, intent) => {
     const revision = state.metadata?.planRevision;
     for (const ancestor of [revision?.parentRunId, revision?.replacesAmendment?.runId,
       revision?.replacesAmendment?.preservedDraft?.rejectedReview?.originRunId,
+      ...(revision?.replacesAmendment?.preservedDraft?.priorRejectedReviews ?? []).map(row => row.originRunId),
       ...(revision?.implementationBaselines ?? []).flatMap(row => [row.runId, ...(row.retirementChain ?? [])])]) {
       if (ancestor) requested.add(ancestor);
     }

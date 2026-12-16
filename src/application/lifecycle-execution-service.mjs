@@ -1,6 +1,6 @@
 import { assert } from '../common/errors.mjs';
 import { submissionAttempt } from '../kernel/attempt-budget.mjs';
-import { continuousPolicy } from '../common/continuous-execution.mjs';
+import { continuousPolicy, executionBudgetBlocked } from '../common/continuous-execution.mjs';
 import {taskFailureStreak} from '../common/task-repetition.mjs';
 import { selectBlockedResumeFeature } from './lifecycle-resume.mjs';
 import { inspectDevelopmentHostCheckReview } from './development-host-check-review.mjs';
@@ -13,7 +13,9 @@ import { ProjectGateRunner, runPendingFeatureGates } from '../platform/workflow/
 import { isVisibleHostAdapter } from '../platform/plugins/runtime/visible-host-adapter.mjs';
 import { canonicalize, digestJson, sha256 } from '../common/canonical.mjs';
 import { assertInside, assertNoLinkPath } from '../common/paths.mjs';
-import { assertFeatureFileAccess } from '../common/project-file-policy.mjs';
+import { assertFeatureFileAccess, readOnlyFeature, withinOriginalFeatureScope } from '../common/project-file-policy.mjs';
+import { repairDependencyCandidates } from '../kernel/diagnostic-repair-actions.mjs';
+import { inheritedDependencySubjects } from '../kernel/inherited-dependency-repair.mjs';
 import { sharedWorkspaceLimit, executionAccessOf, SERIAL_ACCESS_FALLBACK } from '../common/execution-access.mjs';
 import { resolve } from 'node:path';
 import { atomicWrite } from '../kernel/atomic-io.mjs';
@@ -108,6 +110,34 @@ const safeQualityScopePaths = (feature, blocker, workspaceRoot) => {
     return candidates;
   } catch { return []; }
 };
+export const shouldRetryProjectLocalScope = ({ feature, result, state, workspaceRoot = null }) => {
+  const policy = state.metadata?.projectFilePolicy;
+  if (policy?.mode !== 'project-owned' || feature?.metadata?.stage !== 'implementation'
+    || readOnlyFeature(feature) || feature.metadata?.inheritedDependencyRepair
+    || result?.status !== 'blocked' || result.failureClass !== 'scope-blocker'
+    || result.blocker?.kind !== 'scope' || result.blocker?.code === 'EXECUTION_ACCESS_EXPANSION_REQUIRED') return [];
+  const candidates = [...new Set(result.blocker?.repairCandidatePaths ?? [])];
+  if (!candidates.length || !candidates.some(path => !withinOriginalFeatureScope(feature, path))) return [];
+  for (const path of candidates) {
+    try { assertFeatureFileAccess({ feature, policy, path, workspaceRoot }); }
+    catch { return []; }
+  }
+  const current = state.features.find(item => item.id === feature.id);
+  const submission = state.submissions?.findLast(item => item.featureId === feature.id && !item.supersededAt);
+  const attempt = submission && submissionAttempt(state, current ?? feature, submission);
+  if (current?.state !== 'blocked' || !attempt || attempt.exhausted || executionBudgetBlocked(state, current)) return [];
+  if (continuousPolicy(state) && taskFailureStreak(state, current) >= continuousPolicy(state).recovery.sameStrategyFailures) return [];
+  const tag = `project-local-scope-reopen:${state.sourceDigest}`;
+  if (state.events?.some(event => event.type === 'feature.reopened' && event.featureId === feature.id && event.reason?.includes(tag))) return [];
+  const completedOwners = [
+    ...repairDependencyCandidates(state, current, { transitive: true })
+      .filter(owner => owner.state === 'completed' && owner.metadata?.stage === 'implementation'),
+    ...inheritedDependencySubjects(state, current)
+      .map(({ proposal }) => ({ ...proposal, forbiddenPaths: proposal.forbiddenPaths ?? [] })),
+  ];
+  if (completedOwners.some(owner => candidates.some(path => withinOriginalFeatureScope(owner, path)))) return [];
+  return candidates;
+};
 export const shouldRetryImplementationVerificationPath = ({ feature, result, state }) => {
   if (feature?.metadata?.stage !== 'implementation' || result?.status !== 'blocked' || result.failureClass !== 'verification-path-prohibited') return false;
   const candidates = result.blocker?.repairCandidatePaths;
@@ -194,8 +224,19 @@ const finishExhaustedQualityRun = async (api, plan, state, commandId, reason) =>
 };
 
 const rejectVisibleResult = ({ error, result, receipt, runtimeReceipt, agentId, dispatchId, packetDigest }) => {
-  const fields = (error.details?.errors ?? []).slice(0, 8);
-  const summary = `Agent result rejected by ${error.code}: ${error.message}${error.details?.reason ? ` (${error.details.reason})` : ''}${fields.length ? ` Validation details: ${JSON.stringify(fields)}` : ''}${error.code === 'RESULT_OUTPUT_VALUE_SCHEMA_INVALID' ? ' Correct the reported fields against the declared output value Schema; preserve the original native result as rejected evidence.' : error.code.startsWith('RESULT_OUTPUT_') ? ' Return the full declared outputs in the native JSON result itself; a path to a JSON file is not a typed output.' : ''}`;
+  const fields = (error.details?.errors ?? []).slice(0, 12);
+  const remediationHint = error.code === 'RESULT_CHANGED_FILES_MISMATCH'
+    ? ' Actual workspace edits from the rejected attempt have been preserved in Authority. On this result-only correction, inspect the current workspace without inventing unnecessary code edits, report changedFiles: [] (or only new byte changes made in this correction attempt), and omit stale scopeAdjustments.'
+    : error.code === 'PROJECT_SCOPE_ADJUSTMENT_INVALID' || error.code === 'PROJECT_SCOPE_EXPLANATION_REQUIRED'
+      ? ' Report scopeAdjustments only for paths actually modified in this attempt and provide a non-empty reason linking each adjustment to current acceptance.'
+      : error.code === 'DELIVERY_BATCH_ACCEPTANCE_INCOMPLETE' || error.code === 'DELIVERY_BATCH_OUTPUT_SOURCE_MISMATCH'
+        ? ' Provide evidence-backed checkpoints for every assigned obligation ID and keep typed output changedFiles aligned with actual changedFiles.'
+        : error.code === 'RESULT_OUTPUT_VALUE_SCHEMA_INVALID'
+          ? ' Correct the reported fields against the declared output value Schema; preserve the original native result as rejected evidence.'
+          : error.code.startsWith('RESULT_OUTPUT_')
+            ? ' Return the full declared outputs in the native JSON result itself; a path to a JSON file is not a typed output.'
+            : '';
+  const summary = `Agent result rejected by ${error.code}: ${error.message}${error.details?.reason ? ` (${error.details.reason})` : ''}${fields.length ? ` Validation details: ${JSON.stringify(fields)}` : ''}${remediationHint}`;
   const body = {
     kind: 'result-rejected-receipt', version: '1.0', agentId, dispatchId,
     packetDigest,
@@ -592,9 +633,22 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
         hostResultReceipt = rejected.receipt;
         runtimeEvidence = { ...runtimeEvidence, resultRejection: rejected.rejection };
       }
+      let submitted;
       const registrationStarted = performance.now();
-      const submitted = await recordResultContinuously(api,plan.project.id, activeRunId, dispatch.dispatchId, businessResult, { commandId: `${commandId}.submit.${dispatch.dispatchId}`,
-        onVerificationProgress: onGateProgress, runtimeEvidence: { ...runtimeEvidence, hostWaitReceipt: waited?.receipt ?? null, hostResultReceipt } });
+      try {
+        submitted = await recordResultContinuously(api, plan.project.id, activeRunId, dispatch.dispatchId, businessResult, { commandId: `${commandId}.submit.${dispatch.dispatchId}`,
+          onVerificationProgress: onGateProgress, runtimeEvidence: { ...runtimeEvidence, hostWaitReceipt: waited?.receipt ?? null, hostResultReceipt } });
+      } catch (error) {
+        if (rejected || !isResultCorrection(error) || !['completed', 'blocked', 'verification-ready'].includes(businessResult.status) || !hostResultReceipt?.observationRequestDigest) throw error;
+        if (error.code.startsWith('REPAIR_') && !feature?.metadata?.repairFindingId) throw error;
+        if (error.code.startsWith('QUALITY_') && !feature?.metadata?.qualityReview) throw error;
+        rejected = rejectVisibleResult({ error, result: businessResult, receipt: hostResultReceipt, runtimeReceipt: lease.runtimeReceipt, agentId: lease.agentId, dispatchId: dispatch.dispatchId, packetDigest: dispatch.packetDigest });
+        businessResult = rejected.result;
+        hostResultReceipt = rejected.receipt;
+        runtimeEvidence = { ...runtimeEvidence, resultRejection: rejected.rejection };
+        submitted = await recordResultContinuously(api, plan.project.id, activeRunId, dispatch.dispatchId, businessResult, { commandId: `${commandId}.submit.${dispatch.dispatchId}`,
+          onVerificationProgress: onGateProgress, runtimeEvidence: { ...runtimeEvidence, hostWaitReceipt: waited?.receipt ?? null, hostResultReceipt } });
+      }
       timing.registrationMs += performance.now() - registrationStarted;
       state = submitted.state;
       // Application may reject a claimed delivery completion after actual
@@ -608,6 +662,9 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
       }
       const qualityScopePaths = businessResult.status === 'blocked' && businessResult.failureClass === 'scope-blocker'
         ? safeQualityScopePaths(feature, businessResult.blocker, plan.run.executionWorkspaceRoot) : [];
+      const projectLocalScopePaths = shouldRetryProjectLocalScope({
+        feature, result: businessResult, state, workspaceRoot: plan.run.executionWorkspaceRoot,
+      });
       const submission = state.submissions.find(item => item.dispatchId === dispatch.dispatchId);
       if (executionAccessOf(feature) && businessResult.status === 'blocked'
         && businessResult.blocker?.code === 'EXECUTION_ACCESS_EXPANSION_REQUIRED') {
@@ -629,6 +686,7 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
         ['result-correction', rejected && submitted.result.featureState === 'blocked'],
         ['delivery-owner-repair', deliveryOwnerRepair],
         ['quality-scope', businessResult.status === 'blocked' && businessResult.failureClass === 'scope-blocker' && qualityScopePaths.length > 0],
+        ['project-local-scope', projectLocalScopePaths.length > 0],
         ['verification-path', shouldRetryImplementationVerificationPath({ feature, result: businessResult, state })],
         ['implementation-progress', shouldContinueImplementationProgress({ feature, result: businessResult, state, submission })],
         ['handoff-correction', shouldCorrectImplementationHandoff({ state, feature: state.features.find(item => item.id === feature.id), submission, commandId })],
@@ -663,6 +721,13 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
           featureId: feature.id, additionalAllowedPaths: added,
           reason: `Continue the same quality repair from the committed scope blocker. The additional source paths ${added.join(', ')} were checked against the pinned project repair scope; retain prior repair and verification evidence.`,
         }, { expectedRevision: state.revision, commandId: `${commandId}.quality-scope-reopen.${dispatch.dispatchId}` });
+        state = reopened.state;
+      } else if (selected === 'project-local-scope') {
+        const tag = `project-local-scope-reopen:${state.sourceDigest}`;
+        const reopened = await api.kernel.reopenFeature(plan.project.id, activeRunId, {
+          featureId: feature.id,
+          reason: `[${tag}] All reported paths (${projectLocalScopePaths.join(', ')}) are already inside projectFilePolicy.roots and outside protectedPaths. Under project-files/1, allowedPaths/forbiddenPaths/deliveryBatch.writePaths are planning references only. Apply the minimal project-local fix directly without requesting Amend, record each path outside allowedPaths in scopeAdjustments, preserve all approved obligations and checks, and verify before returning verification-ready.`,
+        }, { expectedRevision: state.revision, commandId: `${commandId}.project-local-scope-reopen.${dispatch.dispatchId}` });
         state = reopened.state;
       } else if (selected === 'verification-path') {
         const reopened = await api.kernel.reopenFeature(plan.project.id, activeRunId, {

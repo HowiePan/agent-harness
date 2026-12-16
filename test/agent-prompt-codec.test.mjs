@@ -260,3 +260,43 @@ test('agent-prompt capability requires compilePrompt implementation', () => {
   assert.throws(() => validatePluginInstance(manifest, { encode() {}, decode() {} }), error => error.code === 'PLUGIN_CONTRACT_INVALID');
   assert.doesNotThrow(() => validatePluginInstance(manifest, createAgentPromptCodec({ manifest })));
 });
+
+test('project-owned Prompts clarify planning references for implementation and diagnostic dispatches', () => {
+  const policy = { version: 'project-files/1', mode: 'project-owned', roots: ['src', 'tests'], protectedPaths: ['.git'] };
+  const impl = packet();
+  impl.projectFilePolicy = policy;
+  impl.feature.id = 'implement/task';
+  impl.feature.allowedPaths = ['src/a'];
+  impl.feature.metadata = { stage: 'implementation' };
+  impl.execution.runtime = { mode: 'conversation-visible', userVisible: true, hostOrchestrated: true };
+  impl.execution.result = createDispatchResultContract(impl.feature, { conversationVisible: true });
+  const implCompiled = compileAgentPrompt(impl);
+  assert.match(implCompiled.text, /apply minimal project-local fixes within projectFilePolicy\.roots directly/);
+  assert.match(implCompiled.text, /deliveryBatch\.writePaths are planning references/);
+  assert.match(implCompiled.text, /Project-local autonomy:/);
+  assert.match(implCompiled.text, /5 hard boundaries/);
+  assert.match(implCompiled.text, /implementation-incomplete/);
+  assert.match(implCompiled.text, /scopeAdjustments/);
+  assert.doesNotMatch(implCompiled.text, /For scope-blocked repair, return failureClass scope-blocker/);
+
+  const qualityRepair = packet();
+  qualityRepair.projectFilePolicy = policy;
+  qualityRepair.feature.metadata = { stage: 'quality-repair' };
+  qualityRepair.execution.runtime = { mode: 'conversation-visible', userVisible: true, hostOrchestrated: true };
+  qualityRepair.execution.result = createDispatchResultContract(qualityRepair.feature, { conversationVisible: true });
+  assert.match(compileAgentPrompt(qualityRepair).text, /For scope-blocked repair, return failureClass scope-blocker/);
+
+  const diagnostic = packet();
+  diagnostic.projectFilePolicy = policy;
+  diagnostic.feature.kind = 'execution-diagnostic';
+  diagnostic.feature.allowedPaths = [];
+  diagnostic.feature.metadata = { stage: 'execution-diagnostic' };
+  diagnostic.execution.runtime = { mode: 'conversation-visible', userVisible: true, hostOrchestrated: true };
+  diagnostic.execution.result = createDispatchResultContract(diagnostic.feature, { conversationVisible: true });
+  const diagCompiled = compileAgentPrompt(diagnostic);
+  assert.match(diagCompiled.text, /This Feature is read-only: do not modify project files; return changedFiles: \[\]\./);
+  assert.match(diagCompiled.text, /Parent project source write boundary:/);
+  assert.match(diagCompiled.text, /"roots":\["src","tests"\]/);
+  assert.match(diagCompiled.text, /do not require Amend solely for path scope/);
+  assert.match(diagCompiled.text, /5 hard boundaries/);
+});

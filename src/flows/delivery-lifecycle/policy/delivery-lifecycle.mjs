@@ -23,6 +23,18 @@ export const DELIVERY_STAGES = Object.freeze([
 const stageIndex = stage => DELIVERY_STAGES.indexOf(stage);
 const sameVerificationItem = (left, right) => left !== undefined && right !== undefined
   && digestJson(left) === digestJson(right);
+const inlineObligationsFor = (proposal, planValue) => {
+  if (proposal.splitFrom || planValue?.expandedPlan || planValue?.sourceInventory) return null;
+  const contracts = proposal.contracts ?? [];
+  const verification = proposal.verification ?? [];
+  if (contracts.some(item => typeof item === 'string' && item.includes('#/'))) return null;
+  if (verification.some(item => Boolean(item?.specificationRef))) return null;
+  const raw = [
+    ...contracts.map(item => ({ id: `obligation:${digestJson({ kind: 'contract', key: item })}`, kind: 'contract' })),
+    ...verification.map(item => ({ id: `obligation:${digestJson({ kind: 'verification', key: item })}`, kind: 'verification' })),
+  ];
+  return [...new Map(raw.map(item => [item.id, item])).values()];
+};
 const planReviewApproved = state => {
   const reviews = state.submissions?.filter(submission =>
     state.features.some(feature => feature.id === submission.featureId && feature.metadata?.stage === 'plan-review')
@@ -125,11 +137,12 @@ export const createDeliveryLifecycleProfile = (id = 'delivery-lifecycle') => Obj
     }
     if (feature.metadata?.stage === 'version-planning' && result.status === 'completed') {
       const isAmendment = state.metadata?.commandIntent?.action === 'amend';
+      let planValue = null;
       let proposals = [];
       if (isAmendment) {
-        proposals = resolvedPlanAmendment(state.metadata.planRevision, result.outputs?.amendment?.value, { workspaceRoot: state.metadata.workspace?.root }).proposedFeatures;
+        planValue = resolvedPlanAmendment(state.metadata.planRevision, result.outputs?.amendment?.value, { workspaceRoot: state.metadata.workspace?.root });
+        proposals = planValue.proposedFeatures;
       } else {
-        let planValue;
         try {
           planValue = resolvePlanOutput(result.outputs?.plan?.value, { state, feature, workspaceRoot: state.metadata?.workspace?.root });
         } catch (error) {
@@ -146,7 +159,7 @@ export const createDeliveryLifecycleProfile = (id = 'delivery-lifecycle') => Obj
       const bounded = proposals.filter(item => item.projectId === state.projectId
         && (item.deliveryPolicy === DELIVERY_BATCH_POLICY || !isAmendment && state.profile?.config?.requireDeliveryBatches));
       try {
-        for (const proposal of bounded) validateDeliveryBatches(proposal);
+        for (const proposal of bounded) validateDeliveryBatches(proposal, { obligations: inlineObligationsFor(proposal, planValue) });
         if (!isAmendment && bounded.length) {
           validateAmendmentGraph({ proposedFeatures: proposals.filter(item => item.projectId === state.projectId) },
             { requireDeclarations: () => true });

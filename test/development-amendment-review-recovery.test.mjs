@@ -310,6 +310,23 @@ test('leased review revision recovery accepts only the completed review chain an
   assert.equal(draft.planner.id, planner.id);
   assert.equal(draft.priorReview, reviewed);
   assert.deepEqual(draft.history, state.submissions);
+  const failedRetry = { submissionId: 'failed-review-retry', featureId: review.id, dispatchId: 'review-retry-dispatch',
+    inputSourceDigest: snapshot.digest, outputSourceDigest: snapshot.digest, evidenceRefs: ['retry-evidence'], changedFiles: [],
+    result: { status: 'failed', failureClass: 'runtime-contract' } };
+  failedRetry.submissionDigest = digestJson(failedRetry);
+  const failedDispatch = { dispatchId: 'review-retry-dispatch', featureId: review.id, status: 'committed',
+    submissionId: failedRetry.submissionId, sourceDigest: snapshot.digest, sourceSnapshotRef: `${review.id}-input` };
+  state.dispatches.splice(1, 0, failedDispatch);
+  state.submissions.splice(1, 0, failedRetry);
+  assert.equal(interruptedLeasedAmendmentDraft(state).priorReview, reviewed);
+  failedRetry.changedFiles.push('docs/outside.json');
+  failedRetry.submissionDigest = digestJson(withoutKeys(failedRetry, ['submissionDigest']));
+  assert.equal(interruptedLeasedAmendmentDraft(state), null);
+  failedRetry.changedFiles.length = 0;
+  failedRetry.submissionDigest = digestJson(withoutKeys(failedRetry, ['submissionDigest']));
+  state.dispatches.splice(1, 1);
+  state.submissions.splice(1, 1);
+  assert.equal(interruptedLeasedAmendmentDraft(state).priorReview, reviewed);
   reviewed.result.outputs['plan-review'].value.approved = true;
   reviewed.submissionDigest = digestJson(withoutKeys(reviewed, ['submissionDigest']));
   assert.equal(interruptedLeasedAmendmentDraft(state), null);

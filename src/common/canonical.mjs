@@ -69,6 +69,16 @@ export function* canonicalChunks(value) {
   if (pending) yield pending;
 }
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
+
+/** Verify pinned UTF-8 text digest while tolerating Windows Git CRLF checkout expansion. */
+export const matchesPinnedTextDigest = (bytes, expectedDigest) => {
+  if (typeof expectedDigest !== 'string' || !expectedDigest) return false;
+  if (sha256(bytes) === expectedDigest) return true;
+  if (!Buffer.isBuffer(bytes) || !bytes.includes(0x0d)) return false;
+  const text = bytes.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(bytes)) return false;
+  return sha256(Buffer.from(text.replaceAll('\r\n', '\n'), 'utf8')) === expectedDigest;
+};
 // Hash the identical canonical byte sequence incrementally. Authority histories
 // contain repeated large contracts: do not allocate a second normalized graph
 // and a whole serialized string just to compute their digest.

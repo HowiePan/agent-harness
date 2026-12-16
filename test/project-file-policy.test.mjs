@@ -3,6 +3,7 @@ import test from 'node:test';
 import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { assertFeatureFileAccess, projectPathAdjustments } from '../src/common/project-file-policy.mjs';
+import { isResultCorrection } from '../src/platform/execution/result-correction.mjs';
 import { normalizeFeature, scheduleFeatures } from '../src/kernel/work-graph.mjs';
 import { buildDispatchPacket } from '../src/kernel/kernel.mjs';
 import { makeFixture, feature, startRun, dispatchAndBind, recordResult } from './test-support.mjs';
@@ -24,12 +25,12 @@ test('project-owned adjustment can cross planning references, never another proj
 });
 test('cross-reference edits require concrete reasons linked to actual changed files', () => {
   const input = { feature: owner, policy, changedFiles: ['engine/new/x'], result: {} };
-  assert.throws(() => projectPathAdjustments(input), { code: 'PROJECT_SCOPE_EXPLANATION_REQUIRED' });
+  assert.throws(() => projectPathAdjustments(input), error => error.code === 'PROJECT_SCOPE_EXPLANATION_REQUIRED' && isResultCorrection(error));
   const result = { scopeAdjustments: [{ path: 'engine/new/x', reason: 'Update the consumer to satisfy the retained public API acceptance.' }] };
   assert.deepEqual(projectPathAdjustments({ ...input, result }), result.scopeAdjustments);
   assert.deepEqual(projectPathAdjustments({ ...input, result: { summary: 'Fix the current public API consumer.' } }),
     [{ path: 'engine/new/x', reason: 'Fix the current public API consumer.' }]);
-  assert.throws(() => projectPathAdjustments({ ...input, result: { scopeAdjustments: [{ path: 'tabletop/x', reason: 'unrelated' }] } }), { code: 'PROJECT_SCOPE_ADJUSTMENT_INVALID' });
+  assert.throws(() => projectPathAdjustments({ ...input, result: { scopeAdjustments: [{ path: 'tabletop/x', reason: 'unrelated' }] } }), error => error.code === 'PROJECT_SCOPE_ADJUSTMENT_INVALID' && isResultCorrection(error));
 });
 test('inherited repair permits a documented sibling inside the project boundary', () => {
   const feature = { ...owner, metadata: { inheritedDependencyRepair: true }, allowedPaths: ['engine/container/primitives.rs'],

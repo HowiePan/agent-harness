@@ -11,6 +11,7 @@ import { decideInterruption, featureContractDigest, interventionHistory } from '
 import { diagnosisSchema, assessDiagnosis } from './interruption-diagnosis.mjs';
 import { compatibilityReviewCode, inspectDependencyRepair, needsCompatibilityClarification,
   permitsCompatibilityRepair, reserveDependencyRepair } from '../kernel/dependency-repair.mjs';
+import { assertFeatureFileAccess, readOnlyFeature, safeProjectFile, withinOriginalFeatureScope } from '../common/project-file-policy.mjs';
 import { repairDependencyCandidates } from '../kernel/diagnostic-repair-actions.mjs';
 import { inheritedDependencySubjects, inheritedRepairClarification, dependencyStopFeedback } from '../kernel/inherited-dependency-repair.mjs';
 import {diagnosticIdentity} from '../common/diagnostic-identity.mjs';
@@ -18,6 +19,39 @@ import {correctionStreak,taskFailureStreak,reviewedStrategyDigest} from '../comm
 
 const diagnosticCapability = { id: 'native-read-only-review', operation: 'diagnose',
   available: true, authorized: true, evidenceBound: true, readOnly: true };
+
+export const projectLocalScopeReviewCode = 'PROJECT_LOCAL_SCOPE_REVIEW_REQUIRED';
+export const permitsProjectLocalScopeReview = (state, source) =>
+  Boolean(continuousPolicy(state)) && state.metadata?.projectFilePolicy?.mode === 'project-owned'
+  && source?.metadata?.stage === 'implementation' && !readOnlyFeature(source)
+  && !source.metadata?.inheritedDependencyRepair;
+
+export const needsProjectLocalScopeClarification = (state, review, source, submission, value) => {
+  const policy = state.metadata?.projectFilePolicy;
+  if (!value || !permitsProjectLocalScopeReview(state, source) || source?.state !== 'blocked'
+    || !submission || submission.featureId !== source.id || submission.supersededAt
+    || review?.metadata?.intervention?.sourceDigest !== state.sourceDigest
+    || review?.metadata?.intervention?.sourceSubmissionId !== submission.submissionId
+    || value.conclusion !== 'contract-change' || executionBudgetBlocked(state, source)) return false;
+  const candidates = [...new Set([
+    ...(submission.result?.blocker?.repairCandidatePaths ?? []),
+    ...(value.repairPaths ?? []),
+    ...(value.resolutionActions ?? []).filter(action => action.kind === 'blocked').flatMap(action => action.paths ?? []),
+  ])];
+  if (!candidates.length) return false;
+  const allProjectOwned = candidates.every(path => {
+    if (!safeProjectFile(path)) return false;
+    try { assertFeatureFileAccess({ feature: source, policy, path }); return true; } catch { return false; }
+  });
+  if (!allProjectOwned || !candidates.some(path => !withinOriginalFeatureScope(source, path))) return false;
+  const capacity = source.metadata?.deliveryBatch?.sizing?.capacityUnits;
+  if (Number.isFinite(capacity) && (value.remainingWork ?? []).reduce((sum, item) => sum + item.units, 0) > capacity) return false;
+  const hasMaterialChange = Boolean(value.contractReview?.materialChange
+    && value.contractReview.materialChange.change?.trim()
+    && value.contractReview.materialChange.whyPreservationFails?.trim()
+    && value.contractReview.materialChange.evidencePaths?.length);
+  return !review.metadata.intervention.projectLocalScopeReview || !hasMaterialChange;
+};
 export const interruptionContext = (state, feature) => {
   const submission = state.submissions.findLast(item => item.featureId === feature.id && !item.supersededAt);
   const attempt = submissionAttempt(state, feature, submission);
@@ -64,6 +98,8 @@ const settled = (state, feature) => {
   const parent = state.features.find(item => item.id === feature.metadata.intervention.sourceFeatureId);
   if (needsCompatibilityClarification(state, feature, parent, value)
     && !assessment?.assessment.issues.some(issue => issue.code === compatibilityReviewCode)) return false;
+  if (needsProjectLocalScopeClarification(state, feature, parent, original, value)
+    && !assessment?.assessment.issues.some(issue => issue.code === projectLocalScopeReviewCode)) return false;
   if(needsStructuredActions(state,feature)&&!assessment?.assessment.issues.some(i=>i.code==='STRUCTURED_RESOLUTION_ACTIONS_REQUIRED'))return false;
   if (!assessment || assessment.disposition === 'accepted') return false;
   if (assessment.disposition !== 'correction-required') return true;
@@ -129,7 +165,8 @@ export const preparePendingDependencyRepair = async ({state,project,kernel,evide
     if (!inspectDependencyRepair(state,feature.id)
       && !dependencyStopFeedback(state, feature, original, value).length
       && !inheritedRepairClarification(state, feature, original, value)
-      && !needsCompatibilityClarification(state, feature, source, value)) continue;
+      && !needsCompatibilityClarification(state, feature, source, value)
+      && !needsProjectLocalScopeClarification(state, feature, source, original, value)) continue;
     const prepared = await applyInterruptionReview({state,feature,project,kernel,evidenceStore,authorityStore,previewDependencyReturn:true});
     if (prepared) return prepared;
   }
@@ -162,7 +199,11 @@ const repairSubjects = (state, feature) => {
     ownerFeatureId: row.featureId, ownerProposalDigest: row.proposalDigest, ownerSubmissionId: row.submissionId,
     proposalId: proposal.id, contracts: proposal.contracts, verification: proposal.verification, allowedPaths: proposal.allowedPaths,
   }));
-  return { dependencies, ...(permitsCompatibilityRepair(state, feature) && { implementationCompatibilityRepair: true }),
+  const policy = state.metadata?.projectFilePolicy ?? null;
+  return { dependencies,
+    ...(policy ? { projectFilePolicy: policy } : {}),
+    ...(permitsProjectLocalScopeReview(state, feature) && { projectLocalScopeReview: true }),
+    ...(permitsCompatibilityRepair(state, feature) && { implementationCompatibilityRepair: true }),
     ...(inheritedDependencies.length && { inheritedDependencies }), ...(approvedProposals.length && { approvedProposals,
     approvedPlanDocument: approved.typedPlan.expandedPlan ?? null }) };
 };
@@ -190,7 +231,9 @@ const makeReview = (feature, submission, decisionRef, sourceDigest, correction, 
       'For a planning subject, distinguish the cost of doing the present planning/reconciliation from the future implementation costs it must estimate. Inspect concrete consumer ownership, compilation closures, shared writers and existing complete batch capacities before declaring that protected contracts must change. Missing analysis is ordinary planning work when that analysis fits the unchanged planning contract; do not require future implementation or tests as proof that planning may proceed.',
       ...(isIncompletePlanning(feature, submission) ? ['If local planning can proceed but a later delivery check needs an unavailable input, use conclusion in-scope, report that prerequisite in the outer deliveryPrerequisites with a source-bound evidence path and the same ID as its unavailable input-discovery and external-prerequisite question (unitsIncluded: false), keep the exact missing input and next action in contractReview.escalation, and include BOTH the unavailable input-discovery alternative AND a separate feasible planning alternative with state "remaining" in contractReview.alternatives. An input required to complete the current plan still blocks planning.'] : []),
       'A finished diagnosis returns status completed even when its conclusion is unresolved, contract-change or external-prerequisite: that conclusion blocks the original task. Use blocked or failed status only when this diagnostic itself cannot deliver the required source-bound analysis.',
-      'Recommend in-scope only with a concrete strategy that preserves the entire approved batch, commands, obligations, dependency boundaries, write scope and budget. Do not silently split the batch, drop tests or combine unrelated batches.',
+      repairContext.projectLocalScopeReview
+        ? 'Under project-files/1 (mode: project-owned), subject.allowedPaths, subject.forbiddenPaths and deliveryBatch.writePaths are planning references within subject.projectFilePolicy.roots, not hard write boundaries. When the minimal project-local fix — including pre-existing compile/import/visibility errors, test relocation/renaming to preserve SHA-256-pinned fixtures, or project-local check/script compatibility fixes — stays inside subject.projectFilePolicy.roots (excluding protectedPaths) and preserves the approved batch, commands, obligations, architecture, explicit user prohibitions and capacity, recommend conclusion in-scope with those repairPaths so the parent task resumes and records them in scopeAdjustments. Do not declare contract-change or request Amend solely because repair paths fall outside subject.allowedPaths/writePaths or lack a completed upstream owner; reserve contract-change strictly for the 5 hard boundaries (conflicting approved requirements/architecture, writes outside roots or inside protectedPaths, unrecoverable external inputs, controlled approval/release/git/delete gates, or exhausted distinct strategies). Do not silently split the batch, drop tests or combine unrelated batches.'
+        : 'Recommend in-scope only with a concrete strategy that preserves the entire approved batch, commands, obligations, dependency boundaries, write scope and budget. Do not silently split the batch, drop tests or combine unrelated batches.',
       'Separate mixed blockers into resolutionActions. Check the transitive subject.dependencies and the same-project subject.approvedProposals before concluding that an upstream owner is absent. Use the hash-pinned subject.approvedPlanDocument when the proposal summaries need clarification. An existing dependency repair names its exact subject.dependencies id and contractDigest, source-evidenced paths and retained checks; do not classify local script repair as an external service merely because another Feature owns it. Project roots are hard write boundaries; dependency referencePaths do not enlarge or restrict declared ownership.',
       'To repair an inherited owner, use only a listed subject.inheritedDependencies entry. Return a dependency-repair action with its exact ownerFeatureId, ownerProposalDigest and ownerSubmissionId, omit ownerContractDigest, and list current source evidence for every repair path. Use conclusion in-scope, mark the action remaining, include contractReview, and retain the original checks. An ordinary repair covers behavior and verification in the original owner contract. A real contract change remains blocked. Do not grant authority to an unlisted historical or unrelated owner.',
       ...(repairContext.implementationCompatibilityRepair ? [
@@ -220,6 +263,7 @@ const makeReview = (feature, submission, decisionRef, sourceDigest, correction, 
       intervention: { sourceFeatureId: feature.id, sourceSubmissionId: submission.submissionId,
         contractDigest: featureContractDigest(feature), sourceDigest, decisionRef, subject, identityVersion:3, contractReviewVersion:'contract-applicability/1',
         inheritedRepairReview: true,
+        ...(repairContext.projectLocalScopeReview ? { projectLocalScopeReview: true } : {}),
         ...(repairContext.implementationCompatibilityRepair ? { implementationCompatibilityReview: true } : {}),
         ...(correction ? { correctionOf: correction.submissionId, assessmentId: correction.assessmentId,
           validationFeedback: correction.assessment,
@@ -280,11 +324,15 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
   const stopFeedback = dependencyCandidate ? [] : dependencyStopFeedback(state, feature, original, value);
   const clarifyInherited = !stopFeedback.length && inheritedRepairClarification(state, feature, original, value);
   const clarifyCompatibility = !dependencyCandidate && needsCompatibilityClarification(state, feature, parent, value);
+  const clarifyProjectScope = !dependencyCandidate && !stopFeedback.length && !clarifyInherited && !clarifyCompatibility
+    && needsProjectLocalScopeClarification(state, feature, parent, original, value);
   const structuredActionsRequired = needsStructuredActions(state, feature);
   const assessmentKind = stopFeedback[0]?.code === 'MATERIAL_CONTRACT_CHANGE_REVIEW_REQUIRED' ? 'intervention-material-change-assessed'
     : stopFeedback.length ? 'intervention-dependency-stop-assessed'
     : clarifyInherited ? 'intervention-inherited-repair-assessed'
-    : clarifyCompatibility ? 'intervention-compatibility-assessed' : protectedReturn ? 'intervention-dependency-assessed'
+    : clarifyCompatibility ? 'intervention-compatibility-assessed'
+    : clarifyProjectScope ? 'intervention-project-scope-assessed'
+    : protectedReturn ? 'intervention-dependency-assessed'
     : structuredActionsRequired ? 'intervention-resolution-assessed' : 'intervention-assessed';
   const assessmentId = `${assessmentKind}/${submission.submissionId}`;
   const previousAssessment = state.decisions.find(item => item.id === assessmentId);
@@ -342,6 +390,11 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
     assessment.issues.push({ code: compatibilityReviewCode,
       instruction: 'Apply the implement compatibility repair rule to the unchanged consumer acceptance. Specify an exact feasible producer repair and verification, or show which existing protected obligation or execution boundary it would violate.' });
   }
+  if (clarifyProjectScope) {
+    assessment.disposition = 'correction-required';
+    assessment.issues.push({ code: projectLocalScopeReviewCode,
+      instruction: 'Parent runs under project-files/1 (mode: project-owned), where allowedPaths, forbiddenPaths and deliveryBatch.writePaths are planning references within projectFilePolicy.roots, not hard write boundaries. Do not declare contract-change or request Amend solely because repair paths lie outside allowedPaths/writePaths, need test-file renaming to preserve SHA-256-pinned fixtures, or lack a completed upstream owner. When the minimal project-local fix stays inside projectFilePolicy.roots (excluding protectedPaths) and preserves original acceptance, architecture, explicit user prohibitions, checks and capacity, return conclusion in-scope with those repairPaths so the parent resumes and records them in scopeAdjustments. Escalate as contract-change only with materialChange proving one of the 5 hard boundaries (genuine acceptance/architecture conflict, cross-root/protected write, unrecoverable external input, controlled approval/release/git/delete gate, or exhausted distinct strategies).' });
+  }
   if(structuredActionsRequired&&!dependencyCandidate){
     assessment.disposition='correction-required';
     assessment.issues.push({code:'STRUCTURED_RESOLUTION_ACTIONS_REQUIRED',instruction:'Separate legacy mixed prerequisites into resolutionActions. Use exact declared dependency identities and contract digests for local dependency repair. Investigate missing inputs read-only; retain genuine unavailable inputs and every original check. Never infer ownership or authority from prose.'});
@@ -350,7 +403,7 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
     assessment.disposition='correction-required';
     assessment.issues.push({code:'INPUT_DISCOVERY_REQUIRED',instruction:'Finish the declared bounded read-only catalog investigation. Return found with source-bound catalog and exact input hashes, or unavailable with inspected catalogs. Preserve all other blockers, repairs and acceptance.'});
   }
-  const clarifyDependencyStop = stopFeedback.length > 0 || clarifyInherited || clarifyCompatibility
+  const clarifyDependencyStop = stopFeedback.length > 0 || clarifyInherited || clarifyCompatibility || clarifyProjectScope
     || assessment.issues.some(issue => issue.code === 'DEPENDENCY_REPAIR_BASIS_REQUIRED');
   if (previewDependencyReturn && !clarifyDependencyStop && (!dependencyCandidate || assessment.disposition !== 'blocked')) return null;
   const proof = previousAssessment ? { ref: previousAssessment.evidenceRef } : await evidenceStore.put({ ...assessment, reviewSubmissionId: submission.submissionId,
@@ -407,8 +460,12 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
   const laterPrerequisites = assessment.deliveryPrerequisites?.length
     ? `Record the unavailable delivery inputs in the plan with their owners, verification and admission conditions (${assessment.deliveryPrerequisites.map(item => item.id).join(', ')}). ${value.contractReview.escalation.nextAction} `
     : '';
+  const projectLocalAdjustment = state.metadata?.projectFilePolicy?.mode === 'project-owned'
+    && (value.repairPaths ?? []).some(path => !withinOriginalFeatureScope(parent, path))
+    ? 'Apply the minimal project-local adjustments within projectFilePolicy.roots and document each path outside allowedPaths in scopeAdjustments. '
+    : '';
   return kernel.reopenFeature(state.projectId, state.runId, { featureId: parent.id,
-    reason: `Source-bound independent review confirms in-scope continuation: ${value.reason}. ${admission}${laterPrerequisites}Preserve original batch, obligations, checks and task repetition history. Review: ${submission.submissionId}` },
+    reason: `Source-bound independent review confirms in-scope continuation: ${value.reason}. ${projectLocalAdjustment}${admission}${laterPrerequisites}Preserve original batch, obligations, checks and task repetition history. Review: ${submission.submissionId}` },
   { expectedRevision: recorded.state.revision, commandId: `${commandId}.reopen` });
 };
 

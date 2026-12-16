@@ -8,7 +8,7 @@ import { featureContractDigest } from '../src/application/interruption-policy.mj
 import { reviewableInterruptions, hasPendingIntervention, applyPendingInterruptionReviews, interruptionContext, preparePendingDependencyRepair } from '../src/application/interruption-review.mjs';
 import { decideInterruption } from '../src/application/interruption-policy.mjs';
 import { sealInterruptionOutcome } from '../src/application/interruption-outcome.mjs';
-import { advanceIdleInterruption } from '../src/application/lifecycle-execution-service.mjs';
+import { advanceIdleInterruption, shouldRetryProjectLocalScope } from '../src/application/lifecycle-execution-service.mjs';
 import { resolveAttemptCarryover } from '../src/kernel/attempt-carryover.mjs';
 import { validateContinuousExecution } from '../src/common/continuous-execution.mjs';
 import {prepareImplementationEvidenceInputs} from '../src/application/implementation-evidence-inputs.mjs';
@@ -712,4 +712,146 @@ test('a verified user stop forbids scheduling, reopening and review, and formal 
   const transfer = await resolveAttemptCarryover({ projectId: f.projectId, runId: 'replacement', attemptCarryover: {
     logicalRoots: ['owner'], sources: [{ runId: 'run', authorityDigest: stopped.state.authorityDigest }] } }, [f.state.features[0]], f.harness.authorityStore);
   assert.deepEqual(transfer.operatorStop, stopped.state.metadata.operatorStop);
+});
+
+test('project-owned scope-blocker across planning references clarifies pre-fix contract-change and reopens in-scope without Amend', async t => {
+  const f = await makeFixture({ policy: {
+    continuousExecution: validateContinuousExecution({ version: 'continuous-execution/1', recovery: { cyclesPerProblem: 4, stagnantCycles: 4 } }),
+    projectFilePolicy: { version: 'project-files/1', mode: 'project-owned', roots: ['src', 'tests'], protectedPaths: ['.git'] },
+  } });
+  t.after(f.cleanup);
+  await mkdir(resolve(f.workspace, 'src/runtime'), { recursive: true });
+  await mkdir(resolve(f.workspace, 'src/composition'), { recursive: true });
+  await writeFile(resolve(f.workspace, 'src/runtime/mod.rs'), 'pub fn broken() {}');
+  await writeFile(resolve(f.workspace, 'src/composition/mod.rs'), 'pub fn clean() {}');
+  await startRun(f, { features: [
+    feature('bypasses-fix', { stage: 'implementation' }, {
+      logicalRoot: 'bypasses-fix', allowedPaths: ['src/composition'], forbiddenPaths: ['.git'],
+      acceptance: ['Clean composition bypasses.', 'Verify workspace lib compile.'],
+    }),
+  ] });
+  const initial = await dispatchAndBind(f, 'run');
+  const blockedState = (await recordResult(f, 'run', initial.dispatch, {
+    status: 'blocked', summary: 'Workspace lib compile fails in src/runtime/mod.rs outside allowedPaths.',
+    changedFiles: [], failureClass: 'scope-blocker',
+    blocker: { kind: 'scope', summary: 'Out-of-scope runtime compile error.', repairCandidatePaths: ['src/runtime/mod.rs'] },
+  })).state;
+  const contract = featureContractDigest(blockedState.features[0]);
+  await f.harness.scheduleInterruptionReview(f.projectId, 'run', 'bypasses-fix', 'diagnose-scope');
+  const firstDiag = await dispatchAndBind(f, 'run');
+  const firstSpec = firstDiag.dispatch.featureSnapshot.metadata.intervention;
+  assert.deepEqual(firstSpec.subject.projectFilePolicy.roots, ['src', 'tests']);
+  assert.equal(firstSpec.projectLocalScopeReview, true);
+
+  // Simulate a pre-fix diagnostic that lacked projectLocalScopeReview and wrongly escalated to contract-change.
+  const runtimeHash = sha256(await readFile(resolve(f.workspace, 'src/runtime/mod.rs')));
+  await recordResult(f, 'run', firstDiag.dispatch, {
+    status: 'completed', summary: 'Escalated runtime compile error to contract-change.', changedFiles: [],
+    outputs: { diagnosis: { schemaId: 'execution-diagnosis-v1', evidenceRefs: ['src/runtime/mod.rs'], value: {
+      sourceSubmissionId: firstSpec.sourceSubmissionId, contractDigest: firstSpec.contractDigest,
+      conclusion: 'contract-change', reason: 'src/runtime/mod.rs is outside allowedPaths.',
+      evidence: [{ path: 'src/runtime/mod.rs', sha256: runtimeHash }],
+      repairPaths: ['src/runtime/mod.rs'],
+      resolutionActions: [{ id: 'runtime-scope', kind: 'blocked', summary: 'Grant runtime write scope.', paths: ['src/runtime/mod.rs'] }],
+      remainingWork: [{ work: 'Fix runtime compile', existingImplementation: 'Duplicate method exists.',
+        remainingDevelopment: 'Remove duplicate method.', verification: 'Run workspace lib compile.', units: 2,
+        unknowns: [{ question: 'Grant runtime write scope?', classification: 'contract-change', actionId: 'runtime-scope',
+          action: 'Amend writePaths.', verification: 'Run workspace lib compile.', unitsIncluded: true }] }],
+      contractReview: { version: 'contract-applicability/1',
+        criteria: [
+          { index: 0, criterion: 'Clean composition bypasses.', interpretation: 'Already clean.', applicability: 'applicable', evidencePaths: ['src/runtime/mod.rs'] },
+          { index: 1, criterion: 'Verify workspace lib compile.', interpretation: 'Needs runtime compile fix.', applicability: 'contract-change', evidencePaths: ['src/runtime/mod.rs'] },
+        ],
+        alternatives: [{ actionId: 'runtime-scope', state: 'protected', reason: 'Outside allowedPaths.', attemptSubmissionIds: [firstSpec.sourceSubmissionId] }],
+        materialChange: { featureId: 'bypasses-fix', criterion: 'Verify workspace lib compile.', change: 'Grant runtime scope.',
+          whyPreservationFails: 'src/runtime/mod.rs is outside allowedPaths.', evidencePaths: ['src/runtime/mod.rs'] },
+        escalation: { requiredDecision: 'Amend allowedPaths.', missingInputs: ['Scope amendment'], nextAction: 'Run amend.' },
+      },
+    } } },
+  });
+  const legacyState = (await f.harness.authorityStore.transact(f.projectId, 'run',
+    { ...command(await f.harness.authorityStore.read(f.projectId, 'run')), payload: {} },
+    state => { delete state.features.find(item => item.id === firstDiag.dispatch.featureId).metadata.intervention.projectLocalScopeReview; })).state;
+
+  assert.equal(hasPendingIntervention(legacyState), true);
+  const preSeal = await sealInterruptionOutcome(f.harness, f.harness, { planDigest: 'test-plan' }, {
+    status: 'attention-required', reason: 'blocked-dependencies', state: legacyState,
+  });
+  assert.notEqual(preSeal.interruption.category, 'contract');
+
+  const clarified = await applyPendingInterruptionReviews(f.harness, legacyState, 'clarify-project-scope');
+  const nextDiagFeature = clarified.features.find(item => item.kind === 'execution-diagnostic' && item.state === 'pending');
+  assert.ok(nextDiagFeature);
+  assert.equal(nextDiagFeature.metadata.intervention.projectLocalScopeReview, true);
+  assert.ok(nextDiagFeature.metadata.intervention.validationFeedback.issues.some(item => item.code === 'PROJECT_LOCAL_SCOPE_REVIEW_REQUIRED'));
+
+  const secondDiag = await dispatchAndBind(f, 'run');
+  const secondSpec = secondDiag.dispatch.featureSnapshot.metadata.intervention;
+  await recordResult(f, 'run', secondDiag.dispatch, {
+    status: 'completed', summary: 'Confirmed in-scope project-local fix via scopeAdjustments.', changedFiles: [],
+    outputs: { diagnosis: { schemaId: 'execution-diagnosis-v1', evidenceRefs: ['src/runtime/mod.rs'], value: {
+      sourceSubmissionId: secondSpec.sourceSubmissionId, contractDigest: secondSpec.contractDigest,
+      conclusion: 'in-scope', reason: 'Fix src/runtime/mod.rs inside projectFilePolicy.roots and document in scopeAdjustments.',
+      evidence: [{ path: 'src/runtime/mod.rs', sha256: runtimeHash }],
+      repairPaths: ['src/runtime/mod.rs'],
+      remainingWork: [{ work: 'Fix runtime compile', existingImplementation: 'Duplicate method exists.',
+        remainingDevelopment: 'Remove duplicate method and record scopeAdjustments.', verification: 'Run workspace lib compile.', units: 2, unknowns: [] }],
+      contractReview: { version: 'contract-applicability/1',
+        criteria: [
+          { index: 0, criterion: 'Clean composition bypasses.', interpretation: 'Preserve bypass cleanup.', applicability: 'applicable', evidencePaths: ['src/runtime/mod.rs'] },
+          { index: 1, criterion: 'Verify workspace lib compile.', interpretation: 'Fix pre-existing runtime compile blocker in-scope.', applicability: 'applicable', evidencePaths: ['src/runtime/mod.rs'] },
+        ],
+        alternatives: [{ actionId: 'project-local-fix', state: 'remaining', reason: 'Allowed within projectFilePolicy.roots.', attemptSubmissionIds: [] }],
+        escalation: null,
+      },
+    } } },
+  });
+  const reopened = (await f.harness.applyInterruptionReview(f.projectId, 'run', secondDiag.dispatch.featureId, 'reopen-in-scope')).state;
+  const parent = reopened.features.find(item => item.id === 'bypasses-fix');
+  assert.equal(parent.state, 'pending');
+  assert.equal(featureContractDigest(parent), contract);
+  assert.match(parent.reopenReason, /scopeAdjustments/);
+  assert.equal((await dispatchAndBind(f, 'run')).dispatch.featureId, 'bypasses-fix');
+});
+
+test('shouldRetryProjectLocalScope directly reopens unowned project-owned scope blockers once per source without weakening boundaries', async t => {
+  const f = await makeFixture({ policy: {
+    continuousExecution: validateContinuousExecution({ version: 'continuous-execution/1', recovery: { cyclesPerProblem: 4, stagnantCycles: 4 } }),
+    projectFilePolicy: { version: 'project-files/1', mode: 'project-owned', roots: ['src', 'tests'], protectedPaths: ['.git'] },
+  } });
+  t.after(f.cleanup);
+  await mkdir(resolve(f.workspace, 'src/runtime'), { recursive: true });
+  await mkdir(resolve(f.workspace, 'src/upstream'), { recursive: true });
+  await writeFile(resolve(f.workspace, 'src/runtime/mod.rs'), 'pub fn broken() {}');
+  await writeFile(resolve(f.workspace, 'src/upstream/mod.rs'), 'pub fn owned() {}');
+  await startRun(f, { features: [
+    feature('upstream', { stage: 'implementation' }, { allowedPaths: ['src/upstream'] }),
+    feature('bypasses-fix', { stage: 'implementation' }, {
+      logicalRoot: 'bypasses-fix', allowedPaths: ['src/composition'], dependsOn: ['upstream'],
+    }),
+  ] });
+  const up = await dispatchAndBind(f, 'run');
+  await recordResult(f, 'run', up.dispatch);
+  const worker = await dispatchAndBind(f, 'run');
+  const blockedResult = {
+    status: 'blocked', summary: 'Runtime compile fails outside allowedPaths.', changedFiles: [],
+    failureClass: 'scope-blocker', blocker: { kind: 'scope', summary: 'Out of allowedPaths.', repairCandidatePaths: ['src/runtime/mod.rs'] },
+  };
+  const state = (await recordResult(f, 'run', worker.dispatch, blockedResult)).state;
+  const feat = state.features.find(item => item.id === 'bypasses-fix');
+
+  assert.deepEqual(shouldRetryProjectLocalScope({ feature: feat, result: blockedResult, state, workspaceRoot: f.workspace }), ['src/runtime/mod.rs']);
+  // Refuses protected paths, cross-root paths, concurrent reservation expansion, and completed upstream owner paths.
+  assert.deepEqual(shouldRetryProjectLocalScope({ feature: feat, state, workspaceRoot: f.workspace,
+    result: { ...blockedResult, blocker: { ...blockedResult.blocker, repairCandidatePaths: ['.git/config'] } } }), []);
+  assert.deepEqual(shouldRetryProjectLocalScope({ feature: feat, state, workspaceRoot: f.workspace,
+    result: { ...blockedResult, blocker: { ...blockedResult.blocker, repairCandidatePaths: ['other/file.rs'] } } }), []);
+  assert.deepEqual(shouldRetryProjectLocalScope({ feature: feat, state, workspaceRoot: f.workspace,
+    result: { ...blockedResult, blocker: { ...blockedResult.blocker, code: 'EXECUTION_ACCESS_EXPANSION_REQUIRED' } } }), []);
+  assert.deepEqual(shouldRetryProjectLocalScope({ feature: feat, state, workspaceRoot: f.workspace,
+    result: { ...blockedResult, blocker: { ...blockedResult.blocker, repairCandidatePaths: ['src/upstream/mod.rs'] } } }), []);
+  // Refuses repeating direct reopen at the exact same sourceDigest.
+  const repeated = structuredClone(state);
+  repeated.events.push({ type: 'feature.reopened', featureId: 'bypasses-fix', reason: `[project-local-scope-reopen:${state.sourceDigest}] retry` });
+  assert.deepEqual(shouldRetryProjectLocalScope({ feature: feat, result: blockedResult, state: repeated, workspaceRoot: f.workspace }), []);
 });

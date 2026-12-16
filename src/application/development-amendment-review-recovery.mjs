@@ -75,6 +75,18 @@ const completedReviewHistory = (state, preceding, planner, transport) => {
   return history;
 };
 
+const retriedPrecedingFailure = (state, preceding, prior, row) => {
+  const owner = preceding.find(item => item.id === row.featureId && item.state === 'completed');
+  const dispatch = state.dispatches.find(item => item.dispatchId === row.dispatchId);
+  return Boolean(owner && row !== prior.find(item => item.featureId === owner.id)
+    && ['failed', 'blocked'].includes(row.result?.status) && row.changedFiles?.length === 0
+    && row.inputSourceDigest === row.outputSourceDigest && row.evidenceRefs?.length
+    && row.submissionDigest === digestJson(withoutKeys(row, ['submissionDigest']))
+    && dispatch?.status === 'committed' && dispatch.submissionId === row.submissionId
+    && dispatch.featureId === owner.id && dispatch.sourceSnapshotRef
+    && dispatch.sourceDigest === row.inputSourceDigest);
+};
+
 /** A leased planner may have left scoped files without submitting a result. */
 export const interruptedLeasedAmendmentDraft = state => {
   const metadata = state.metadata;
@@ -105,11 +117,13 @@ export const interruptedLeasedAmendmentDraft = state => {
   const history = leasedPlanningHistory(state, planner, dispatch);
   if (!history) return null;
   if (!revised) return { planner, transport: dispatch, history };
-  const prior = completedReviewHistory(state, main.slice(0, -2), planner, dispatch);
+  const preceding = main.slice(0, -2);
+  const prior = completedReviewHistory(state, preceding, planner, dispatch);
   if (!prior || history.length || Object.values(state.attempts ?? {}).some(item => item.logicalRoot === planner.logicalRoot)
     || metadata.interruptionLedger?.some(item => item.logicalRoot === planner.logicalRoot)
     || state.submissions.some(row => !prior.includes(row)
-    && !metadata.attemptCarryover?.submissionIds?.includes(row.submissionId))) return null;
+    && !metadata.attemptCarryover?.submissionIds?.includes(row.submissionId)
+    && !retriedPrecedingFailure(state, preceding, prior, row))) return null;
   return { planner, transport: dispatch, history: prior, lease, priorReview: prior.at(-1) };
 };
 

@@ -37,6 +37,8 @@
 ## 可靠性
 
 - **命令发起权仅属用户**：只允许在用户本次明确发起的命令内有界修复、重试、重接及调度；严禁凭历史授权、旧回执、恢复入口或 API 私自启动新的生命周期流程。整改 Harness 不授权实施业务项目；停止、终结或恢复额度耗尽后不得自行续发命令、换 Run 刷新额度。
+- **结果上报本地错误流程内纠偏**：子 Agent 上报的本地错误（`RESULT_CHANGED_FILES_MISMATCH`、`DELIVERY_BATCH_*`、`PROJECT_SCOPE_ADJUSTMENT_*`、schema/port 校验失败等）必须统一转为拒绝结果并走流程内 `result-correction` 重开续跑，禁止直接异常退出 Coordinator 中断用户。
+- **流程内 Harness 缺陷就地修复**：在用户已发起的 `h:local ...` 生命周期命令内，若确认系 `e:\agent-harness` 自身缺陷导致 Coordinator 异常或阻塞，且修复不触碰迁移冻结路径、不削弱验收/Gate、不直接改写业务仓源码、不手工篡改 Authority/Evidence/Receipt、不执行 git 提交/打标/删除，应直接完成根因定位、`e:\agent-harness` 最小修复、单测验证与 `dev sync`/`dev recover`，禁止停下向用户请示是否修复；仅当 H3 恢复换 Run 或本轮 `coordinationIntent` 无法同轮续跑时，再在恢复就绪后提示用户补发单次恢复命令。
 - Agent 对话、模型输出和插件内部状态都不是权威状态。
 - 所有状态写入必须支持 expected revision、幂等 command ID、原子提交和崩溃恢复。
 - 所有 Dispatch、Lease、Submission、Gate、Decision 和 Receipt 必须绑定版本、来源与内容摘要。

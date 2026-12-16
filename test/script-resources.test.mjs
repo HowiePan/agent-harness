@@ -3,7 +3,8 @@ import test from 'node:test';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { acquireResourceSlot, prepareResourceLaunch, resolveResourceLimits, runResourceBounded } from '../src/platform/plugins/execution/resource-guard.mjs';
-import { validateScriptRequest } from '../scripts/run-bounded-script.mjs';
+import { executeScriptRequest, validateScriptRequest } from '../scripts/run-bounded-script.mjs';
+import { captureWorkspace } from '../src/common/workspace-snapshot.mjs';
 
 const root = resolve('.tmp/resource-tests');
 const fixture = async t => {
@@ -68,4 +69,20 @@ test('Windows Job executes a tiny child and enforces time, output and tree lifet
   const pid = Number(tree.stdout.trim());
   assert.ok(Number.isInteger(pid) && pid > 0);
   assert.throws(() => process.kill(pid, 0));
+});
+test('workspace snapshots ignore python bytecode and bounded scripts disable bytecode generation', async t => {
+  const path = await fixture(t), pycache = resolve(path, 'scripts', '__pycache__'), script = resolve(path, 'env.mjs');
+  await mkdir(pycache, { recursive: true });
+  await writeFile(resolve(path, 'keep.txt'), 'ok\n');
+  await writeFile(resolve(pycache, 'mod.cpython-313.pyc'), 'pyc');
+  await writeFile(resolve(path, 'loose.pyc'), 'pyc');
+  const snapshot = await captureWorkspace(path);
+  assert.deepEqual(snapshot.files.map(file => file.path), ['keep.txt']);
+  await writeFile(script, 'console.log(process.env.PYTHONDONTWRITEBYTECODE ?? "");');
+  const result = await executeScriptRequest({
+    schemaVersion: 'bounded-script/1', controlRoot: process.cwd(), executable: process.execPath,
+    cwd: path, script, args: [script], inputs: [script], shard: { id: 'pyc-env', checkpoint: 'out.json' },
+  });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '1');
 });

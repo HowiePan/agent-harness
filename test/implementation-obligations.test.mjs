@@ -6,6 +6,7 @@ import { digestJson, sha256 } from '../src/common/canonical.mjs';
 import { buildImplementationContinuation } from '../src/application/implementation-continuation.mjs';
 import { mergeImplementationObligations } from '../src/application/implementation-obligations.mjs';
 import { validateDeliveryBatches } from '../src/flows/delivery-lifecycle/delivery-batches.mjs';
+import { deliveryLifecycleProfile } from '../src/flows/delivery-lifecycle/policy/delivery-lifecycle.mjs';
 import { makeFixture } from './test-support.mjs';
 import { proposal, compile, receiverId, finalId, obligationId } from './delivery-batch-support.mjs';
 
@@ -58,4 +59,57 @@ test('coalescing rejects conflicting certificate/source-exit payloads instead of
     assert.throws(() => mergeImplementationObligations([item, { ...duplicate, finalPaths: ['src/different.mjs'] }]),
       { code: 'IMPLEMENTATION_OBLIGATION_ID_CONFLICT' });
   }
+});
+
+test('version-planning submission rejects stale inline bounded-delivery obligationIds before approval', () => {
+  const valid = proposal();
+  const stale = structuredClone(valid);
+  stale.contracts = ['Updated contract text without rehashing obligationIds.'];
+  const state = { projectId: valid.projectId, metadata: { commandIntent: { action: 'replan' } }, profile: { config: {} } };
+  const feature = { id: 'plan/V1', metadata: { stage: 'version-planning' } };
+  const submit = p => deliveryLifecycleProfile.validateResult({
+    state,
+    feature,
+    result: { status: 'completed', outputs: { plan: { value: { proposedFeatures: [p] } } } },
+  });
+  assert.equal(submit(valid).ok, true);
+  const rejected = submit(stale);
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.reason, /^DELIVERY_BATCH_OBLIGATION_COVERAGE:/);
+});
+
+test('approved compiled inline runs reconcile unambiguous 1:1 stale SHA-256 obligation IDs while rejecting ambiguous or invented IDs', async t => {
+  const f = await makeFixture(); t.after(f.cleanup);
+  await mkdir(resolve(f.workspace, 'src'), { recursive: true });
+  const stale = proposal();
+  stale.contracts = ['Updated receiver contract wording after review revision.'];
+  stale.verification = ['Updated verification wording after review revision.'];
+  const features = compile(stale);
+  const approvedState = { features, submissions: [], attempts: {}, metadata: { approvedPlan: { runId: 'plan-run-1' } } };
+  for (const feature of features) {
+    const context = await buildImplementationContinuation(approvedState, feature, f.workspace);
+    assert.deepEqual(context.obligations.map(item => item.id), feature.metadata.deliveryBatch.obligationIds);
+    if (feature.metadata.deliveryBatch.phase === 'convergence') {
+      assert.deepEqual(context.originalObligationIds, [receiverId, finalId]);
+      assert.equal(context.obligations[0].specification, stale.verification[0]);
+    } else {
+      assert.equal(context.obligations[0].description, stale.contracts[0]);
+    }
+  }
+  await assert.rejects(buildImplementationContinuation({ features, submissions: [], attempts: {} }, features[0], f.workspace),
+    { code: 'DELIVERY_BATCH_OBLIGATION_COVERAGE' });
+  const invented = proposal();
+  invented.deliveryBatches[1].obligationIds = ['invented'];
+  invented.deliveryBatches[1].checks[0].covers = ['invented'];
+  const inventedFeatures = compile(invented);
+  await assert.rejects(buildImplementationContinuation({ ...approvedState, features: inventedFeatures }, inventedFeatures[0], f.workspace),
+    { code: 'DELIVERY_BATCH_OBLIGATION_COVERAGE' });
+  const ambiguous = proposal();
+  ambiguous.contracts = ['First updated contract', 'Second updated contract'];
+  const staleC2 = obligationId('contract', 'Old second contract');
+  ambiguous.deliveryBatches[0].obligationIds = [receiverId, staleC2];
+  ambiguous.deliveryBatches[0].checks[0].covers = [receiverId, staleC2];
+  const ambiguousFeatures = compile(ambiguous);
+  await assert.rejects(buildImplementationContinuation({ ...approvedState, features: ambiguousFeatures }, ambiguousFeatures[0], f.workspace),
+    { code: 'DELIVERY_BATCH_OBLIGATION_COVERAGE' });
 });

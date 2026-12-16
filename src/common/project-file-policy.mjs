@@ -1,6 +1,7 @@
 import { posix, resolve } from 'node:path';
 import { assert } from './errors.mjs';
 import { assertNoLinkPath } from './paths.mjs';
+import { markResultCorrection } from '../platform/execution/result-correction.mjs';
 import { executionAccessOf, executionAccessConflict, safeProjectFile } from './execution-access.mjs';
 export { safeProjectFile } from './execution-access.mjs';
 
@@ -52,14 +53,18 @@ export const projectPathAdjustments = ({ feature, policy, changedFiles, result }
   if (!policy) return [];
   const deviations = changedFiles.filter(path => !withinOriginalFeatureScope(feature, path));
   const adjustments = result.scopeAdjustments ?? [];
-  assert(adjustments.every(item => changedFiles.includes(item.path)), 'PROJECT_SCOPE_ADJUSTMENT_INVALID', 'Scope explanations must refer to actual changed files.');
-  return deviations.map(path => {
-    const explanation = adjustments.find(item => item.path === path);
-    const reason = explanation?.reason ?? result.summary;
-    assert(typeof reason === 'string' && reason.trim().length > 0,
-      'PROJECT_SCOPE_EXPLANATION_REQUIRED', `Explain how the project-local adjustment serves the current acceptance: ${path}`);
-    return { path, reason };
-  });
+  try {
+    assert(adjustments.every(item => changedFiles.includes(item.path)), 'PROJECT_SCOPE_ADJUSTMENT_INVALID', 'Scope explanations must refer to actual changed files.');
+    return deviations.map(path => {
+      const explanation = adjustments.find(item => item.path === path);
+      const reason = explanation?.reason ?? result.summary;
+      assert(typeof reason === 'string' && reason.trim().length > 0,
+        'PROJECT_SCOPE_EXPLANATION_REQUIRED', `Explain how the project-local adjustment serves the current acceptance: ${path}`);
+      return { path, reason };
+    });
+  } catch (error) {
+    throw markResultCorrection(error);
+  }
 };
 
 // Dispatch-bound reservations coordinate native tasks; they are not OS ACLs.

@@ -265,13 +265,17 @@ export const createAntigravitySubagentHostAdapter = ({
         });
       }
       const taskName = `ah_${digestJson({ sessionId, ...binding }).slice(0, 20)}`;
+      const deliveryNotes = [
+        `Send the terminal result JSON via send_message with exact Recipient: "${sessionId}" (copy verbatim; do not alter any character).`,
+        'Validate your exact JSON payload with JSON.parse before sending so no bracket or string syntax errors occur.',
+        'Host lease handshake note: right after spawn, the parent session services manage_subagents(Action: "list") within ~5-15s so AuthorityStore commits your active Lease. Perform read-only inspection first; if dev amendment-materialize or run-bounded-script returns PLAN_AMENDMENT_ACTIVE_DISPATCH_REQUIRED or SCRIPT_POLICY_BINDING_INVALID immediately after spawn, use schedule(DurationSeconds: 10) and retry once before treating it as blocked.',
+        ...(prompt.includes('delivery-plan-v1')
+          ? ['Before submitting a delivery-plan-v1 artifact via planRef, verify with a read-only check that checks[].inputs exist or have upstream producers, any executionAccess.readPaths covers its batch checks[].inputs, and all dependency edges are acyclic without convergence-to-descendant inversions.']
+          : []),
+      ];
       const deliveryNote = [
         'Antigravity Host Delivery Requirements:',
-        `1. Send the terminal result JSON via send_message with exact Recipient: "${sessionId}" (copy verbatim; do not alter any character).`,
-        '2. Validate your exact JSON payload with JSON.parse before sending so no bracket or string syntax errors occur.',
-        ...(prompt.includes('delivery-plan-v1')
-          ? ['3. Before submitting a delivery-plan-v1 artifact via planRef, verify with a read-only check that checks[].inputs exist or have upstream producers, any executionAccess.readPaths covers its batch checks[].inputs, and all dependency edges are acyclic without convergence-to-descendant inversions.']
-          : []),
+        ...deliveryNotes.map((line, index) => `${index + 1}. ${line}`),
       ].join('\n');
       const request = createRequest({
         operation: 'spawn',

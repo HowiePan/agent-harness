@@ -522,3 +522,224 @@ test('rejected candidate and correction bytes need original committed evidence; 
   assert.equal(state.submissions[2].submissionDigest,
     digestJson(withoutKeys(state.submissions[2], ['submissionDigest'])));
 });
+
+test('covered featureIds expansion under /proposedFeatures and ordinary-resumed contract-change diagnostics stay verifiable', () => {
+  const { original, state: replacement, args } = scopeCorrectionFixture();
+  const state = structuredClone(original);
+  const revision = state.metadata.planRevision;
+  revision.parentPlan = structuredClone(replacement.metadata.planRevision.parentPlan);
+  const baseScope = structuredClone(replacement.metadata.planRevision.amendmentScope);
+  baseScope.featureIds = ['A1', 'A2'];
+  baseScope.planPointers = ['/proposedFeatures'];
+  baseScope.documents[0].allowedPointers = ['/proposedFeatures'];
+  revision.amendmentScope = baseScope;
+  revision.changeRequestDigest = digestJson({ target: args.intent.target, amendmentScope: baseScope });
+  state.metadata.commandIntent.planRevision = revision;
+  state.submissions[0].result.outputs.amendment.value.changeRequestDigest = revision.changeRequestDigest;
+  state.submissions[0].submissionDigest = digestJson(withoutKeys(state.submissions[0], ['submissionDigest']));
+
+  const nextScope = structuredClone(baseScope);
+  nextScope.featureIds.push('A3');
+  revision.parentPlan.proposedFeatures.push({
+    id: 'A3', projectId: state.projectId, disposition: 'project-owned', deliveryBatches: [{ id: 'b1' }],
+  });
+  const nextRequest = { target: args.intent.target, amendmentScope: nextScope };
+  const blocked = state.submissions[2];
+
+  // Replace the clean diagnostic with the interrupted REPAIR_SCOPE_EXPANSION + ordinary-resume sequence.
+  const firstDiagFeature = state.features.find(f => f.metadata?.intervention);
+  const firstDiagSub = state.submissions.find(s => s.featureId === firstDiagFeature.id);
+  firstDiagSub.result.outputs.diagnosis.value.conclusion = 'contract-change';
+  firstDiagSub.result.outputs.diagnosis.value.repairPaths = ['harness.json', 'docs/amend'];
+  firstDiagSub.result.outputs.diagnosis.value.contractReview = {
+    alternatives: [{ actionId: 'expand', state: 'protected', attemptSubmissionIds: [blocked.submissionId] }],
+  };
+  firstDiagSub.submissionDigest = digestJson(withoutKeys(firstDiagSub, ['submissionDigest']));
+  state.decisions = [{
+    id: `intervention-assessed/${firstDiagSub.submissionId}`,
+    decision: 'verified',
+    assessment: {
+      disposition: 'correction-required',
+      contractReviewVerified: true,
+      issues: [{ code: 'REPAIR_SCOPE_EXPANSION', path: 'harness.json' }],
+    },
+  }];
+  const followUpId = 'diagnostic/followup';
+  state.features.push({
+    id: followUpId,
+    kind: 'execution-diagnostic',
+    state: 'pending',
+    allowedPaths: [],
+    metadata: {
+      stage: 'execution-diagnostic',
+      intervention: {
+        ...firstDiagFeature.metadata.intervention,
+        correctionOf: firstDiagSub.submissionId,
+      },
+    },
+  });
+  state.dispatches.push({
+    dispatchId: 'dispatch-followup',
+    featureId: followUpId,
+    status: 'superseded',
+    generation: 1,
+  });
+  state.metadata.interruptionLedger.push({
+    id: followUpId,
+    sourceSubmissionId: blocked.submissionId,
+    correctionOf: firstDiagSub.submissionId,
+  });
+  state.recoveryArchives = [{ mode: 'ordinary-resume', generation: 1, epoch: 1 }];
+
+  const retryArgs = { ...args, states: [state], request: nextRequest, scope: nextScope, artifactDigest: state.artifactDigest };
+  const ref = selectAmendmentRetry(retryArgs);
+  assert.equal(ref.preservedDraft.scopeCorrection.submissionId, firstDiagSub.submissionId);
+  const nextPlan = {
+    intent: {
+      ...args.intent,
+      planRevision: {
+        ...revision,
+        amendmentScope: nextScope,
+        changeRequestDigest: digestJson(nextRequest),
+        replacesAmendment: ref,
+      },
+    },
+  };
+  assert(matchesAmendmentRetry(state, nextPlan));
+  assert(matchesAmendmentRetry({ ...state, status: 'superseded' }, nextPlan));
+
+  // Guardrails stay strict: out-of-scope repairPaths or missing ordinary-resume archive must still fail.
+  const badPath = structuredClone(state);
+  const badSub = badPath.submissions.find(s => s.featureId === firstDiagFeature.id);
+  badSub.result.outputs.diagnosis.value.repairPaths = ['scope.json'];
+  badSub.submissionDigest = digestJson(withoutKeys(badSub, ['submissionDigest']));
+  assert.throws(() => selectAmendmentRetry({ ...retryArgs, states: [badPath] }), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
+
+  const noArchive = structuredClone(state);
+  noArchive.recoveryArchives = [];
+  assert.throws(() => selectAmendmentRetry({ ...retryArgs, states: [noArchive] }), { code: 'PLAN_AMENDMENT_RETRY_UNSAFE' });
+});
+
+test('mixed carried and newly opened findings with verified in-scope repairPaths support retry and carryover', () => {
+  const { original, state: replacement, args } = scopeCorrectionFixture();
+  const state = structuredClone(original);
+  const revision = state.metadata.planRevision;
+  revision.parentPlan = structuredClone(replacement.metadata.planRevision.parentPlan);
+  const baseScope = structuredClone(replacement.metadata.planRevision.amendmentScope);
+  baseScope.featureIds = ['A1', 'A2'];
+  baseScope.planPointers = ['/proposedFeatures'];
+  baseScope.documents[0].allowedPointers = ['/proposedFeatures'];
+  revision.amendmentScope = baseScope;
+  revision.changeRequestDigest = digestJson({ target: args.intent.target, amendmentScope: baseScope });
+
+  const carriedFindingDef = {
+    id: 'PR-CARRIED-01',
+    severity: 'P2',
+    summary: 'Earlier finding carried across retries.',
+    affectedPaths: ['docs/amend/candidate.json'],
+    evidence: ['source declaration'],
+  };
+  const originReview = structuredClone(state.submissions[1]);
+  originReview.submissionId = 'origin-review-sub';
+  originReview.result.findings = [carriedFindingDef];
+  originReview.submissionDigest = digestJson(withoutKeys(originReview, ['submissionDigest']));
+  revision.replacesAmendment = {
+    runId: 'run-origin',
+    revision: 1,
+    authorityDigest: 'a'.repeat(64),
+    lifecyclePlanDigest: 'b'.repeat(64),
+    sourceDigest: state.sourceDigest,
+    preservedDraft: {
+      acceptance: 'unaccepted-requires-planning-and-review',
+      reviewRoundsUsed: 1,
+      deltaRef: { path: 'docs/amend/delta.json', sha256: 'c'.repeat(64) },
+      rejectedReview: {
+        submissionId: originReview.submissionId,
+        evidenceRefs: originReview.evidenceRefs,
+        originRunId: 'run-origin',
+        value: originReview.result.outputs['plan-review'].value,
+        submission: originReview,
+      },
+      openFindings: [validateFinding({
+        ...carriedFindingDef,
+        source: 'review',
+        featureId: 'plan-review/V1',
+        evidenceRefs: originReview.evidenceRefs,
+        status: 'open',
+        openedAt: '2026-12-12T00:00:00Z',
+      })],
+    },
+  };
+  state.metadata.commandIntent.planRevision = revision;
+  state.submissions[0].result.outputs.amendment.value.changeRequestDigest = revision.changeRequestDigest;
+  state.submissions[0].submissionDigest = digestJson(withoutKeys(state.submissions[0], ['submissionDigest']));
+
+  const newFindingDef = {
+    id: 'PR-NEW-01',
+    severity: 'P0',
+    summary: 'Newly opened finding in current retry.',
+    affectedPaths: ['docs/amend/candidate.json'],
+    evidence: ['source declaration'],
+  };
+  const reviewSub = state.submissions[1];
+  reviewSub.result.findings = [newFindingDef];
+  reviewSub.result.outputs['plan-review'].value.reviewedFeatureIds = ['A1', 'A2'];
+  reviewSub.result.outputs['plan-review'].value.findings = [
+    'PR-CARRIED-01 [P2]: Earlier finding carried across retries.',
+    'PR-NEW-01 [P0]: Newly opened finding in current retry.',
+  ];
+  reviewSub.submissionDigest = digestJson(withoutKeys(reviewSub, ['submissionDigest']));
+
+  state.findings = [
+    validateFinding({ ...revision.replacesAmendment.preservedDraft.openFindings[0], source: 'authority-snapshot', openedAt: '2026-12-13T00:00:00Z' }),
+    validateFinding({ ...newFindingDef, source: 'review', featureId: reviewSub.featureId, evidenceRefs: reviewSub.evidenceRefs, status: 'open', openedAt: '2026-12-13T00:01:00Z' }),
+  ];
+
+  const diagFeature = state.features.find(f => f.metadata?.intervention);
+  const diagSub = state.submissions.find(s => s.featureId === diagFeature.id);
+  const blocked = state.submissions[2];
+  diagSub.result.outputs.diagnosis.value.conclusion = 'contract-change';
+  diagSub.result.outputs.diagnosis.value.repairPaths = ['docs/amend'];
+  diagSub.result.outputs.diagnosis.value.contractReview = {
+    alternatives: [{ actionId: 'expand', state: 'protected', attemptSubmissionIds: [blocked.submissionId] }],
+  };
+  diagSub.submissionDigest = digestJson(withoutKeys(diagSub, ['submissionDigest']));
+  state.decisions = [{
+    id: `intervention-assessed/${diagSub.submissionId}`,
+    decision: 'verified',
+    assessment: {
+      disposition: 'blocked',
+      contractReviewVerified: true,
+      issues: [],
+    },
+  }];
+
+  const nextScope = structuredClone(baseScope);
+  nextScope.featureIds.push('A3');
+  revision.parentPlan.proposedFeatures.push({
+    id: 'A3', projectId: state.projectId, disposition: 'project-owned', deliveryBatches: [{ id: 'b1' }],
+  });
+  const nextRequest = { target: args.intent.target, amendmentScope: nextScope };
+  const ref = selectAmendmentRetry({
+    ...args,
+    states: [state],
+    request: nextRequest,
+    scope: nextScope,
+    artifactDigest: state.artifactDigest,
+  });
+  assert.equal(ref.preservedDraft.openFindings.length, 2);
+  assert.equal(ref.preservedDraft.priorRejectedReviews.length, 1);
+  assert.equal(ref.preservedDraft.priorRejectedReviews[0].submissionId, 'origin-review-sub');
+  const nextPlan = {
+    intent: {
+      ...args.intent,
+      planRevision: {
+        ...revision,
+        amendmentScope: nextScope,
+        changeRequestDigest: digestJson(nextRequest),
+        replacesAmendment: ref,
+      },
+    },
+  };
+  assert(matchesAmendmentRetry(state, nextPlan));
+});

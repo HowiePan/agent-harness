@@ -3,7 +3,7 @@ import { relative, resolve } from 'node:path';
 import { digestJson, sha256 } from './canonical.mjs';
 import { slash } from './paths.mjs';
 
-const defaultExcluded = new Set(['.git', 'node_modules', 'target', 'dist', 'coverage', '.agent-harness-data']);
+const defaultExcluded = new Set(['.git', 'node_modules', 'target', 'dist', 'coverage', '.agent-harness-data', '__pycache__']);
 
 export const captureWorkspace = async (rootInput, { excluded = [] } = {}) => {
   const root = resolve(rootInput);
@@ -14,7 +14,7 @@ export const captureWorkspace = async (rootInput, { excluded = [] } = {}) => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const absolute = resolve(directory, entry.name);
       const path = slash(relative(root, absolute));
-      if (excludedNames.has(entry.name) || excludedPaths.some(excludedPath => path === excludedPath || path.startsWith(`${excludedPath}/`)) || entry.name.endsWith('.tmp') || entry.name.endsWith('.log')) continue;
+      if (excludedNames.has(entry.name) || excludedPaths.some(excludedPath => path === excludedPath || path.startsWith(`${excludedPath}/`)) || entry.name.endsWith('.tmp') || entry.name.endsWith('.log') || entry.name.endsWith('.pyc')) continue;
       const info = await lstat(absolute);
       if (info.isSymbolicLink()) continue;
       if (info.isDirectory()) await visit(absolute);

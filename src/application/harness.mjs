@@ -8,6 +8,7 @@ import { buildDispatchPacket, HarnessKernel, leaseHealth } from '../kernel/kerne
 import { selectCompletionCarryoverSource } from '../kernel/completion-carryover.mjs';
 import { digestJson, newId, sha256 } from '../common/canonical.mjs';
 import { assert } from '../common/errors.mjs';
+import { markResultCorrection } from '../platform/execution/result-correction.mjs';
 import { PluginHost } from '../platform/plugins/host.mjs';
 import { createConflictScheduler } from '../platform/plugins/scheduler/conflict-scheduler.mjs';
 import { createJsonCodec } from '../platform/plugins/codec/json-codec.mjs';
@@ -1448,9 +1449,12 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
         assert(!state.metadata?.operatorStop?.requested, 'OPERATOR_EXECUTION_STOPPED', 'Preserve the observed result without continuing a stopped execution.');
         const receipt = runtimeEvidence?.hostResultReceipt;
         const spawn = current.runtimeReceipt?.hostSpawnReceipt;
+        const rejectionDigestMatch = runtimeEvidence?.resultRejection
+          && receipt?.rejectionDigest === runtimeEvidence.resultRejection.receiptDigest
+          && receipt?.resultDigest === runtimeEvidence.resultRejection.nativeOutputDigest;
         assert(spawn?.effectId && receipt?.effectId === spawn.effectId && receipt.provider === spawn.provider
           && receipt.operation === 'result' && receipt.agentId === current.agentId && receipt.dispatchId === dispatchId
-          && receipt.resultDigest === registration.binding.nativeResultDigest
+          && (receipt.resultDigest === registration.binding.nativeResultDigest || rejectionDigestMatch)
           && /^[a-f0-9]{64}$/.test(receipt.observationRequestDigest ?? ''),
         'VISIBLE_AGENT_HEARTBEAT_EXPIRED', 'Result registration cannot renew an expired Lease without its bound Host result Receipt.');
         // The terminal task no longer emits progress. Re-observe it through
@@ -1535,8 +1539,22 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
           && runtimeEvidence.hostResultReceipt?.observationRequestDigest === hostTerminalFailure.observationRequestDigest
           && runtimeEvidence.hostResultReceipt?.terminalFailureDigest === receiptDigest,
         'RESULT_HOST_TERMINAL_RECEIPT_BINDING_MISMATCH', 'Native terminal failure Receipt is not bound to the Lease, Dispatch, and Host observation.');
-      } else {
-        assert(digestJson(claimedChangedFiles) === digestJson(actualChangedFiles), 'RESULT_CHANGED_FILES_MISMATCH', 'Runtime changed-files claim does not match the workspace snapshot diff.', { claimedChangedFiles, actualChangedFiles });
+      } else if (digestJson(claimedChangedFiles) !== digestJson(actualChangedFiles)) {
+        const claimedSet = new Set(claimedChangedFiles);
+        const actualSet = new Set(actualChangedFiles);
+        const missing = actualChangedFiles.filter(path => !claimedSet.has(path));
+        const extra = claimedChangedFiles.filter(path => !actualSet.has(path));
+        const errors = [
+          ...missing.map(path => `missing from changedFiles: ${path}`),
+          ...extra.map(path => `not changed in workspace: ${path}`),
+        ];
+        try {
+          assert(false, 'RESULT_CHANGED_FILES_MISMATCH', 'Runtime changed-files claim does not match the workspace snapshot diff.', {
+            claimedChangedFiles, actualChangedFiles, missing, extra, errors,
+          });
+        } catch (error) {
+          throw markResultCorrection(error);
+        }
       }
       if(['completed','verification-ready'].includes(validatedResult.status))await previewDependencyRepairs(state,{
         submissionId:`registration-preview/${dispatchId}`,dispatchId,featureId:feature.id,

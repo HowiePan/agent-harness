@@ -262,6 +262,7 @@ export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceSt
   const reviewDrafts = new Map(drafts.map(draft => [draft, interruptedAmendmentReviewDraft(draft)])
     .filter(([, review]) => review));
   const historicalOutputs = new Map();
+  const draftChains = new Map();
   for (const draft of new Set([...partialDrafts, ...reviewDrafts.keys()])) {
     const review = reviewDrafts.get(draft);
     const plannerId = review?.planner.featureId ?? draft.features.find(row => row.metadata?.stage === 'version-planning').id;
@@ -277,8 +278,17 @@ export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceSt
       const before = history[index - 1], after = history[index];
       assert(before.outputSourceDigest === after.inputSourceDigest, 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID',
         'Partial planning submissions do not form a continuous source history.', { runId: draft.runId, submissionId: after.submissionId });
-      historicalOutputs.set(before, after);
+      historicalOutputs.set(before, { submission: after, draft });
     }
+    if (history.length) draftChains.set(draft.runId, { draft, first: history[0], last: history.at(-1) });
+  }
+  for (const { draft, last } of draftChains.values()) {
+    const next = draft.status === 'superseded' ? draftChains.get(draft.metadata?.supersededByRunId) : null;
+    if (!next) continue;
+    assert(last.outputSourceDigest === next.first.inputSourceDigest, 'PLAN_AMENDMENT_DRAFT_ARTIFACT_INVALID',
+      'Retired planning draft does not form a continuous source history into its replacement Run.',
+      { runId: draft.runId, nextRunId: next.draft.runId, submissionId: next.first.submissionId });
+    historicalOutputs.set(last, { submission: next.first, draft: next.draft });
   }
   const capacityDrafts = new Map();
   for (const draft of drafts) {
@@ -306,8 +316,11 @@ export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceSt
     const rejectedResult = rejected && (submission === rejected.planner || submission === rejected.blocked
       || rejected.earlierPlanners?.includes(submission));
     const interrupted = reviewDrafts.get(draft)?.planner === submission;
+    const partialFailureClasses = partialDrafts.has(draft)
+      ? ['planning-incomplete', 'incomplete-planning', 'environment-blocker', 'runtime-contract']
+      : ['planning-incomplete', 'incomplete-planning'];
     const incomplete = (partialDrafts.has(draft) || reviewDrafts.has(draft) && historicalOutputs.has(submission))
-      && ['planning-incomplete', 'incomplete-planning'].includes(submission.result?.failureClass)
+      && partialFailureClasses.includes(submission.result?.failureClass)
       && ['failed', 'blocked'].includes(submission.result.status);
     assert((submission.result?.status === 'blocked' && submission.result.failureClass === 'scope-blocker'
       || rejectedResult || interrupted || incomplete || capacityDrafts.get(draft) === submission)
@@ -318,8 +331,9 @@ export const verifyBlockedDraftArtifacts = async ({ drafts, snapshot, evidenceSt
     invalid, 'Draft artifact must belong to a committed unapproved blocked planning chain.',
     { runId: draft.runId, submissionId: submission.submissionId });
     const historical = historicalOutputs.get(submission);
-    const output = historical ? await readHistoricalOutput({ draft, submission,
-      nextDispatch: draft.dispatches.find(row => row.dispatchId === historical.dispatchId), snapshot, evidenceStore }) : current;
+    const nextDraft = historical?.draft ?? draft;
+    const output = historical ? await readHistoricalOutput({ draft: nextDraft, submission,
+      nextDispatch: nextDraft.dispatches.find(row => row.dispatchId === historical.submission.dispatchId), snapshot, evidenceStore }) : current;
     await verifySubmissionArtifacts({ draft, submission, dispatch, snapshot, output, evidenceStore });
     for (const path of submission.changedFiles) verified.add(path);
   }

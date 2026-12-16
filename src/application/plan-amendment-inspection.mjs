@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { assert } from '../common/errors.mjs';
-import { canonicalChunks, digestJson, sha256 } from '../common/canonical.mjs';
+import { canonicalChunks, digestJson, matchesPinnedTextDigest } from '../common/canonical.mjs';
 import { assertNoLinkPath } from '../common/paths.mjs';
 import { captureWorkspace } from '../common/workspace-snapshot.mjs';
 import { selectPlanRevisionParent, preparePlanRevisionIntent } from './plan-revision.mjs';
@@ -21,7 +21,7 @@ export const inspectPlanAmendment = async ({ project, selector, workflowId, work
   assertAmendmentDocumentPins(context.planRevision);
   for (const document of scope.documents) {
     const path = assertNoLinkPath(workspaceRoot, resolve(workspaceRoot, document.source.path), 'amendment input');
-    assert(sha256(await readFile(path)) === document.source.sha256,
+    assert(matchesPinnedTextDigest(await readFile(path), document.source.sha256),
       'PLAN_AMENDMENT_INPUT_STALE', `Amendment input changed: ${document.source.path}`);
   }
   const snapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded ?? [] });
