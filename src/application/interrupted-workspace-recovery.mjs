@@ -43,7 +43,15 @@ export const settledActiveImplementation = state => {
 
 export const hasUnleasedNativeFence = (effect, { allowUnobservedAbsence = false } = {}) => {
   const agent = effect?.canonicalAgentName, outcome = effect?.outcome;
-  if (!agent || effect.state !== 'contained') return false;
+  if (effect?.state !== 'contained') return false;
+  if (!agent) {
+    return Boolean(allowUnobservedAbsence
+      && effect.contract?.id === 'antigravity-subagent-native'
+      && effect.nativeTaskName === null && effect.nativeResult === null
+      && ['development-run-recovery-unleased', 'preflight-reconciliation'].includes(outcome?.reason)
+      && outcome?.disposition === 'not-observed' && outcome?.observedAgentName === null
+      && hash(outcome?.observationRequestDigest));
+  }
   const observedWithoutSpawnReceipt = effect.nativeTaskName === null && effect.nativeResult === null
     && typeof effect.sessionId === 'string'
     && effect.taskName === `ah_${digestJson({ sessionId: effect.sessionId, ...effect.binding }).slice(0, 20)}`
@@ -111,13 +119,21 @@ export const assessInterruptedWorkspace = ({ state, before, after, effect, prepa
       && spawn.dispatchId === dispatch.dispatchId && spawn.packetDigest === dispatch.packetDigest
       && spawn.promptDigest === lease.runtimeReceipt?.prompt?.promptDigest, code,
     'The settled active Lease and Feature must retain their original Dispatch identity and paths.');
-    assert(effect.state === 'settled' && ['result-observed', 'result-rejected'].includes(effect.outcome?.disposition)
+    const settled = effect.state === 'settled' && ['result-observed', 'result-rejected'].includes(effect.outcome?.disposition);
+    const fencedActive = effect.state === 'contained' && effect.outcome?.reason === 'development-run-recovery' && (
+      ['interrupted', 'absent-after-interrupt'].includes(effect.outcome?.disposition)
+        && effect.outcome.target === lease.agentId
+        && [effect.outcome.interruptRequestDigest, effect.outcome.interruptResultDigest, effect.outcome.verificationRequestDigest].every(hash)
+        && (effect.outcome.disposition !== 'absent-after-interrupt' || hash(effect.outcome.observationRequestDigest))
+      || effect.outcome?.disposition === 'already-terminal'
+        && effect.outcome.observedAgentName === lease.agentId && hash(effect.outcome.observationRequestDigest));
+    assert((settled || fencedActive)
       && effect.canonicalAgentName === lease.agentId && effect.nativeTaskName === spawn.nativeTaskName
       && effect.sessionId === spawn.sessionId && effect.requestDigest === spawn.requestDigest
       && effect.binding?.projectId === state.projectId && effect.binding.runId === state.runId
       && effect.binding.dispatchId === dispatch.dispatchId && effect.binding.packetDigest === dispatch.packetDigest
       && effect.binding.promptDigest === spawn.promptDigest, code,
-    'Settled active source recovery requires a settled native Host Effect bound to this Lease.');
+    'Settled active source recovery requires a settled or natively fenced Host Effect bound to this Lease.', { reason: 'native-containment' });
     const changedFiles = assessDraftSource({ state, before, after, dispatch, feature });
     return { dispatch, lease, feature, changedFiles };
   }

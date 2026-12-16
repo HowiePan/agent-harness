@@ -158,7 +158,7 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
     transcriptPath: intent.transcriptPath ?? null,
     expectedCwd: intent.executionWorkspaceRoot,
     onRejected: createHostExchangeDiagnosticWriter({ controlRoot: intent.harness.controlRoot, dataRoot: intent.harness.dataRoot }),
-    responseTimeoutMs: 1800000,
+    responseTimeoutMs: 7200000,
   });
 
   try {
@@ -167,7 +167,7 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
       controlRoot: intent.harness.controlRoot,
       dataRoot: intent.harness.dataRoot,
       sessionId: intent.conversationId,
-      waitTimeoutMs: 60000,
+      waitTimeoutMs: 300000,
       readSettledObservation: ({ effect, agentId }) => readHostNativeObservation({
         controlRoot: intent.harness.controlRoot,
         dataRoot: intent.harness.dataRoot,

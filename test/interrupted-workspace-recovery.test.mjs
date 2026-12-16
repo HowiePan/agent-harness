@@ -4,7 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { digestJson } from '../src/common/canonical.mjs';
 import { captureWorkspace } from '../src/common/workspace-snapshot.mjs';
-import { assessInterruptedWorkspace, recoverInterruptedWorkspace, readInterruptedWorkspaceDraft, settledActiveImplementation } from '../src/application/interrupted-workspace-recovery.mjs';
+import { assessInterruptedWorkspace, hasUnleasedNativeFence, recoverInterruptedWorkspace, readInterruptedWorkspaceDraft, settledActiveImplementation } from '../src/application/interrupted-workspace-recovery.mjs';
 import { assessRecoveredImplementationContinuation } from '../src/application/plan-source-compatibility.mjs';
 import { makeFixture } from './test-support.mjs';
 import { verifyInterruptedBaseline, captureAmendmentBaselines } from '../src/application/plan-amendment-baseline.mjs';
@@ -269,5 +269,56 @@ test('settled active implementation preserves project-local edits across referen
       readHostEffect: async () => settledEffect, settledActive: true });
     assert.deepEqual(claim.changedFiles, ['scripts/check.ps1', 'src/runtime.txt']);
     assert.equal(claim.patchReceiptDigest, H);
+  } finally { await f.cleanup(); }
+});
+
+test('hasUnleasedNativeFence accepts observation-contained unobserved Antigravity spawn only when allowUnobservedAbsence is true', () => {
+  const unobservedAntigravity = {
+    state: 'contained',
+    contract: { id: 'antigravity-subagent-native', version: '1.0.0' },
+    canonicalAgentName: null,
+    nativeTaskName: null,
+    nativeResult: null,
+    outcome: {
+      reason: 'development-run-recovery-unleased',
+      disposition: 'not-observed',
+      observedAgentName: null,
+      observationRequestDigest: H,
+    },
+  };
+  assert.equal(hasUnleasedNativeFence(unobservedAntigravity, { allowUnobservedAbsence: true }), true);
+  assert.equal(hasUnleasedNativeFence(unobservedAntigravity, { allowUnobservedAbsence: false }), false);
+  assert.equal(hasUnleasedNativeFence({ ...unobservedAntigravity, state: 'spawn-requested' }, { allowUnobservedAbsence: true }), false);
+  assert.equal(hasUnleasedNativeFence({ ...unobservedAntigravity, contract: { id: 'codex-collaboration-native' } }, { allowUnobservedAbsence: true }), false);
+  assert.equal(hasUnleasedNativeFence({ ...unobservedAntigravity, outcome: { ...unobservedAntigravity.outcome, observationRequestDigest: null } }, { allowUnobservedAbsence: true }), false);
+});
+
+test('settledActive implementation preserves in-scope draft when active Lease is natively fenced during development-run-recovery', async () => {
+  const f = await fixture();
+  try {
+    f.state.status = 'running';
+    f.state.generation = 1;
+    f.state.events.pop();
+    f.state.features[1].state = 'running';
+    f.state.dispatches[0].status = 'assigned';
+    f.state.leases[0].status = 'active';
+    const fencedActiveEffect = {
+      ...f.effect,
+      state: 'contained',
+      outcome: {
+        reason: 'development-run-recovery',
+        disposition: 'interrupted',
+        target: f.state.leases[0].agentId,
+        observationRequestDigest: H,
+        interruptRequestDigest: H,
+        interruptResultDigest: H,
+        verificationRequestDigest: H,
+      },
+    };
+    const assessed = assessInterruptedWorkspace({ state: f.state, before: f.before, after: f.after, effect: fencedActiveEffect, settledActive: true });
+    assert.deepEqual(assessed.changedFiles, ['src/runtime.txt']);
+    assert.throws(() => assessInterruptedWorkspace({ state: f.state, before: f.before, after: f.after,
+      effect: { ...fencedActiveEffect, outcome: { ...fencedActiveEffect.outcome, reason: 'preflight-reconciliation' } }, settledActive: true }),
+    { code: 'INTERRUPTED_SOURCE_RECOVERY_UNVERIFIED' });
   } finally { await f.cleanup(); }
 });

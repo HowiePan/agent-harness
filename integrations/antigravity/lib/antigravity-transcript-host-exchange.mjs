@@ -38,6 +38,34 @@ const assertNoSymlinkFile = async filePath => {
   return canonical;
 };
 
+const statTranscriptActivity = async filePath => {
+  try {
+    const stats = await lstat(filePath);
+    if (stats.isSymbolicLink() || !stats.isFile()) return null;
+    return { mtimeMs: stats.mtimeMs, size: stats.size };
+  } catch {
+    return null;
+  }
+};
+
+const resolveSafeSubagentTranscriptPath = async (transcriptUri, parentTranscriptPath) => {
+  if (typeof transcriptUri !== 'string' || !transcriptUri.length || !parentTranscriptPath) return null;
+  let candidatePath = transcriptUri;
+  if (transcriptUri.startsWith('file://')) {
+    try { candidatePath = fileURLToPath(transcriptUri); }
+    catch { return null; }
+  }
+  if (!isAbsolute(candidatePath)) return null;
+  const brainRoot = await realpath(resolve(dirname(parentTranscriptPath), '..', '..', '..')).catch(() => null);
+  if (!brainRoot) return null;
+  try {
+    const canonical = await assertNoSymlinkFile(candidatePath);
+    return inside(brainRoot, canonical) ? canonical : null;
+  } catch {
+    return null;
+  }
+};
+
 export const decodeAntigravityToolArgs = args => {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return {};
   const decoded = {};
@@ -392,8 +420,8 @@ export const createAntigravityTranscriptHostExchange = ({
   let watermarkStep = minStepIndex;
   let closed = false;
 
-  const reject = async (code, message, request, observed = null) => {
-    closed = true;
+  const reject = async (code, message, request, observed = null, { closeExchange = true } = {}) => {
+    if (closeExchange) closed = true;
     const rawLine = observed ? JSON.stringify(observed) : '';
     const details = {
       requestId: request.requestId,
@@ -435,6 +463,8 @@ export const createAntigravityTranscriptHostExchange = ({
       if (request.tool === 'wait_subagent') {
         const targetAgentId = request.arguments?.conversationId;
         const waitMs = Math.min(request.arguments?.timeoutMs ?? responseTimeoutMs, responseTimeoutMs);
+        const safeSubagentPath = await resolveSafeSubagentTranscriptPath(request.arguments?.transcriptUri, session.transcriptPath);
+        const initialActivity = safeSubagentPath ? await statTranscriptActivity(safeSubagentPath) : null;
         const deadline = Date.now() + waitMs;
         while (Date.now() < deadline) {
           const { records, transcriptPath: resolvedPath } = await loadAntigravityTranscriptRecords(session.transcriptPath);
@@ -448,7 +478,10 @@ export const createAntigravityTranscriptHostExchange = ({
           }
           await delay(pollMs);
         }
-        return { message: '', timed_out: true };
+        const afterActivity = safeSubagentPath ? await statTranscriptActivity(safeSubagentPath) : null;
+        const subagentActive = Boolean(afterActivity
+          && (!initialActivity || afterActivity.mtimeMs > initialActivity.mtimeMs || afterActivity.size > initialActivity.size));
+        return subagentActive ? { message: '', timed_out: true, subagentActive: true } : { message: '', timed_out: true };
       }
 
       await mkdir(pendingRoot, { recursive: true });
@@ -498,7 +531,13 @@ export const createAntigravityTranscriptHostExchange = ({
           }
           await delay(pollMs);
         }
-        await reject('ANTIGRAVITY_TRANSCRIPT_RESPONSE_TIMEOUT', 'No verified Antigravity transcript tool call reached the pending Host request before timeout.', request);
+        await reject(
+          'ANTIGRAVITY_TRANSCRIPT_RESPONSE_TIMEOUT',
+          'No verified Antigravity transcript tool call reached the pending Host request before timeout.',
+          request,
+          null,
+          { closeExchange: false },
+        );
       } finally {
         activePendingFiles.delete(pendingFile);
         await rm(pendingFile, { force: true }).catch(() => {});

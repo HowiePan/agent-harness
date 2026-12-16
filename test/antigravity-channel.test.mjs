@@ -466,6 +466,8 @@ test('Antigravity PreInvocation hook + multi-channel local-development sync work
     const msg = hookOut?.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
     assert.match(msg, /coordinationIntent/);
     assert.match(msg, /"ref\./);
+    assert.match(msg, /\*\/2 \* \* \* \*/);
+    assert.match(msg, /antigravity-pending/);
 
     // Non-h:local prompt returns {}.
     const passthrough = await handleAntigravityLocalSourceHook({
@@ -1218,6 +1220,206 @@ test('Antigravity transcript host exchange reads full steps/<n>/output.txt when 
     const outsideUri = `file:///${outsideFile.replace(/\\/g, '/').replace(/^\/+/, '')}`;
     const escapePreview = `The tool's output was truncated due to being too long. You can find the full output in a file at ${outsideUri}.\n`;
     await assert.rejects(() => resolveAntigravityToolOutput(escapePreview, transcriptPath), err => err.code === 'ANTIGRAVITY_TRANSCRIPT_PATH_INVALID');
+  } finally {
+    await rm(workRoot, { recursive: true, force: true });
+    await rm(harnessDataRoot, { recursive: true, force: true });
+  }
+});
+
+test('ANTIGRAVITY_TRANSCRIPT_RESPONSE_TIMEOUT keeps exchange open while ambiguous calls still close it', async () => {
+  const workRoot = await makeTempRoot('ag-timeout-work');
+  const harnessDataRoot = await makeTempRoot('ag-timeout-data');
+  try {
+    const conversationId = 'conv-timeout-open-test';
+    const logsDir = resolve(workRoot, 'brain', conversationId, '.system_generated', 'logs');
+    await mkdir(logsDir, { recursive: true });
+    const transcriptPath = resolve(logsDir, 'transcript.jsonl');
+    const transcriptFullPath = resolve(logsDir, 'transcript_full.jsonl');
+    await writeFile(transcriptPath, '', 'utf8');
+    await writeFile(transcriptFullPath, '', 'utf8');
+
+    const exchange = createAntigravityTranscriptHostExchange({
+      controlRoot: repoRoot,
+      dataRoot: harnessDataRoot,
+      conversationId,
+      transcriptPath,
+      expectedCwd: workRoot,
+      output: { write: () => {} },
+      responseTimeoutMs: 60,
+      pollMs: 15,
+      requestReminderMs: 60,
+    });
+
+    const makeListReq = requestId => {
+      const body = {
+        protocolVersion: '1.0',
+        kind: 'antigravity-visible-host-request',
+        tool: 'manage_subagents',
+        arguments: { Action: 'list' },
+        sessionId: conversationId,
+        requestId,
+        operation: 'inspect',
+      };
+      return { ...body, requestDigest: digestJson(body) };
+    };
+
+    // 1. First request times out cleanly WITHOUT permanently closing exchange.
+    await assert.rejects(() => exchange.exchange(makeListReq('host_req_timeout_1')), err => err.code === 'ANTIGRAVITY_TRANSCRIPT_RESPONSE_TIMEOUT');
+
+    // 2. Subsequent request on the same exchange still succeeds once answered.
+    const secondPromise = exchange.exchange(makeListReq('host_req_timeout_2'));
+    await new Promise(r => setTimeout(r, 20));
+    const callLine = { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_subagents', args: { Action: '"list"' } }] };
+    const genLine = { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'You have 0 active subagent(s): []' };
+    await writeFile(transcriptPath, `${JSON.stringify(callLine)}\n${JSON.stringify(genLine)}\n`, { flag: 'a', encoding: 'utf8' });
+    const res = await secondPromise;
+    assert.deepEqual(res.agents, []);
+
+    // 3. Ambiguous duplicate native calls still permanently close the exchange.
+    const thirdPromise = exchange.exchange(makeListReq('host_req_timeout_3'));
+    await new Promise(r => setTimeout(r, 20));
+    const dupA = { step_index: 10, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_subagents', args: { Action: '"list"' } }] };
+    const dupB = { step_index: 12, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_subagents', args: { Action: '"list"' } }] };
+    const dupResA = { step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'You have 0 active subagent(s): []' };
+    const dupResB = { step_index: 13, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'You have 0 active subagent(s): []' };
+    await writeFile(transcriptPath, `${JSON.stringify(dupA)}\n${JSON.stringify(dupResA)}\n${JSON.stringify(dupB)}\n${JSON.stringify(dupResB)}\n`, { flag: 'a', encoding: 'utf8' });
+    await assert.rejects(() => thirdPromise, err => err.code === 'ANTIGRAVITY_TRANSCRIPT_CALL_AMBIGUOUS');
+    await assert.rejects(() => exchange.exchange(makeListReq('host_req_timeout_4')), err => err.code === 'ANTIGRAVITY_TRANSCRIPT_EXCHANGE_CLOSED');
+  } finally {
+    await rm(workRoot, { recursive: true, force: true });
+    await rm(harnessDataRoot, { recursive: true, force: true });
+  }
+});
+
+test('wait_subagent skips manage_subagents list when subagent transcript advances inside brain root', async () => {
+  const workRoot = await makeTempRoot('ag-wait-active-work');
+  const harnessDataRoot = await makeTempRoot('ag-wait-active-data');
+  try {
+    const parentId = 'conv-parent-active-wait';
+    const childId = 'conv-child-active-wait';
+    const parentLogs = resolve(workRoot, 'brain', parentId, '.system_generated', 'logs');
+    const childLogs = resolve(workRoot, 'brain', childId, '.system_generated', 'logs');
+    await mkdir(parentLogs, { recursive: true });
+    await mkdir(childLogs, { recursive: true });
+    const parentTranscript = resolve(parentLogs, 'transcript.jsonl');
+    const childTranscript = resolve(childLogs, 'transcript.jsonl');
+    await writeFile(parentTranscript, '', 'utf8');
+    await writeFile(childTranscript, '{"step_index":0}\n', 'utf8');
+    const childUri = `file:///${childTranscript.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+
+    const emitted = [];
+    const exchange = createAntigravityTranscriptHostExchange({
+      controlRoot: repoRoot,
+      dataRoot: harnessDataRoot,
+      conversationId: parentId,
+      transcriptPath: parentTranscript,
+      expectedCwd: workRoot,
+      output: { write: chunk => emitted.push(JSON.parse(chunk)) },
+      responseTimeoutMs: 5000,
+      pollMs: 20,
+      requestReminderMs: 5000,
+    });
+
+    const host = createAntigravitySubagentHostAdapter({
+      exchange: exchange.exchange,
+      controlRoot: repoRoot,
+      dataRoot: harnessDataRoot,
+      sessionId: parentId,
+      waitTimeoutMs: 1000,
+    });
+
+    const binding = {
+      projectId: 'proj-wait',
+      runId: 'run-wait',
+      dispatchId: 'disp-wait',
+      packetDigest: 'a'.repeat(64),
+      promptDigest: 'b'.repeat(64),
+      prompt: 'Execute work',
+    };
+
+    // Spawn subagent with logAbsoluteUri pointing to child transcript inside brain root.
+    const spawnPromise = host.adapter.spawn(binding);
+    await new Promise(r => setTimeout(r, 30));
+    const spawnReq = emitted.find(r => r.tool === 'invoke_subagent');
+    assert.ok(spawnReq);
+    const spawnCall = {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      tool_calls: [{ name: 'invoke_subagent', args: Object.fromEntries(Object.entries(spawnReq.arguments).map(([k, v]) => [k, JSON.stringify(v)])) }],
+    };
+    const spawnOut = {
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      content: `Created the following subagent:\n${JSON.stringify({ conversationId: childId, logAbsoluteUri: childUri })}`,
+    };
+    await writeFile(parentTranscript, `${JSON.stringify(spawnCall)}\n${JSON.stringify(spawnOut)}\n`, { flag: 'a', encoding: 'utf8' });
+    await new Promise(r => setTimeout(r, 40));
+    const listCall = { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_subagents', args: { Action: '"list"' } }] };
+    const listOut = { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `You have 1 active subagent(s): ${JSON.stringify([{ conversationId: childId, state: 'running' }])}` };
+    await writeFile(parentTranscript, `${JSON.stringify(listCall)}\n${JSON.stringify(listOut)}\n`, { flag: 'a', encoding: 'utf8' });
+    const spawned = await spawnPromise;
+    assert.equal(spawned.agentId, childId);
+
+    const listCountBeforeWait = emitted.filter(r => r.tool === 'manage_subagents').length;
+
+    // 1. Active subagent writes to its transcript during wait -> NO manage_subagents(list) emitted!
+    const activeWaitPromise = host.adapter.wait({ agentId: childId, runtimeReceipt: { hostSpawnReceipt: spawned.hostSpawnReceipt } });
+    await new Promise(r => setTimeout(r, 30));
+    await writeFile(childTranscript, '{"step_index":1,"activity":"compiling"}\n', { flag: 'a', encoding: 'utf8' });
+    const activeWait = await activeWaitPromise;
+    assert.equal(activeWait.status, 'running');
+    assert.equal(activeWait.timedOut, true);
+    assert.equal(activeWait.receipt.subagentActive, true);
+    assert.equal(emitted.filter(r => r.tool === 'manage_subagents').length, listCountBeforeWait);
+
+    // 2. Silent subagent (no transcript growth during wait) -> falls back to manage_subagents(list)!
+    const silentWaitPromise = host.adapter.wait({ agentId: childId, runtimeReceipt: { hostSpawnReceipt: spawned.hostSpawnReceipt } });
+    await new Promise(r => setTimeout(r, 1100));
+    assert.equal(emitted.filter(r => r.tool === 'manage_subagents').length, listCountBeforeWait + 1);
+    const listCall2 = { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_subagents', args: { Action: '"list"' } }] };
+    const listOut2 = { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `You have 1 active subagent(s): ${JSON.stringify([{ conversationId: childId, state: 'running' }])}` };
+    await writeFile(parentTranscript, `${JSON.stringify(listCall2)}\n${JSON.stringify(listOut2)}\n`, { flag: 'a', encoding: 'utf8' });
+    const silentWait = await silentWaitPromise;
+    assert.equal(silentWait.status, 'running');
+    assert.equal(silentWait.receipt.subagentActive, undefined);
+
+    // 3. Outside brain root transcriptUri is ignored (safe boundary).
+    const outsideTranscript = resolve(workRoot, 'outside-transcript.jsonl');
+    await writeFile(outsideTranscript, '{"step_index":0}\n', 'utf8');
+    const outsideUri = `file:///${outsideTranscript.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    const waitReqBody = {
+      protocolVersion: '1.0',
+      kind: 'antigravity-visible-host-request',
+      tool: 'wait_subagent',
+      arguments: { conversationId: childId, timeoutMs: 80, transcriptUri: outsideUri },
+      sessionId: parentId,
+      requestId: 'host_req_wait_outside',
+      operation: 'wait',
+    };
+    const outsideWaitPromise = exchange.exchange({ ...waitReqBody, requestDigest: digestJson(waitReqBody) });
+    await new Promise(r => setTimeout(r, 25));
+    await writeFile(outsideTranscript, '{"step_index":1}\n', { flag: 'a', encoding: 'utf8' });
+    const outsideRes = await outsideWaitPromise;
+    assert.equal(outsideRes.timed_out, true);
+    assert.equal(outsideRes.subagentActive, undefined);
+
+    // 4. Native state "errored" (e.g. HTTP 429 RESOURCE_EXHAUSTED) normalizes to failed instead of running.
+    const erroredInspectPromise = host.adapter.heartbeatVisibleAgent({
+      agentId: childId,
+      dispatch: { dispatchId: binding.dispatchId, packetDigest: binding.packetDigest },
+      prompt: { promptDigest: binding.promptDigest },
+      runtimeReceipt: { visibility: { surface: 'antigravity-subagent', inspectRef: childId }, hostSpawnReceipt: spawned.hostSpawnReceipt },
+    });
+    await new Promise(r => setTimeout(r, 30));
+    const listCallErr = { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_subagents', args: { Action: '"list"' } }] };
+    const listOutErr = { step_index: 8, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `You have 1 active subagent(s): ${JSON.stringify([{ conversationId: childId, state: 'errored', stateDetail: 'RESOURCE_EXHAUSTED (code 429)' }])}` };
+    await writeFile(parentTranscript, `${JSON.stringify(listCallErr)}\n${JSON.stringify(listOutErr)}\n`, { flag: 'a', encoding: 'utf8' });
+    const erroredObserved = await erroredInspectPromise;
+    assert.equal(erroredObserved.status, 'failed');
   } finally {
     await rm(workRoot, { recursive: true, force: true });
     await rm(harnessDataRoot, { recursive: true, force: true });

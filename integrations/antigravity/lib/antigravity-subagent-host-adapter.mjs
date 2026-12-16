@@ -41,7 +41,7 @@ const normalizedAgentStatus = ({ agent, terminalMessage }) => {
   const state = String(agent?.state ?? '').toLowerCase();
   if (state === 'running' || state === 'working' || state === 'waiting') return 'running';
   if (state === 'idle' || state === 'blocked') return 'blocked';
-  if (state === 'failed' || state === 'killed' || state === 'interrupted') return 'failed';
+  if (state === 'failed' || state === 'errored' || state === 'error' || state === 'killed' || state === 'interrupted') return 'failed';
   if (state === 'completed') return 'completed';
   return 'running';
 };
@@ -308,7 +308,8 @@ export const createAntigravitySubagentHostAdapter = ({
         createdAt: now(),
       };
       const hostSpawnReceipt = { ...receiptBody, receiptDigest: spawnReceiptDigest(receiptBody) };
-      receipts.set(agentId, { effectId: effect.effectId, hostSpawnReceipt });
+      const transcriptUri = typeof result?.logAbsoluteUri === 'string' && result.logAbsoluteUri.length ? result.logAbsoluteUri : null;
+      receipts.set(agentId, { effectId: effect.effectId, hostSpawnReceipt, transcriptUri });
       const active = listed.agents.find(item => item.conversationId === agentId);
       return {
         agentId,
@@ -350,12 +351,20 @@ export const createAntigravitySubagentHostAdapter = ({
     },
     waitVisibleAgent: async ({ agentId, runtimeReceipt, ...rest }) => {
       const expected = resolveBindingIds({ runtimeReceipt, ...rest });
+      const effectId = runtimeReceipt?.hostSpawnReceipt?.effectId ?? receipts.get(agentId)?.effectId ?? null;
+      let transcriptUri = receipts.get(agentId)?.transcriptUri ?? null;
+      if (!transcriptUri && effectId) {
+        const effect = await journal.read(effectId, { required: false });
+        if (typeof effect?.nativeResult?.logAbsoluteUri === 'string' && effect.nativeResult.logAbsoluteUri.length) {
+          transcriptUri = effect.nativeResult.logAbsoluteUri;
+        }
+      }
       const waited = await hostRequest({
         operation: 'wait',
         tool: 'wait_subagent',
-        arguments: { conversationId: agentId, timeoutMs: waitTimeoutMs },
+        arguments: { conversationId: agentId, timeoutMs: waitTimeoutMs, ...(transcriptUri ? { transcriptUri } : {}) },
         binding: {
-          effectId: runtimeReceipt?.hostSpawnReceipt?.effectId ?? null,
+          effectId,
           dispatchId: expected.dispatchId,
           packetDigest: expected.packetDigest,
           promptDigest: expected.promptDigest,
@@ -378,7 +387,22 @@ export const createAntigravitySubagentHostAdapter = ({
           },
         };
       }
-      const observed = await inspect({ agentId, expected: { effectId: runtimeReceipt?.hostSpawnReceipt?.effectId } });
+      if (waited.result?.timed_out === true && waited.result?.subagentActive === true) {
+        return {
+          verified: true,
+          status: 'running',
+          timedOut: true,
+          observationRequestDigest: waited.request.requestDigest,
+          receipt: {
+            provider: 'antigravity-host',
+            operation: 'wait',
+            waitRequestDigest: waited.request.requestDigest,
+            timedOut: true,
+            subagentActive: true,
+          },
+        };
+      }
+      const observed = await inspect({ agentId, expected: { effectId } });
       return {
         verified: true,
         status: observed.status,
@@ -539,8 +563,8 @@ export const createAntigravitySubagentHostAdapter = ({
       });
       return { sent: true, requestDigest: sent.request.requestDigest };
     },
-    containVisibleAgent: async ({ agentId, runtimeReceipt, reason = 'contain' }) => {
-      const effectId = runtimeReceipt?.hostSpawnReceipt?.effectId ?? receipts.get(agentId)?.effectId ?? null;
+    containVisibleAgent: async ({ agentId, effectId: explicitEffectId = null, runtimeReceipt, reason = 'contain' }) => {
+      const effectId = explicitEffectId ?? runtimeReceipt?.hostSpawnReceipt?.effectId ?? (agentId ? receipts.get(agentId)?.effectId : null) ?? null;
       if (effectId) {
         const effect = await journal.read(effectId, { required: false });
         if (effect) {

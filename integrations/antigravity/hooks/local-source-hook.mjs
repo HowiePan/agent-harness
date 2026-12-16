@@ -294,8 +294,9 @@ export const handleAntigravityLocalSourceHook = async (event, { bindingsDir } = 
   return injectSystemMessage(
     `${syncPrefix}检测到 Antigravity Agent Harness 本地命令。所有面向用户的控制对话使用中文。`
     + `使用 run_command 后台启动一次已绑定 coordinatorEntrypoint（传入 --intent ${intentRef}，WaitMsBeforeAsync=1000），`
-    + `通过 manage_task 读取其输出的 antigravity-visible-host-request，并按请求原样调用原生工具（invoke_subagent / manage_subagents / send_message）。`
-    + `若派发了 invoke_subagent，调用后停止调用工具并等待子 Agent 的 SYSTEM_MESSAGE 唤醒或 Coordinator 任务结束通知。`
+    + `并在同一轮立即启动一个常驻看门狗定时任务 schedule(CronExpression: "*/2 * * * *", MaxIterations: 180) 用于兜底唤醒检查 host-bridge/antigravity-pending/*.json 与 Coordinator 状态（Coordinator 退出后用 manage_task(Action: "kill") 取消该看门狗）。`
+    + `通过 manage_task 读取 Coordinator 输出及 host-bridge/antigravity-pending/*.json 中的 antigravity-visible-host-request，并按请求原样调用原生工具（invoke_subagent / manage_subagents / send_message）。`
+    + `invoke_subagent 后同轮补发一次 schedule(DurationSeconds: 5, TimerCondition: "any") 以便立刻响应随后的 Lease 绑定 list 请求；之后保持常驻看门狗运行并等待子 Agent 的 SYSTEM_MESSAGE 或 Coordinator 结束通知。`
     + `禁止绕过 Coordinator 手工修改业务源码或伪造 Host 响应。解析结果：${JSON.stringify(payload)}`,
   );
 };
