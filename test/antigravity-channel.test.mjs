@@ -1425,3 +1425,54 @@ test('wait_subagent skips manage_subagents list when subagent transcript advance
     await rm(harnessDataRoot, { recursive: true, force: true });
   }
 });
+
+test('pre-request duplicate list calls are ignored and wait_subagent tracks tasks/*.log activity', async () => {
+  const workRoot = await makeTempRoot('ag-prereq-tasks-work');
+  const harnessDataRoot = await makeTempRoot('ag-prereq-tasks-data');
+  try {
+    const parentId = 'conv-prereq-parent';
+    const childId = 'conv-prereq-child';
+    const parentLogs = resolve(workRoot, 'brain', parentId, '.system_generated', 'logs');
+    const childBrain = resolve(workRoot, 'brain', childId, '.system_generated');
+    await mkdir(parentLogs, { recursive: true });
+    await mkdir(resolve(childBrain, 'logs'), { recursive: true });
+    await mkdir(resolve(childBrain, 'tasks'), { recursive: true });
+    const parentTranscript = resolve(parentLogs, 'transcript.jsonl');
+    const childTranscript = resolve(childBrain, 'logs', 'transcript.jsonl');
+    await writeFile(parentTranscript, '', 'utf8');
+    await writeFile(childTranscript, '{"step_index":0}\n', 'utf8');
+    const childUri = `file:///${childTranscript.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    const makeReq = (id, tool, args, op, createdAt = '2026-12-20T13:23:41.711Z') => {
+      const body = { protocolVersion: '1.0', kind: 'antigravity-visible-host-request', tool, arguments: args, sessionId: parentId, requestId: id, operation: op, createdAt };
+      return { ...body, requestDigest: digestJson(body) };
+    };
+    const emitted = [];
+    const exchange = createAntigravityTranscriptHostExchange({ controlRoot: repoRoot, dataRoot: harnessDataRoot, conversationId: parentId, transcriptPath: parentTranscript, expectedCwd: workRoot, output: { write: c => emitted.push(JSON.parse(c)) }, responseTimeoutMs: 5000, pollMs: 15, requestReminderMs: 5000 });
+    // Two unsolicited pre-request manage_subagents(list) calls happen before the Host request exists.
+    await writeFile(parentTranscript, [
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-20T13:20:37Z', tool_calls: [{ name: 'manage_subagents', args: { Action: '"list"' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-12-20T13:20:41Z', content: 'You have 0 active subagent(s): []' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-20T13:22:30Z', tool_calls: [{ name: 'manage_subagents', args: { Action: '"list"' } }] },
+      { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-12-20T13:22:33Z', content: 'You have 0 active subagent(s): []' },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    const listPromise = exchange.exchange(makeReq('host_req_after_unsolicited', 'manage_subagents', { Action: 'list' }, 'inspect', '2026-12-20T13:23:41.711Z'));
+    await new Promise(r => setTimeout(r, 30));
+    await writeFile(parentTranscript, [
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-20T13:23:41Z', tool_calls: [{ name: 'manage_subagents', args: { Action: '"list"' } }] },
+      { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-12-20T13:23:42Z', content: `You have 1 active subagent(s): ${JSON.stringify([{ conversationId: childId, state: 'waiting_for_dependents' }])}` },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n', { flag: 'a', encoding: 'utf8' });
+    const listRes = await listPromise;
+    assert.equal(listRes.agents[0].conversationId, childId);
+
+    // Silent child transcript + growing tasks/*.log -> wait_subagent reports subagentActive: true.
+    const waitPromise = exchange.exchange(makeReq('host_req_wait_tasklog', 'wait_subagent', { conversationId: childId, timeoutMs: 80, transcriptUri: childUri }, 'wait'));
+    await new Promise(r => setTimeout(r, 20));
+    await writeFile(resolve(childBrain, 'tasks', 'task-1.log'), 'cargo test progress...\n', 'utf8');
+    const waitRes = await waitPromise;
+    assert.equal(waitRes.timed_out, true);
+    assert.equal(waitRes.subagentActive, true);
+  } finally {
+    await rm(workRoot, { recursive: true, force: true });
+    await rm(harnessDataRoot, { recursive: true, force: true });
+  }
+});

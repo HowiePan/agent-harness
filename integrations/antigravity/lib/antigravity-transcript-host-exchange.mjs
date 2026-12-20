@@ -48,6 +48,45 @@ const statTranscriptActivity = async filePath => {
   }
 };
 
+const statSubagentActivity = async safeSubagentPath => {
+  const transcript = await statTranscriptActivity(safeSubagentPath);
+  if (!transcript) return null;
+  const tasksDir = resolve(dirname(safeSubagentPath), '..', 'tasks');
+  const brainRoot = await realpath(resolve(dirname(safeSubagentPath), '..', '..', '..')).catch(() => null);
+  let taskCount = 0;
+  let totalTaskBytes = 0;
+  let latestTaskMtimeMs = 0;
+  const tasksStat = await lstat(tasksDir).catch(() => null);
+  if (brainRoot && tasksStat && !tasksStat.isSymbolicLink() && tasksStat.isDirectory()) {
+    const canonicalTasks = await realpath(tasksDir).catch(() => null);
+    if (canonicalTasks && inside(brainRoot, canonicalTasks)) {
+      for (const entry of await readdir(canonicalTasks, { withFileTypes: true }).catch(() => [])) {
+        if (!entry.isFile() || entry.isSymbolicLink()) continue;
+        const fileStats = await statTranscriptActivity(resolve(canonicalTasks, entry.name));
+        if (!fileStats) continue;
+        taskCount += 1;
+        totalTaskBytes += fileStats.size;
+        latestTaskMtimeMs = Math.max(latestTaskMtimeMs, fileStats.mtimeMs);
+      }
+    }
+  }
+  return {
+    transcriptMtimeMs: transcript.mtimeMs,
+    transcriptSize: transcript.size,
+    taskCount,
+    totalTaskBytes,
+    latestTaskMtimeMs,
+  };
+};
+
+const subagentActivityChanged = (before, after) => Boolean(after
+  && (!before
+    || after.transcriptMtimeMs > before.transcriptMtimeMs
+    || after.transcriptSize > before.transcriptSize
+    || after.taskCount !== before.taskCount
+    || after.totalTaskBytes !== before.totalTaskBytes
+    || after.latestTaskMtimeMs > before.latestTaskMtimeMs));
+
 const resolveSafeSubagentTranscriptPath = async (transcriptUri, parentTranscriptPath) => {
   if (typeof transcriptUri !== 'string' || !transcriptUri.length || !parentTranscriptPath) return null;
   let candidatePath = transcriptUri;
@@ -464,7 +503,7 @@ export const createAntigravityTranscriptHostExchange = ({
         const targetAgentId = request.arguments?.conversationId;
         const waitMs = Math.min(request.arguments?.timeoutMs ?? responseTimeoutMs, responseTimeoutMs);
         const safeSubagentPath = await resolveSafeSubagentTranscriptPath(request.arguments?.transcriptUri, session.transcriptPath);
-        const initialActivity = safeSubagentPath ? await statTranscriptActivity(safeSubagentPath) : null;
+        const initialActivity = safeSubagentPath ? await statSubagentActivity(safeSubagentPath) : null;
         const deadline = Date.now() + waitMs;
         while (Date.now() < deadline) {
           const { records, transcriptPath: resolvedPath } = await loadAntigravityTranscriptRecords(session.transcriptPath);
@@ -478,10 +517,27 @@ export const createAntigravityTranscriptHostExchange = ({
           }
           await delay(pollMs);
         }
-        const afterActivity = safeSubagentPath ? await statTranscriptActivity(safeSubagentPath) : null;
-        const subagentActive = Boolean(afterActivity
-          && (!initialActivity || afterActivity.mtimeMs > initialActivity.mtimeMs || afterActivity.size > initialActivity.size));
-        return subagentActive ? { message: '', timed_out: true, subagentActive: true } : { message: '', timed_out: true };
+        const afterActivity = safeSubagentPath ? await statSubagentActivity(safeSubagentPath) : null;
+        return subagentActivityChanged(initialActivity, afterActivity)
+          ? { message: '', timed_out: true, subagentActive: true }
+          : { message: '', timed_out: true };
+      }
+
+      const requestFloorMs = request.createdAt ? Math.floor(Date.parse(request.createdAt) / 1000) * 1000 : NaN;
+      const preExistingDoneCalls = new Set();
+      if (Number.isFinite(requestFloorMs)) {
+        try {
+          const beforeEmit = await loadAntigravityTranscriptRecords(session.transcriptPath);
+          const { toolEvents: priorEvents } = extractTranscriptTimeline(beforeEmit.records);
+          for (const item of priorEvents) {
+            const calledMs = item.calledAt ? Date.parse(item.calledAt) : NaN;
+            if (item.outputStatus === 'DONE' && Number.isFinite(calledMs) && calledMs < requestFloorMs) {
+              preExistingDoneCalls.add(item.callKey);
+            }
+          }
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
       }
 
       await mkdir(pendingRoot, { recursive: true });
@@ -509,6 +565,7 @@ export const createAntigravityTranscriptHostExchange = ({
           const matches = toolEvents.filter(item =>
             item.plannerStepIndex > watermarkStep
             && !consumedCalls.has(item.callKey)
+            && !preExistingDoneCalls.has(item.callKey)
             && item.name === request.tool
             && item.outputStatus === 'DONE'
             && digestJson(item.args) === argsDigest,

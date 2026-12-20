@@ -9,7 +9,7 @@ import { captureSourceManifest } from '../../../src/platform/workflow/source-man
 import { createLifecycleCommandBoundary } from '../../../src/application/lifecycle-command-context.mjs';
 import { readVerifiedRunHistory } from '../../../src/application/authority-history-reader.mjs';
 import { selectAmendmentContinuationRun, selectImplementationContinuationRun, selectQualityContinuationRun } from '../../../src/application/lifecycle-resume.mjs';
-import { retireUnresumableQualityRun } from '../../../src/application/quality-run-retirement.mjs';
+import { isUnresumableQualityPlanError, retireUnresumableQualityRun } from '../../../src/application/quality-run-retirement.mjs';
 import { describeInterruptionError } from '../../../src/application/interruption-outcome.mjs';
 import { coordinationRecoveryDirective } from '../../../src/application/coordination-recovery.mjs';
 import { historicalExpectationSelector } from '../../../src/application/historical-expectation-change.mjs';
@@ -255,6 +255,32 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
           plan = resume.plan;
         } catch (error) {
           if (resolved.action !== 'quality') throw error;
+          if (!isUnresumableQualityPlanError(error)) throw error;
+          if (!preflightOnly && (continuation.leases.some(lease => lease.status === 'active')
+            || continuation.dispatches.some(dispatch => ['requested', 'assigned'].includes(dispatch.status)))) {
+            for (const lease of continuation.leases.filter(item => item.status === 'active')) {
+              const contained = await host.adapter.contain({
+                agentId: lease.agentId,
+                dispatchId: lease.dispatchId,
+                runtimeReceipt: lease.runtimeReceipt,
+                reason: 'preflight-reconciliation',
+              });
+              if (contained.outcome?.disposition === 'not-observed') {
+                await host.adapter.contain({
+                  agentId: lease.agentId,
+                  dispatchId: lease.dispatchId,
+                  runtimeReceipt: lease.runtimeReceipt,
+                  reason: 'development-run-recovery',
+                });
+              }
+            }
+            continuation = (await harness.kernel.recover(
+              descriptor.id,
+              continuation.runId,
+              { mode: 'ordinary-resume' },
+              { expectedRevision: continuation.revision, commandId: `${intent.commandId}.quality-prior-contain` },
+            )).state;
+          }
           const retired = await retireUnresumableQualityRun({ harness, state: continuation, error, commandId: intent.commandId, dryRun: preflightOnly });
           if (!retired) throw error;
           if (preflightOnly) {

@@ -7,6 +7,8 @@ const unrecoverablePlanCodes = new Set([
   'LIFECYCLE_RESUME_FEATURE_MISMATCH',
 ]);
 
+export const isUnresumableQualityPlanError = error => unrecoverablePlanCodes.has(error?.code);
+
 export const retireUnresumableQualityRun = async ({ harness, state, error, commandId, dryRun = false }) => {
   if (state?.metadata?.commandIntent?.action !== 'quality' || !unrecoverablePlanCodes.has(error?.code)) return null;
   assert(!state.leases.some(lease => lease.status === 'active')
