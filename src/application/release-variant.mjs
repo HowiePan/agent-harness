@@ -1,6 +1,6 @@
 import { assert } from '../common/errors.mjs';
 import { loadReleaseDocumentationScope } from './release-documentation-scope.mjs';
-import { readDevelopmentClearance, readVersionRelease, promoteVersionRelease } from './version-prerelease.mjs';
+import { readDevelopmentClearance, readVersionRelease, promoteVersionRelease, resolveExpectedPackageVersion } from './version-prerelease.mjs';
 import { readBatchClearance, readBatchRelease, promoteBatchRelease } from './batch-prerelease.mjs';
 
 export const releaseKindForExtension = extension => extension.planningCapabilities.includes('batch-release') ? 'scoped' : 'version';
@@ -34,5 +34,6 @@ export const preparePrereleaseIntent = async ({ intent, extension, project, snap
     runs: await authorityStore.list(project.id), evidenceStore, currentSnapshot: snapshot,
     allowedPaths: [...documentation.allowedPaths, ...release.versionPaths, release.documentationScopePath], excluded: project.workspace.excluded ?? [] });
   return { ...intent, releaseDocumentation: documentation, developmentClearance: clearance.receipt,
-    authorizedPreReleaseDelta: clearance.authorizedPreReleaseDelta };
+    authorizedPreReleaseDelta: clearance.authorizedPreReleaseDelta,
+    packageVersion: resolveExpectedPackageVersion(release, intent.target) };
 };

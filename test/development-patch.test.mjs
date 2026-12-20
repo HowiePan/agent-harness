@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { atomicWriteJson } from '../src/kernel/atomic-io.mjs';
-import { harnessProjectRoot } from '../src/common/write-boundary.mjs';
+import { harnessProjectRoot, harnessTemporaryRoot } from '../src/common/write-boundary.mjs';
+import { createProjectInitializationPlan, applyProjectInitializationPlan } from '../src/application/project-initialization.mjs';
+import { createLocalDevelopmentInvocation } from '../src/application/local-development-invocation.mjs';
 import { createDevelopmentPatchPlan, applyDevelopmentPatchPlan, diffDevelopmentFiles } from '../src/application/development-patch.mjs';
 import { AuthorityStore } from '../src/kernel/authority-store.mjs';
 import { developmentSourceManifestDigest, writeDevelopmentSourceManifest } from '../src/application/development-source.mjs';
@@ -265,4 +267,77 @@ test('dev sync rejects a mismatched local Codex manifest before changing the sou
   } finally {
     await rm(dataRoot, { recursive: true, force: true });
   }
+});
+
+test('syncDevelopmentSource refreshes local channel bindings pointerDigest on H0 support patches and stale unchanged syncs', async t => {
+  const controlRoot = harnessProjectRoot();
+  await mkdir(harnessTemporaryRoot(), { recursive: true });
+  const root = await mkdtemp(resolve(harnessTemporaryRoot(), 'h0-sync-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectRoot = resolve(root, 'project');
+  const dataRoot = resolve(root, 'data');
+  await mkdir(resolve(projectRoot, '.git'), { recursive: true });
+  const configPath = resolve(projectRoot, 'harness.json');
+  const config = {
+    schemaVersion: '1.0',
+    kind: 'agent-harness-project',
+    extensions: [
+      { id: 'delivery-lifecycle-profile', version: '1.0.0', module: 'agent-harness/consumers/delivery-lifecycle' },
+      { id: 'codex-runtime', version: '1.0.0', module: 'agent-harness/extensions/codex-runtime' },
+    ],
+    project: { generatorExtensionId: 'delivery-lifecycle-profile', input: { gateRecipes: [], maxConcurrency: 1 } },
+    binding: { alias: 'demo', projectId: 'demo-proj', profileId: 'delivery-lifecycle', extensionId: 'delivery-lifecycle-profile', workspaceRoot: '.' },
+  };
+  await writeFile(configPath, JSON.stringify(config));
+  const created = await writeDevelopmentSourceManifest({
+    bindingId: 'h0-sync-test', sourceRoot: controlRoot, controlRoot, dataRoot, configPath, projectRoot,
+  });
+  const releaseIdentity = { ...created.manifest.release, verified: true, development: true };
+  const initPlan = await createProjectInitializationPlan(configPath, { projectRoot, controlRoot, dataRoot, releaseIdentity, mode: 'source-link' });
+  const developmentInvocation = await createLocalDevelopmentInvocation({ projectRoot, configPath, controlRoot, dataRoot, cwd: projectRoot });
+  await applyProjectInitializationPlan(initPlan, { controlRoot, dataRoot, releaseIdentity, developmentInvocation, commandId: 'h0-sync-init' });
+
+  const agyBindingFile = resolve(dataRoot, 'development', 'local-antigravity', '.plugin-data', 'bindings.json');
+  await atomicWriteJson(agyBindingFile, {
+    schemaVersion: '1.0',
+    kind: 'local-antigravity-bindings',
+    harness: {
+      controlRoot,
+      dataRoot,
+      entrypoint: resolve(controlRoot, 'bin', 'agent-harness.mjs'),
+      memoryRoot: resolve(dataRoot, 'memory'),
+      release: {
+        mode: 'source-link', version: '1.0.0', artifactDigest: created.manifest.release.artifactDigest,
+        channelArtifactDigest: created.manifest.release.artifactDigest, generationId: 'dev-h0-sync-test',
+        pointerDigest: '0'.repeat(64), developmentManifest: created.file,
+      },
+    },
+    projects: {
+      demo: {
+        projectId: 'demo-proj', profileId: 'delivery-lifecycle', extensionId: 'delivery-lifecycle-profile',
+        workspaceRoot: projectRoot, workflows: [],
+      },
+    },
+    workspaces: {},
+  }, { root: dataRoot });
+
+  const unchangedSynced = await syncDevelopmentSource(created.file, { commandId: 'h0-stale-pointer-sync', cwd: projectRoot });
+  assert.equal(unchangedSynced.unchanged, true);
+  assert.ok(unchangedSynced.bindingFile);
+  const syncedBindings = JSON.parse(await readFile(agyBindingFile, 'utf8'));
+  assert.equal(syncedBindings.harness.release.pointerDigest, created.manifest.manifestDigest);
+
+  const manifest = JSON.parse(await readFile(created.file, 'utf8'));
+  const supportDoc = manifest.files.find(item => item.path === 'docs/guides/local-debugging.md');
+  supportDoc.sha256 = '0'.repeat(64);
+  manifest.sourceIdentity.supportFiles.find(item => item.path === supportDoc.path).sha256 = supportDoc.sha256;
+  delete manifest.manifestDigest;
+  manifest.manifestDigest = developmentSourceManifestDigest(manifest);
+  await atomicWriteJson(created.file, manifest, { root: dataRoot });
+
+  const h0Patched = await syncDevelopmentSource(created.file, { commandId: 'h0-patch-sync', cwd: projectRoot });
+  assert.equal(h0Patched.plan.level, 'H0');
+  assert.ok(h0Patched.bindingFile);
+  const postH0Bindings = JSON.parse(await readFile(agyBindingFile, 'utf8'));
+  assert.equal(postH0Bindings.harness.release.pointerDigest, h0Patched.manifest.manifestDigest);
 });

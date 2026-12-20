@@ -197,6 +197,18 @@ export const resolveRunLineage = ({ plan, states, currentLineage = null, policy 
         && candidates.some(candidate => candidate.sourceDigest !== plan.run.sourceDigest)) {
         action = 'supersede-and-start';
         reasonCode = 'BLOCKED_RUN_SOURCE_REPLANNED';
+      } else if (plan.intent.action === 'prerelease'
+        && candidates.every(candidate => ['closed', 'all-remaining-blocked'].includes(candidate.status))
+        && candidates.some(candidate => candidate.status === 'all-remaining-blocked')
+        && candidates.every(candidate => candidate.activeLeaseCount === 0 && candidate.activeDispatchCount === 0)
+        && candidates.some(candidate => {
+          if (candidate.sourceDigest !== plan.run.sourceDigest) return true;
+          const priorState = states.find(item => item.runId === candidate.runId);
+          return Boolean(priorState?.metadata?.projectDescriptorDigest && plan.project?.descriptorDigest
+            && priorState.metadata.projectDescriptorDigest !== plan.project.descriptorDigest);
+        })) {
+        action = 'supersede-and-start';
+        reasonCode = 'BLOCKED_RUN_SOURCE_REPLANNED';
       } else if (candidates.some(candidate => candidate.status !== 'closed')) {
         action = 'block';
         selectedRunId = null;

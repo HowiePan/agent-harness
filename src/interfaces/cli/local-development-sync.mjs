@@ -46,17 +46,16 @@ const readLocalChannelBindings = async (manifestFile, manifest, channel) => {
 const readAllLocalChannelBindings = async (manifestFile, manifest) =>
   Promise.all(LOCAL_CHANNELS.map(channel => readLocalChannelBindings(manifestFile, manifest, channel)));
 
-export const refreshLocalChannelBindings = async (manifestFile, manifest, initialization) => {
-  if (!initialization) return null;
+export const refreshLocalChannelBindings = async (manifestFile, manifest, initialization = null) => {
   const states = await readAllLocalChannelBindings(manifestFile, manifest);
-  const alias = initialization.receipt.hostBinding.alias;
+  const alias = initialization?.receipt?.hostBinding?.alias ?? null;
   const refreshedFiles = [];
   for (const { channel, pluginRoot, existing } of states) {
-    if (!existing?.projects?.[alias]) continue;
+    if (alias ? !existing?.projects?.[alias] : !existing?.projects || Object.keys(existing.projects).length === 0) continue;
     const projectSpecs = Object.entries(existing.projects).map(([name, project]) => `${name}|${project.projectId}|${project.profileId}|${project.extensionId}|${project.workspaceRoot}`);
     const workspaceSpecs = Object.entries(existing.workspaces ?? {}).map(([name, workspace]) => `${name}|${workspace.workspaceId}|${workspace.executionTargetId}|${workspace.workspaceRoot}`);
     const workflowSpecs = [...Object.entries(existing.projects), ...Object.entries(existing.workspaces ?? {})].flatMap(([name, binding]) =>
-      (name === alias ? initialization.receipt.hostBinding.workflows : binding.workflows ?? []).map(workflow => `${name}|${workflow.id}|${workflow.version}|${workflow.artifactDigest}|${workflow.profileId}|${workflow.extensionId}`));
+      (alias && name === alias ? initialization.receipt.hostBinding.workflows : binding.workflows ?? []).map(workflow => `${name}|${workflow.id}|${workflow.version}|${workflow.artifactDigest}|${workflow.profileId}|${workflow.extensionId}`));
     const { configureBindings } = await import(channel.configureModule);
     const refreshed = await configureBindings({
       pluginRoot,
@@ -69,7 +68,7 @@ export const refreshLocalChannelBindings = async (manifestFile, manifest, initia
       workflowSpecs,
       developmentManifest: manifestFile,
     });
-    await refreshLocalSourceRoute({ bindingsDir: resolve(pluginRoot, '.plugin-data'), controlRoot: manifest.controlRoot, initialization });
+    if (initialization) await refreshLocalSourceRoute({ bindingsDir: resolve(pluginRoot, '.plugin-data'), controlRoot: manifest.controlRoot, initialization });
     refreshedFiles.push(refreshed.bindingFile);
   }
   return refreshedFiles[0] ?? null;
@@ -181,11 +180,16 @@ export const migrateDevelopmentSource = async (manifestFile, { runId, decision =
 export const syncDevelopmentSource = async (manifestFile, { decision = null, commandId = newId('dev-sync'), forceRebind = false, cwd = process.cwd() } = {}) => {
   const plan = await createDevelopmentPatchPlan(manifestFile);
   if (plan.changes.length) return { plan, ...await applySourcePatch(plan, { decision, commandId, cwd }) };
-  if (!forceRebind) return { unchanged: true, planDigest: plan.planDigest,
-    carryoverRefresh: await refreshPendingDevelopmentCarryover({ manifestFile, commandId: `${commandId}.carryover`, cwd }),
-    continuation: 'continue-same-run' };
   const { manifest } = await verifyDevelopmentPatchPlan(plan);
-  await readAllLocalChannelBindings(plan.manifestFile, manifest);
+  const channelStates = await readAllLocalChannelBindings(plan.manifestFile, manifest);
+  const staleBinding = channelStates.some(item => item.existing?.harness?.release?.pointerDigest && item.existing.harness.release.pointerDigest !== manifest.manifestDigest);
+  if (!forceRebind) {
+    const bindingFile = staleBinding ? await refreshLocalChannelBindings(plan.manifestFile, manifest, null) : null;
+    return { unchanged: true, planDigest: plan.planDigest,
+      ...(bindingFile ? { bindingFile } : {}),
+      carryoverRefresh: await refreshPendingDevelopmentCarryover({ manifestFile, commandId: `${commandId}.carryover`, cwd }),
+      continuation: 'continue-same-run' };
+  }
   const developmentInvocation = decision ? null : await createLocalDevelopmentInvocation({ projectRoot: manifest.projectRoot, configPath: manifest.configPath, controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot, cwd });
   const initialization = await rebind(manifest, { commandId, decision, developmentInvocation });
   const bindingFile = await refreshLocalChannelBindings(plan.manifestFile, manifest, initialization);

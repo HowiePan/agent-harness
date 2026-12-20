@@ -12,6 +12,16 @@ import { inventoryReleaseArtifacts, safeReleaseRelativePath } from '../platform/
 
 const digestPattern = /^[a-f0-9]{64}$/;
 
+/** Resolve the expected manifest semantic version for a release target. */
+export const resolveExpectedPackageVersion = (release, target) => {
+  const configured = release?.packageVersions?.[target];
+  if (configured !== undefined) {
+    assert(typeof configured === 'string' && configured.trim().length > 0, 'PRERELEASE_POLICY_REQUIRED', 'Configured packageVersions entry must be a non-empty string.');
+    return configured.trim();
+  }
+  return String(target ?? '').replace(/^v/i, '');
+};
+
 export const readDevelopmentClearance = async ({ dataRoot, projectId, target, runs, evidenceStore, currentSnapshot, allowedPaths, excluded = [] }) => {
   const closed = runs.filter(run => run.status === 'closed' && run.metadata?.commandIntent?.target === target
     && ['implement', 'quality', 'full', 'deliver'].includes(run.metadata?.commandIntent?.action)
@@ -29,7 +39,7 @@ export const readDevelopmentClearance = async ({ dataRoot, projectId, target, ru
       const closureRef = run.receipts?.find(item => item.kind === 'run-closure');
       assert(closureRef?.digest === receipt.runClosureDigest && !(run.findings ?? []).some(item => item.status !== 'resolved'),
         'DEVELOPMENT_CLEARANCE_AUTHORITY_MISMATCH', 'Development clearance does not match a clean authoritative Run closure.');
-      assert(run.decisions?.some(item => item.id === 'routine-version-exit' && item.decision === 'approved'),
+      if (run.profile?.config?.requireRoutineExitDecision !== false) assert(run.decisions?.some(item => item.id === 'routine-version-exit' && item.decision === 'approved'),
         'DEVELOPMENT_EXIT_APPROVAL_REQUIRED', 'Prerelease requires an approved development exit Decision.');
       const snapshotRef = [...run.dispatches].reverse().find(dispatch => dispatch.sourceDigest === run.sourceDigest && dispatch.sourceSnapshotRef)?.sourceSnapshotRef;
       assert(snapshotRef, 'DEVELOPMENT_SOURCE_SNAPSHOT_REQUIRED', 'Development clearance requires an exact source inventory for release delta checks.');
@@ -79,7 +89,7 @@ export const ensurePreReleaseCandidate = async ({ dataRoot, project, state, work
   assert(identity?.path && identity.versionField && artifacts.files.some(file => file.path === identity.path), 'PRERELEASE_PACKAGE_IDENTITY_REQUIRED', 'Release package identity file is missing.');
   safeReleaseRelativePath(identity.path, 'release artifact identity');
   const packageIdentity = JSON.parse(await readFile(assertNoLinkPath(artifacts.absoluteRoot, resolve(artifacts.absoluteRoot, identity.path), 'release artifact identity'), 'utf8'));
-  assert(packageIdentity[identity.versionField] === intent.target.replace(/^v/i, ''), 'PRERELEASE_PACKAGE_VERSION_MISMATCH', 'Release package version differs from the target.');
+  assert(packageIdentity[identity.versionField] === resolveExpectedPackageVersion(release, intent.target), 'PRERELEASE_PACKAGE_VERSION_MISMATCH', 'Release package version differs from the target.');
   const closure = state.receipts.find(item => item.kind === 'run-closure');
   assert(closure?.digest, 'PRERELEASE_RUN_CLOSURE_REQUIRED', 'Prerelease requires a sealed Run closure.');
   const body = {

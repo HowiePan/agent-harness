@@ -4,10 +4,13 @@ export const releasePrepareNode = deliveryNode('release-prepare', 'release-prepa
   task: deliveryTask({
     role: { id: 'release-preparer', description: 'Prepares version identity without changing functional behavior.' },
     objective: 'Align the declared release version and public package identity with the approved development clearance.',
-    instructions: ['Read the pinned development clearance and current version identity.', 'Update only the declared version metadata paths.', 'Report all exact changes and verify that no functional implementation changed.'],
+    instructions: ['Read the pinned development clearance and current version identity.', 'Preserve any declared package-version semantic version when distinct from the delivery batch target.', 'Update only the declared version metadata paths when alignment is required.', 'Report all exact changes and verify that no functional implementation changed.'],
     steps: [{ id: 'inspect', instruction: 'Inspect version metadata and clearance.' }, { id: 'update', instruction: 'Set the release version in declared metadata files.' }, { id: 'verify', instruction: 'Verify version identity and report exact changes.' }],
     acceptance: ['Every release identity reports the target version.', 'Functional source is unchanged.', 'The typed result lists exact changed files.'],
-    inputs: [{ id: 'development-clearance', source: 'intent', path: 'developmentClearance', required: true, description: 'Pinned development clearance Receipt.' }],
+    inputs: [
+      { id: 'development-clearance', source: 'intent', path: 'developmentClearance', required: true, description: 'Pinned development clearance Receipt.' },
+      { id: 'package-version', source: 'intent', path: 'packageVersion', required: false, description: 'Expected package manifest semantic version when distinct from the delivery batch target.' },
+    ],
   }),
 });
 

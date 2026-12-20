@@ -238,3 +238,9 @@ test('CardWorld context-budget gate inspects the target workspace rather than ag
   writeFileSync(resolve(tempRoot, 'AGENTS.md'), `${'line\n'.repeat(81)}`, 'utf8');
   assert.throws(() => execFileSync(executable, args, { cwd: tempRoot, stdio: 'pipe' }));
 });
+
+test('CardWorld descriptor binds local WASM release root and V3.9.0 -> 4.0.0 package version mapping', () => {
+  const descriptor = createCardWorldProjectDescriptor({ workspaceRoot: process.cwd() });
+  assert.equal(descriptor.policy.release.artifactRoot, '.cardworld-local/engine-wasm-release');
+  assert.equal(descriptor.policy.release.packageVersions['V3.9.0'], '4.0.0');
+});

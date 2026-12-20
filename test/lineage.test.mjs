@@ -43,6 +43,13 @@ test('lineage resolver selects every safe lifecycle continuation without user ch
   assert.equal(sourceReplan.reasonCode, 'BLOCKED_RUN_SOURCE_REPLANNED');
   assert.equal(resolveRunLineage({ plan: changedProducePlan, states: [blockedProduce], now: () => now }).action, 'block');
   assert.equal(resolveRunLineage({ plan: { ...changedProducePlan, run: { ...changedProducePlan.run, sourceDigest: plan.run.sourceDigest } }, states: [blockedProduce], policy: { automaticBlockedRunReplacement: true }, now: () => now }).action, 'block');
+  const baseBlocked = state({ runId: 'blocked-prerelease', planDigest: 'd'.repeat(64), status: 'all-remaining-blocked' });
+  const blockedPrerelease = { ...baseBlocked, metadata: { ...baseBlocked.metadata, projectDescriptorDigest: '1'.repeat(64) } };
+  const changedPrereleasePlan = { ...plan, project: { ...plan.project, descriptorDigest: '2'.repeat(64) }, intent: { ...plan.intent, action: 'prerelease' } };
+  const prereleaseReplan = resolveRunLineage({ plan: changedPrereleasePlan, states: [blockedPrerelease], now: () => now });
+  assert.equal(prereleaseReplan.action, 'supersede-and-start');
+  assert.equal(prereleaseReplan.reasonCode, 'BLOCKED_RUN_SOURCE_REPLANNED');
+  assert.equal(resolveRunLineage({ plan: { ...changedPrereleasePlan, project: { ...plan.project, descriptorDigest: '1'.repeat(64) } }, states: [blockedPrerelease], now: () => now }).action, 'block');
   const incompatibleLive = state({ runId: 'old-live', planDigest: 'd'.repeat(64), status: 'running', leases: [healthyLease] });
   const blocked = resolveRunLineage({ plan, states: [incompatibleLive], now: () => now });
   assert.equal(blocked.action, 'block');

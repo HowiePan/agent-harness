@@ -77,7 +77,7 @@ test('development clearance accepts only declared release delta and prerelease b
     evidenceStore: { read: async () => ({ bytes: Buffer.from(JSON.stringify(baseline)), metadata: { sourceDigest: baseline.digest } }) }, currentSnapshot: snapshot,
     allowedPaths: ['release/docs-scope.json'] });
   assert.deepEqual(source.authorizedPreReleaseDelta, ['release/docs-scope.json']);
-  const implementedRun = { ...run, metadata: { commandIntent: { action: 'implement', target: 'V3.8.4' } }, profile: { config: { requireFinalQualityReview: true } }, features: [{ metadata: { qualityReview: true } }] };
+  const implementedRun = { ...run, metadata: { commandIntent: { action: 'implement', target: 'V3.8.4' } }, profile: { config: { requireFinalQualityReview: true, requireRoutineExitDecision: false } }, features: [{ metadata: { qualityReview: true } }], decisions: [] };
   const implemented = await readDevelopmentClearance({ dataRoot: fixture.dataRoot, projectId: fixture.project.id, target: 'V3.8.4', runs: [implementedRun],
     evidenceStore: { read: async () => ({ bytes: Buffer.from(JSON.stringify(baseline)), metadata: { sourceDigest: baseline.digest } }) }, currentSnapshot: snapshot,
     allowedPaths: ['release/docs-scope.json'] });
@@ -85,6 +85,9 @@ test('development clearance accepts only declared release delta and prerelease b
   await assert.rejects(() => readDevelopmentClearance({ dataRoot: fixture.dataRoot, projectId: fixture.project.id, target: 'V3.8.4', runs: [{ ...implementedRun, profile: { config: { requireFinalQualityReview: false } } }],
     evidenceStore: { read: async () => ({ bytes: Buffer.from(JSON.stringify(baseline)), metadata: { sourceDigest: baseline.digest } }) }, currentSnapshot: snapshot,
     allowedPaths: ['release/docs-scope.json'] }), error => error.code === 'DEVELOPMENT_CLEARANCE_REQUIRED');
+  await assert.rejects(() => readDevelopmentClearance({ dataRoot: fixture.dataRoot, projectId: fixture.project.id, target: 'V3.8.4',
+    runs: [{ ...run, profile: { config: { requireRoutineExitDecision: true } }, decisions: [] }], evidenceStore: { read: async () => ({ bytes: Buffer.from(JSON.stringify(baseline)), metadata: { sourceDigest: baseline.digest } }) },
+    currentSnapshot: snapshot, allowedPaths: ['release/docs-scope.json'] }), error => error.code === 'DEVELOPMENT_EXIT_APPROVAL_REQUIRED');
   await assert.rejects(() => readDevelopmentClearance({ dataRoot: fixture.dataRoot, projectId: fixture.project.id, target: 'V3.8.4',
     runs: [{ ...run, decisions: [] }], evidenceStore: { read: async () => ({ bytes: Buffer.from(JSON.stringify(baseline)), metadata: { sourceDigest: baseline.digest } }) },
     currentSnapshot: snapshot, allowedPaths: ['release/docs-scope.json'] }), error => error.code === 'DEVELOPMENT_EXIT_APPROVAL_REQUIRED');
@@ -142,4 +145,41 @@ test('candidate seals final docs and package; promotion only changes status for 
   assert.equal(promoted.state.revision, 2);
   assert.deepEqual(await readFile(resolve(workspaceRoot, 'card_world_engine', 'pkg', 'engine_bg.wasm')), beforeArtifact);
   assert.equal((await promoteVersionRelease(request)).receipt.receiptDigest, promoted.receipt.receiptDigest);
+});
+
+test('prerelease candidate accepts mapped packageVersions when facade semver differs from delivery batch target', async t => {
+  const { workspaceRoot, dataRoot, project } = await setup(t);
+  const mappedProject = {
+    ...project,
+    workspace: { ...project.workspace, excluded: [...project.workspace.excluded, '.cardworld-local'] },
+    policy: {
+      release: {
+        ...project.policy.release,
+        artifactRoot: '.cardworld-local/engine-wasm-release',
+        packageVersions: { 'V3.9.0': '4.0.0' },
+      },
+    },
+  };
+  await mkdir(resolve(workspaceRoot, '.cardworld-local', 'engine-wasm-release'), { recursive: true });
+  await writeFile(resolve(workspaceRoot, '.cardworld-local', 'engine-wasm-release', 'package.json'), JSON.stringify({ version: '3.9.0' }));
+  await writeFile(resolve(workspaceRoot, '.cardworld-local', 'engine-wasm-release', 'engine_bg.wasm'), 'wasm');
+  const docs = await loadReleaseDocumentationScope({ workspaceRoot, configPath: mappedProject.policy.release.documentationScopePath, excluded: mappedProject.workspace.excluded });
+  const snapshot = await captureWorkspace(workspaceRoot, { excluded: mappedProject.workspace.excluded });
+  const audit = { auditedFiles: docs.files.map(file => file.path), updatedFiles: ['README.md'], resolved: ['aligned docs'], unresolved: [] };
+  const mappedState = {
+    status: 'closed', runId: 'prerelease-390', sourceDigest: snapshot.digest,
+    metadata: { projectDescriptorDigest: mappedProject.descriptorDigest, commandIntent: { action: 'prerelease', target: 'V3.9.0', releaseDocumentation: docs,
+      developmentClearance: { status: 'development-complete', receiptDigest: digestJson({ status: 'development-complete' }) } } },
+    profile: { config: { requiredFinalGates: ['package'] } },
+    features: [{ id: 'release-docs/V3.9.0', submissionId: 'docs-ok', metadata: { stage: 'release-documentation' } }],
+    submissions: [{ submissionId: 'docs-ok', featureId: 'release-docs/V3.9.0', result: { status: 'completed', changedFiles: ['README.md'], outputs: { 'release-docs': { value: audit } } } }],
+    gates: [{ id: 'package', scope: 'final', status: 'passed', forcedFresh: true, sourceDigest: snapshot.digest, evidenceRefs: ['gate-evidence'] }],
+    receipts: [{ kind: 'run-closure', digest: 'c'.repeat(64) }],
+  };
+  await assert.rejects(() => ensurePreReleaseCandidate({ dataRoot, project: mappedProject, state: mappedState, workspaceRoot }),
+    error => error.code === 'PRERELEASE_PACKAGE_VERSION_MISMATCH');
+  await writeFile(resolve(workspaceRoot, '.cardworld-local', 'engine-wasm-release', 'package.json'), JSON.stringify({ version: '4.0.0' }));
+  const frozen = await ensurePreReleaseCandidate({ dataRoot, project: mappedProject, state: mappedState, workspaceRoot });
+  assert.equal(frozen.state.status, 'prereleased');
+  assert.equal(frozen.candidate.artifactRoot, '.cardworld-local/engine-wasm-release');
 });
