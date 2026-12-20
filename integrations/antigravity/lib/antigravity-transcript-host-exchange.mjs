@@ -405,7 +405,7 @@ export const createAntigravityTranscriptHostExchange = ({
   onRejected = null,
   responseTimeoutMs = 120000,
   pollMs = 250,
-  requestReminderMs = 30000,
+  requestReminderMs = 180000,
   minStepIndex = -1,
   now = () => new Date().toISOString(),
 } = {}) => {

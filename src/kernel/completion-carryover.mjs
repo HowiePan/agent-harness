@@ -67,7 +67,11 @@ export const createCompletionCarryoverPlan = ({ prior, replacementFeatures, repl
   assert(completed.length > 0 || partial.length > 0, 'CARRYOVER_NO_COMPLETIONS',
     'Carry-over requires completed Features or an explicitly verified committed partial implementation.');
   const firstPending = oldFeatures.findIndex(feature => feature.state !== 'completed');
-  assert(firstPending >= 0 && completed.every(feature=>feature.dependsOn.every(id=>prior.features.some(parent=>parent.id===id&&parent.state==='completed'))),
+  const nextPendingFeature = firstPending >= 0
+    ? oldFeatures[firstPending]
+    : replacementFeatures.find(feature => feature.metadata?.stage !== 'implementation'
+      && !completed.some(done => done.id === feature.id));
+  assert(nextPendingFeature && completed.every(feature=>feature.dependsOn.every(id=>prior.features.some(parent=>parent.id===id&&parent.state==='completed'))),
     'CARRYOVER_COMPLETION_ORDER_INVALID', 'A carried completion must retain every completed dependency in the original graph.');
   const completedSubmissions = completed.map(feature => {
     const submission = prior.submissions.find(item => item.submissionId === feature.submissionId && item.featureId === feature.id
@@ -89,7 +93,7 @@ export const createCompletionCarryoverPlan = ({ prior, replacementFeatures, repl
     replacementRunId, replacementPlanDigest, sourceDigest,
     patchReceiptDigest, implementationGraphDigest: implementationGraphDigest(oldFeatures),
     priorWorkflowDigest, replacementWorkflowDigest,
-    completedSubmissions, firstPendingFeatureId: oldFeatures[firstPending].id,
+    completedSubmissions, firstPendingFeatureId: nextPendingFeature.id,
     ...(partialSubmissions.length ? { progressOnly: true, partialSubmissions } : {}) };
   return { ...body, carryoverDigest: completionCarryoverDigest(body) };
 };

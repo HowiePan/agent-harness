@@ -125,3 +125,69 @@ test('verified completion prefix carries into one replacement Run and resumes at
       [['F00', 'completed'], ['F06', 'pending']]);
   } finally { await fixture.cleanup(); }
 });
+
+test('all completed implementation Features carry into downstream post-implementation stage', async () => {
+  const fixture = await makeFixture();
+  try {
+    const { kernel, authorityStore, evidenceStore } = fixture.harness;
+    const sourceDigest = 'a'.repeat(64);
+    const oldRunId = 'old-all-impl-done';
+    const newRunId = 'new-post-impl';
+    const replacementPlanDigest = 'b'.repeat(64);
+    const features = [
+      feature('F00', { stage: 'implementation' }),
+      feature('scope', { stage: 'scope-resolution' }, { dependsOn: ['F00'] }),
+    ];
+    const started = await kernel.startRun({ projectId: fixture.projectId, runId: oldRunId,
+      profileId: 'feature-delivery', features, sourceDigest, pluginSetDigest: 'c'.repeat(64),
+      metadata: { commandIntent: { action: 'implement' }, lifecyclePlanDigest: 'd'.repeat(64) } },
+    { commandId: 'carry-impl-done-start' });
+    const evF00 = await evidenceStore.put('F00 evidence', { projectId: fixture.projectId, runId: oldRunId,
+      epoch: 1, generation: 1, featureId: 'F00', dispatchId: 'dispatch-F00', sourceDigest });
+    const subF00 = { submissionId: 'submission-F00', dispatchId: 'dispatch-F00', leaseId: 'lease-F00',
+      featureId: 'F00', agentId: 'agent-F00', epoch: 1, generation: 1, inputSourceDigest: sourceDigest,
+      outputSourceDigest: sourceDigest, changedFiles: [], result: { status: 'completed', summary: 'F00 done',
+        changedFiles: [], outputs: {} },
+      evidenceRefs: [evF00.ref], submittedAt: '2026-10-07T00:00:00.000Z' };
+    subF00.submissionDigest = digestJson(subF00);
+    const subScope = { submissionId: 'submission-scope', dispatchId: 'dispatch-scope', leaseId: 'lease-scope',
+      featureId: 'scope', agentId: 'agent-scope', epoch: 1, generation: 1, inputSourceDigest: sourceDigest,
+      outputSourceDigest: sourceDigest, changedFiles: [], result: { status: 'completed', summary: 'scope done',
+        changedFiles: [], outputs: {} },
+      evidenceRefs: [evF00.ref], submittedAt: '2026-10-07T00:01:00.000Z' };
+    subScope.submissionDigest = digestJson(subScope);
+    const advanced = await authorityStore.transact(fixture.projectId, oldRunId,
+      { expectedRevision: started.state.revision, commandId: 'carry-impl-done-complete' }, state => {
+        state.features[0].state = 'completed';
+        state.features[0].submissionId = subF00.submissionId;
+        state.features[1].state = 'completed';
+        state.features[1].submissionId = subScope.submissionId;
+        state.submissions.push(subF00, subScope);
+        state.evidenceRefs.push(evF00.ref);
+      });
+    const prior = advanced.state;
+    const replacementFeatures = prior.features.map(item => {
+      const replacement = structuredClone(item);
+      replacement.state = 'pending';
+      delete replacement.submissionId;
+      return replacement;
+    });
+    const plan = createCompletionCarryoverPlan({ prior, replacementFeatures, replacementRunId: newRunId,
+      replacementPlanDigest, patchReceiptDigest: 'e'.repeat(64), sourceDigest });
+    assert.equal(plan.firstPendingFeatureId, 'scope');
+    await verifyCompletionCarryover({ plan, prior, replacementFeatures, evidenceStore, authorityStore });
+    await kernel.supersedeRun(fixture.projectId, oldRunId, {
+      replacementRunId: newRunId, planDigest: replacementPlanDigest, reason: 'test-post-impl-recovery',
+      completionCarryover: { plan, replacementPlan: { planDigest: replacementPlanDigest, run: { runId: newRunId } } },
+    }, { expectedRevision: prior.revision, commandId: 'carry-impl-done-retire' });
+    const replacement = await kernel.startRun({ projectId: fixture.projectId, runId: newRunId,
+      profileId: 'feature-delivery', features: replacementFeatures, sourceDigest,
+      pluginSetDigest: 'c'.repeat(64), metadata: { commandIntent: { action: 'implement' },
+        lifecyclePlanDigest: replacementPlanDigest }, completionCarryover: { priorRunId: oldRunId,
+        carryoverDigest: plan.carryoverDigest } }, { commandId: 'carry-impl-done-new-start' });
+    assert.deepEqual(replacement.state.features.map(item => [item.id, item.state]),
+      [['F00', 'completed'], ['scope', 'pending']]);
+    assert.equal(replacement.state.metadata.completionCarryover.firstPendingFeatureId, 'scope');
+    assert.equal(replacement.state.features[1].reopenReason, undefined);
+  } finally { await fixture.cleanup(); }
+});

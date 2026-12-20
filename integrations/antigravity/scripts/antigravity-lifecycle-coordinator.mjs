@@ -17,7 +17,7 @@ import { readHostNativeObservation } from '../../../src/application/visible-host
 import { preserveVisibleResult } from '../../codex/agent-harness-codex/lib/visible-lifecycle-result.mjs';
 import { createHostExchangeDiagnosticWriter } from '../../codex/agent-harness-codex/lib/host-exchange-diagnostics.mjs';
 import { assertLocalProcessGateHost } from '../../codex/agent-harness-codex/lib/local-process-gate-readiness.mjs';
-import { canRefreshReadinessLineage, createPlannedLifecycleEvent, createPreflightLifecycleEvent } from '../../codex/agent-harness-codex/lib/visible-lifecycle-events.mjs';
+import { canRefreshReadinessLineage, createPlannedLifecycleEvent, createPreflightLifecycleEvent, createThrottledGateProgressEmitter } from '../../codex/agent-harness-codex/lib/visible-lifecycle-events.mjs';
 import { validateAntigravityReleaseBinding } from '../lib/active-release-binding.mjs';
 import { resolveAntigravityLifecycleIntentArgument } from '../lib/antigravity-lifecycle-intent.mjs';
 import { createAntigravityTranscriptHostExchange } from '../lib/antigravity-transcript-host-exchange.mjs';
@@ -159,6 +159,7 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
     expectedCwd: intent.executionWorkspaceRoot,
     onRejected: createHostExchangeDiagnosticWriter({ controlRoot: intent.harness.controlRoot, dataRoot: intent.harness.dataRoot }),
     responseTimeoutMs: 7200000,
+    requestReminderMs: 180000,
   });
 
   try {
@@ -288,7 +289,9 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
     localIncidentContext = { ...localIncidentContext, phase: 'planned', runId: plan.run.runId, planDigest: plan.planDigest };
     emit(createPlannedLifecycleEvent({ commandId: intent.commandId, intentDigest: intent.intentDigest, plan }));
     assertLocalProcessGateHost({ recipes: descriptor.gateRecipes });
-    const onGateProgress = event => emit({ kind: 'antigravity-visible-lifecycle-event', phase: 'gate-progress', commandId: intent.commandId, planDigest: plan.planDigest, event });
+    const onGateProgress = createThrottledGateProgressEmitter(
+      event => emit({ kind: 'antigravity-visible-lifecycle-event', phase: 'gate-progress', commandId: intent.commandId, planDigest: plan.planDigest, event }),
+    );
     let preflight = await harness.createExecutionReadinessReport(plan, { onGateProgress });
     if (canRefreshReadinessLineage(preflight)) {
       await harness.assertCurrentCommandPlan(plan);

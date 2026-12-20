@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   CARDWORLD_FINAL_GATE_IDS,
   cardWorldCommandManifest,
@@ -219,4 +221,20 @@ test('every Engine and Collection state-changing action shares the conversation-
       assert.deepEqual({ mode: policy.mode, runtimePluginId: policy.runtimePluginId }, { mode: 'conversation-visible', runtimePluginId: 'codex-conversation-runtime' }, `${project.id}/${action}`);
     }
   }
+});
+
+test('CardWorld context-budget gate inspects the target workspace rather than agent-harness', t => {
+  const tempRoot = mkdtempSync(resolve(process.cwd(), '.tmp', 'cardworld-budget-'));
+  t.after(() => rmSync(tempRoot, { recursive: true, force: true }));
+  const descriptor = createCardWorldProjectDescriptor({ workspaceRoot: tempRoot });
+  const gate = descriptor.gateRecipes.find(item => item.id === 'context-budget');
+  const [executable, ...args] = gate.command;
+  mkdirSync(resolve(tempRoot, '.agent', 'skills'), { recursive: true });
+  writeFileSync(resolve(tempRoot, 'AGENTS.md'), '# ok\n', 'utf8');
+  writeFileSync(resolve(tempRoot, '.agent', 'skills', 'one.md'), '# ok\n', 'utf8');
+  const passed = JSON.parse(execFileSync(executable, args, { cwd: tempRoot, encoding: 'utf8' }));
+  assert.equal(passed.status, 'passed');
+
+  writeFileSync(resolve(tempRoot, 'AGENTS.md'), `${'line\n'.repeat(81)}`, 'utf8');
+  assert.throws(() => execFileSync(executable, args, { cwd: tempRoot, stdio: 'pipe' }));
 });

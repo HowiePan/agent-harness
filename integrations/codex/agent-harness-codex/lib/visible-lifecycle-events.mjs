@@ -86,3 +86,21 @@ export const canRefreshReadinessLineage = report => {
   return !report.executionReady && blockers.length === 1 && blockers[0].id === 'run-lineage'
     && blockers[0].issues.length === 1 && blockers[0].issues[0].code === 'EXECUTION_READINESS_AUTHORITY_CHANGED';
 };
+
+const throttledGatePhases = new Set(['process-observation', 'process-resource-wait']);
+
+export const createThrottledGateProgressEmitter = (emit, { intervalMs = 120000, now = () => Date.now() } = {}) => {
+  const lastEmittedAt = new Map();
+  return event => {
+    const phase = event?.phase ?? null;
+    if (phase === 'output') return;
+    if (throttledGatePhases.has(phase)) {
+      const key = `${event?.gateId ?? ''}:${phase}`;
+      const current = now();
+      const previous = lastEmittedAt.get(key);
+      if (previous !== undefined && current - previous < intervalMs) return;
+      lastEmittedAt.set(key, current);
+    }
+    emit(event);
+  };
+};

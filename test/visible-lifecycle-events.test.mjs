@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canRefreshReadinessLineage, createPlannedLifecycleEvent, createPreflightLifecycleEvent, preRunProcessGateRetry } from '../integrations/codex/agent-harness-codex/lib/visible-lifecycle-events.mjs';
+import { canRefreshReadinessLineage, createPlannedLifecycleEvent, createPreflightLifecycleEvent, createThrottledGateProgressEmitter, preRunProcessGateRetry } from '../integrations/codex/agent-harness-codex/lib/visible-lifecycle-events.mjs';
 
 test('visible lifecycle progress stays bounded before native Host requests', () => {
   const plan = {
@@ -77,3 +77,19 @@ test('visible preflight refreshes only an isolated lineage change', () => {
   assert.equal(canRefreshReadinessLineage({ executionReady: true, checks: [ready] }), false);
 });
 import { assertLocalProcessGateHost } from '../integrations/codex/agent-harness-codex/lib/local-process-gate-readiness.mjs';
+
+test('throttled gate progress emitter drops output chunks and throttles observation heartbeats', () => {
+  const emitted = [];
+  let currentMs = 1000;
+  const onProgress = createThrottledGateProgressEmitter(event => emitted.push(event), { intervalMs: 120000, now: () => currentMs });
+  onProgress({ gateId: 'rust-tests', phase: 'started' });
+  onProgress({ gateId: 'rust-tests', phase: 'output', stream: 'stdout', text: 'running 100 tests' });
+  onProgress({ gateId: 'rust-tests', phase: 'process-observation', state: 'running' });
+  currentMs += 30000;
+  onProgress({ gateId: 'rust-tests', phase: 'process-observation', state: 'running' });
+  onProgress({ gateId: 'rust-tests', phase: 'output', stream: 'stderr', text: 'compiling...' });
+  currentMs += 90000;
+  onProgress({ gateId: 'rust-tests', phase: 'process-observation', state: 'running' });
+  onProgress({ gateId: 'rust-tests', phase: 'finished', status: 'passed' });
+  assert.deepEqual(emitted.map(item => item.phase), ['started', 'process-observation', 'process-observation', 'finished']);
+});

@@ -61,7 +61,7 @@ export const prepareResourceLaunch = (launch, input = {}, host = { platform: pro
     cwd: launch.cwd, environment: { ...launch.environment, OMP_NUM_THREADS: '1', OPENBLAS_NUM_THREADS: '1', MKL_NUM_THREADS: '1', NUMEXPR_NUM_THREADS: '1', CARGO_BUILD_JOBS: '1' }, limits };
 };
 
-export const runResourceBounded = async ({ launch, limits, resourceRoot, onSpawn = () => {}, onProgress = () => {} }) => {
+export const runResourceBounded = async ({ launch, limits, resourceRoot, onSpawn = () => {}, onProgress = () => {}, observationIntervalMs = 120000 }) => {
   const prepared = prepareResourceLaunch(launch, limits);
   const release = await acquireResourceSlot(resourceRoot);
   const supervisorTemporary = resolve(resourceRoot, 'resource-slot', 'supervisor-temp');
@@ -93,7 +93,7 @@ export const runResourceBounded = async ({ launch, limits, resourceRoot, onSpawn
       const observedStart = Date.now();
       const observer = setInterval(() => onProgress({ phase: 'process-observation', processId: child.pid ?? null,
         outputBytes: bytes, state: environmentError ? 'stopping' : 'running', progressVerified: false,
-        health: executionHealth({ state: 'running', startedAt: observedStart, observedAt: Date.now() }) }), 30000);
+        health: executionHealth({ state: 'running', startedAt: observedStart, observedAt: Date.now() }) }), observationIntervalMs);
       child.on('error', error => { environmentError = { code: error.code ?? 'RESOURCE_SPAWN_FAILED', message: error.message }; });
       child.on('close', (exitCode, signal) => {
         clearTimeout(timer);

@@ -13,7 +13,7 @@ import { createRolloutSpawnClaims } from '../lib/codex-rollout-spawn-claim.mjs';
 import { assertLocalProcessGateHost } from '../lib/local-process-gate-readiness.mjs';
 import { createHostExchangeDiagnosticWriter } from '../lib/host-exchange-diagnostics.mjs';
 import { resolveVisibleLifecycleIntentArgument } from '../lib/visible-lifecycle-intent-reference.mjs';
-import { canRefreshReadinessLineage, createPlannedLifecycleEvent, createPreflightLifecycleEvent, preRunProcessGateRetry } from '../lib/visible-lifecycle-events.mjs';
+import { canRefreshReadinessLineage, createPlannedLifecycleEvent, createPreflightLifecycleEvent, createThrottledGateProgressEmitter, preRunProcessGateRetry } from '../lib/visible-lifecycle-events.mjs';
 import { captureSourceManifest } from '../../../../src/platform/workflow/source-manifest.mjs';
 import { classifyLocalIncident } from '../../../../src/application/local-incident.mjs';
 import { resolveCommandIntent } from '../../../../src/platform/extensions/command-contract.mjs';
@@ -250,7 +250,9 @@ const coordinate = async (intent, lifecycleCommandBoundary, preflightOnly) => {
     emit(createPlannedLifecycleEvent({ commandId: intent.commandId, intentDigest: intent.intentDigest, plan }));
     assertMachineBoundQualityTransport(hostExchange, intent.command.action);
     if (developmentMode) assertLocalProcessGateHost({ recipes: descriptor.gateRecipes });
-    const onGateProgress = event => emit({ kind: 'codex-visible-lifecycle-event', phase: 'gate-progress', commandId: intent.commandId, planDigest: plan.planDigest, event });
+    const onGateProgress = createThrottledGateProgressEmitter(
+      event => emit({ kind: 'codex-visible-lifecycle-event', phase: 'gate-progress', commandId: intent.commandId, planDigest: plan.planDigest, event }),
+    );
     let preflight = await harness.createExecutionReadinessReport(plan, { onGateProgress });
     if (canRefreshReadinessLineage(preflight)) {
       await harness.assertCurrentCommandPlan(plan);

@@ -16,7 +16,19 @@ export const CARDWORLD_FINAL_GATE_IDS = Object.freeze([
 ]);
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
-const defaultContextBudgetCommand = () => [process.execPath, resolve(packageRoot, 'scripts', 'check-context-budget.mjs')];
+const defaultContextBudgetCommand = () => [
+  process.execPath,
+  resolve(packageRoot, 'scripts', 'check-context-budget.mjs'),
+  '--root', '.',
+  '--skills-root', '.agent/skills',
+  '--skill-max-bytes', '8192',
+  '--source-dir', 'card_world_engine/src',
+  '--source-ext', '.rs',
+  '--source-max-lines', '3000',
+  '--test-dir', 'card_world_engine/tests',
+  '--test-max-lines', '1500',
+  '--inline-test-max-lines', '200',
+];
 
 const gate = (id, command, cwd, extra = {}) => ({ id, executionClass: 'deterministic-process', scope: 'final', required: true, forceFresh: true, command, cwd, ...extra });
 const powershell = process.platform === 'win32' ? 'powershell' : 'pwsh';

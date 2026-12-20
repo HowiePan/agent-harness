@@ -208,8 +208,11 @@ export class HarnessKernel {
       if (prior.metadata?.attemptAccounting) state.metadata.attemptAccounting = prior.metadata.attemptAccounting;
       else delete state.metadata.attemptAccounting;
       if (prior.metadata?.attemptBudgetExtensions) state.metadata.attemptBudgetExtensions = structuredClone(prior.metadata.attemptBudgetExtensions);
-      const pending = prior.features.find(item => item.id === plan.firstPendingFeatureId);
-      const lastPendingSubmission = [...prior.submissions].reverse().find(item => item.featureId === pending.id);
+      const pending = prior.features.find(item => item.id === plan.firstPendingFeatureId)
+        ?? state.features.find(item => item.id === plan.firstPendingFeatureId);
+      const lastPendingSubmission = !pending || pending.state === 'completed'
+        ? null
+        : [...prior.submissions].reverse().find(item => item.featureId === pending.id);
       if (lastPendingSubmission) {
         const resumed = state.features.find(item => item.id === pending.id);
         resumed.reopenReason = `Continue ${pending.id} from retired Run ${prior.runId}. Prior attempt: ${lastPendingSubmission.result?.summary ?? 'no summary'}. Recheck its blocker against the current Feature authority and source before acting.`;
