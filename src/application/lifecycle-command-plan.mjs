@@ -7,7 +7,7 @@ import { resolveLifecycleExecutionPolicy } from '../platform/plugins/runtime/exe
 import { validateLifecycleExecutionGrant } from '../platform/execution/authorization.mjs';
 import { validateWorkGraph } from '../kernel/work-graph.mjs';
 import { assertKnownFindingInventory } from '../platform/execution/known-finding-inventory.mjs';
-import { assertQualityCloseoutSnapshot, assertQualityTargetSnapshot, createQualityCloseoutSnapshot } from '../platform/execution/quality-target.mjs';
+import { assertQualityCertifySnapshot, assertQualityCloseoutSnapshot, assertQualityTargetSnapshot, createQualityCertifySnapshot, createQualityCloseoutSnapshot } from '../platform/execution/quality-target.mjs';
 import { assertQualityRepairInventorySnapshot, createQualityRepairInventorySnapshot } from '../platform/execution/quality-target.mjs';
 
 const schema = JSON.parse(readFileSync(new URL('../../schemas/lifecycle-command-plan.schema.json', import.meta.url), 'utf8'));
@@ -71,6 +71,14 @@ export const validateLifecycleCommandPlan = input => {
           && createQualityCloseoutSnapshot(target).closeoutDigest === closeout.closeoutDigest,
         'QUALITY_CLOSEOUT_SNAPSHOT_BINDING_MISMATCH', 'Scoped closeout differs from its Authority target.');
       }
+      const certify = input.intent.qualityCertifies?.[scopeId];
+      if (certify) {
+        assertQualityCertifySnapshot(certify);
+        assert(certify.targetDigest === target.targetDigest && certify.scopeRoot === target.scopeRoot
+          && input.run.metadata?.qualityCertifies?.[scopeId]?.certifyDigest === certify.certifyDigest
+          && createQualityCertifySnapshot(target).certifyDigest === certify.certifyDigest,
+        'QUALITY_CERTIFY_SNAPSHOT_BINDING_MISMATCH', 'Scoped re-certification differs from its Authority target.');
+      }
     }
   }
   if (input.intent.batchClearance) {
@@ -91,6 +99,16 @@ export const validateLifecycleCommandPlan = input => {
       && input.run.metadata?.qualityCloseout?.closeoutDigest === closeout.closeoutDigest
       && createQualityCloseoutSnapshot(input.intent.qualityTarget).closeoutDigest === closeout.closeoutDigest,
     'QUALITY_CLOSEOUT_SNAPSHOT_BINDING_MISMATCH', 'Independent closeout is not bound to the current authoritative quality target.');
+  }
+  if (input.intent.action === 'quality' && input.intent.preset === 'certify') assert(input.intent.qualityCertify, 'QUALITY_CERTIFY_SNAPSHOT_REQUIRED', 'Deterministic re-certification requires a pinned authoritative quality snapshot.');
+  if (input.intent.qualityCertify) {
+    const certify = assertQualityCertifySnapshot(input.intent.qualityCertify);
+    assert(input.intent.action === 'quality' && input.intent.preset === 'certify'
+      && certify.projectId === input.project.id && certify.workflowId === input.intent.workflowId && certify.target === input.intent.target
+      && certify.sourceDigest === input.run.sourceDigest && certify.targetDigest === input.intent.qualityTarget?.targetDigest
+      && input.run.metadata?.qualityCertify?.certifyDigest === certify.certifyDigest
+      && createQualityCertifySnapshot(input.intent.qualityTarget).certifyDigest === certify.certifyDigest,
+    'QUALITY_CERTIFY_SNAPSHOT_BINDING_MISMATCH', 'Deterministic re-certification is not bound to the current authoritative quality target.');
   }
   if (input.intent.knownFindingInventory) {
     assertKnownFindingInventory(input.intent.knownFindingInventory);

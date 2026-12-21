@@ -17,7 +17,7 @@ import { deliveryPhaseProgress } from '../staged-delivery.mjs';
 
 export const DELIVERY_STAGES = Object.freeze([
   'requirement-intake', 'requirement-expansion', 'canonical-requirement', 'version-planning', 'plan-review', 'implementation',
-  'scope-resolution', 'docs-closeout', 'quality-repair', 'quality', 'quality-recheck', 'quality-closeout', 'release-preparation', 'release-documentation', 'user-code-review', 'delivery-receipt',
+  'scope-resolution', 'docs-closeout', 'quality-repair', 'quality', 'quality-recheck', 'quality-closeout', 'quality-certify', 'release-preparation', 'release-documentation', 'user-code-review', 'delivery-receipt',
 ]);
 
 const stageIndex = stage => DELIVERY_STAGES.indexOf(stage);
@@ -64,6 +64,7 @@ export const createDeliveryLifecycleProfile = (id = 'delivery-lifecycle') => Obj
       repairOnly: config.repairOnly === true,
       repairKnownBeforeReview: config.repairKnownBeforeReview === true,
       closeoutOnly: config.closeoutOnly === true,
+      certifyOnly: config.certifyOnly === true,
       requireRoutineExitDecision: config.requireRoutineExitDecision === true,
     };
   },
@@ -178,6 +179,11 @@ export const createDeliveryLifecycleProfile = (id = 'delivery-lifecycle') => Obj
       const audited = audit?.auditedFiles;
       return { ok: Array.isArray(audited) && new Set(audited).size === audited.length && Array.isArray(audit.unresolved) && audit.unresolved.length === 0, reason: 'release-documentation-audit-incomplete' };
     }
+    if (feature.metadata?.stage === 'quality-certify' && result.status === 'completed') {
+      const pinned = state.metadata?.qualityCertify;
+      const reported = result.outputs?.certify?.value;
+      return { ok: reported?.ready === true && reported.priorRunId === pinned?.priorRunId && reported.sourceDigest === state.sourceDigest && state.sourceDigest === pinned?.sourceDigest, reason: 'quality-certify-evidence-mismatch' };
+    }
     if (feature.metadata?.stage !== 'quality-closeout' || result.status !== 'completed') return { ok: true };
     const pinned = state.metadata?.qualityCloseout;
     const reported = result.outputs?.closeout?.value;
@@ -275,6 +281,8 @@ export const createDeliveryLifecycleProfile = (id = 'delivery-lifecycle') => Obj
     )) return { ok: false, reason: 'implementation-plan-user-approval-required' };
     if (config.closeoutOnly && state.sourceDigest !== state.metadata?.qualityCloseout?.sourceDigest) return { ok: false, reason: 'quality-closeout-source-drift' };
     if (config.closeoutOnly && state.metadata?.qualityCloseout?.targetDigest !== state.metadata?.qualityTarget?.targetDigest) return { ok: false, reason: 'quality-closeout-evidence-mismatch' };
+    if (config.certifyOnly && state.sourceDigest !== state.metadata?.qualityCertify?.sourceDigest) return { ok: false, reason: 'quality-certify-source-drift' };
+    if (config.certifyOnly && state.metadata?.qualityCertify?.targetDigest !== state.metadata?.qualityTarget?.targetDigest) return { ok: false, reason: 'quality-certify-evidence-mismatch' };
     if (config.requireFinalQualityReview && !hasCurrentCleanQualityReview(state)) {
       const qualityRoot = state.features.find(feature => feature.metadata?.qualityReview === true)?.metadata.qualityRoot ?? null;
       return { ok: false, reason: qualityReviewBudgetExhausted(state, qualityRoot) ? 'quality-review-limit-reached' : qualityReviewNoProgress(state, qualityRoot) ? 'quality-review-no-progress' : 'current-source-clean-quality-review-required' };

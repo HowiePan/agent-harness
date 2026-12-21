@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { digestJson } from '../src/common/canonical.mjs';
-import { assertQualityInventorySnapshot, createQualityInventorySnapshot, createQualityRepairInventorySnapshot, deriveQualityTargetSnapshot } from '../src/platform/execution/quality-target.mjs';
+import { assertQualityCertifySnapshot, assertQualityInventorySnapshot, createQualityCertifySnapshot, createQualityInventorySnapshot, createQualityRepairInventorySnapshot, deriveQualityTargetSnapshot } from '../src/platform/execution/quality-target.mjs';
 
 const digest = value => value.repeat(64).slice(0, 64);
 const run = ({ runId, revision, sourceDigest, findings = [], submissions = [], status = 'closed', target = 'V3.8.5', updatedAt = `2026-09-21T00:00:0${revision}.000Z` }) => {
@@ -89,4 +89,25 @@ test('legacy Project inventory is an auditable migration seed, not runtime confi
   assert.equal(target.migration.inventoryDigest, legacyInventory.inventoryDigest);
   assert.equal(target.findings[0].source, 'legacy-project-descriptor');
   assert.equal(target.findings[0].status, 'open');
+});
+
+test('quality certify snapshot allows closed runs with drifted source while guarding review and open-finding invariants', () => {
+  const closedReviewed = run({
+    runId: 'v3-8-5-quality-closed', revision: 7, sourceDigest: digest('a'), status: 'closed',
+    findings: [{ id: 'V385-C01', severity: 'P1', summary: 'Resolved before drift', source: 'review', status: 'resolved', evidenceRefs: ['sha256:review'], resolutionEvidenceRefs: ['sha256:fix'] }],
+  });
+  closedReviewed.features = [{ id: 'quality/V385', state: 'completed', metadata: { qualityReview: true } }];
+  const driftedTarget = deriveQualityTargetSnapshot({ projectId: 'cardworld-engine', workflowId: 'engine-delivery', target: 'V3.8.5', sourceDigest: digest('b'), runs: [closedReviewed] });
+  const certify = createQualityCertifySnapshot(driftedTarget);
+  assert.equal(certify.priorRunId, 'v3-8-5-quality-closed');
+  assert.equal(certify.priorSourceDigest, digest('a'));
+  assert.equal(certify.sourceDigest, digest('b'));
+  assert.deepEqual(certify.resolvedFindingIds, ['V385-C01']);
+  assert.equal(assertQualityCertifySnapshot(certify).certifyDigest, certify.certifyDigest);
+
+  const withoutReview = deriveQualityTargetSnapshot({ projectId: 'cardworld-engine', workflowId: 'engine-delivery', target: 'V3.8.5', sourceDigest: digest('b'), runs: [run({ runId: 'no-review', revision: 2, sourceDigest: digest('a') })] });
+  assert.throws(() => createQualityCertifySnapshot(withoutReview), error => error.code === 'QUALITY_CERTIFY_EVIDENCE_REQUIRED');
+
+  const withOpen = deriveQualityTargetSnapshot({ projectId: 'cardworld-engine', workflowId: 'engine-delivery', target: 'V3.8.5', sourceDigest: digest('b'), runs: [{ ...closedReviewed, findings: [{ id: 'V385-OPEN', severity: 'P1', summary: 'Still open', status: 'open', evidenceRefs: ['sha256:review'], resolutionEvidenceRefs: [] }] }] });
+  assert.throws(() => createQualityCertifySnapshot(withOpen), error => error.code === 'QUALITY_CERTIFY_FINDINGS_OPEN');
 });

@@ -9,6 +9,7 @@ import { scopeNode } from '../nodes/scope/index.mjs';
 import { docsNode } from '../nodes/docs/index.mjs';
 import { qualityNode } from '../nodes/quality/index.mjs';
 import { closeoutNode } from '../nodes/quality/closeout.mjs';
+import { certifyNode } from '../nodes/quality/certify.mjs';
 import { reviewNode } from '../nodes/review/index.mjs';
 import { deliverNode } from '../nodes/deliver/index.mjs';
 import { releasePrepareNode, releaseDocsNode } from '../nodes/prerelease/index.mjs';
@@ -38,6 +39,7 @@ export const createDeliveryWorkflowDefinition = ({ id = 'delivery-lifecycle', pr
     prerelease: [releasePrepareNode, releaseDocsNode],
     quality: [withDeps(qualityNode, [])],
     closeout: [closeoutNode],
+    certify: [certifyNode],
     plan: [withDeps(planNode, []), planReviewNode],
     replan: [withDeps(planNode, []), planReviewNode],
     amend: [amendNode, amendReviewNode],

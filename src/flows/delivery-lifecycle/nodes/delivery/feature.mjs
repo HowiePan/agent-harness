@@ -43,6 +43,7 @@ export const createDeliveryTemplates = ({ actionPaths, forbiddenPaths = ['.git',
       verificationOutputPaths: context.intent.sourcePolicy === 'read-only' ? [] : context.project?.policy?.qualityVerificationOutputs ?? [],
       repairScopePaths: pathsSource.implement ?? [], findingScopePaths: context.project?.policy?.qualityFindingPaths ?? [] });
     if (node.stage === 'quality-closeout') feature.metadata.qualityCloseout = structuredClone(context.intent.qualityCloseout);
+    if (node.stage === 'quality-certify') feature.metadata.qualityCertify = structuredClone(context.intent.qualityCertify);
     if (node.stage === 'implementation' && !readOnly) {
       const retries = context.project?.policy?.implementationVerificationRepairRetries ?? 0;
       assert(Number.isInteger(retries) && retries >= 0 && retries <= 2, 'IMPLEMENTATION_VERIFICATION_RETRIES_INVALID', 'Implementation verification repair retries must be an integer from 0 to 2.');

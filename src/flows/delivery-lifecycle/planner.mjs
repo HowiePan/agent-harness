@@ -8,6 +8,7 @@ import { prepareQualityPlanning } from '../../flow-kit/profiles/quality-planning
 
 const resolveDeliveryRoute = intent => {
   if (intent.action === 'quality' && (intent.preset === 'closeout' || intent.preset === 'repair-known' && intent.qualityRepairInventory?.findings.length === 0)) return 'closeout';
+  if (intent.action === 'quality' && intent.preset === 'certify') return 'certify';
   if (intent.action !== 'requirements') return intent.action;
   const scope = intent.scope ?? '';
   if (scope === 'version-planning') return 'plan';
@@ -44,7 +45,7 @@ export const createDeliveryLifecyclePlanner = ({
   assert(intent.qualityTarget, 'QUALITY_TARGET_SNAPSHOT_REQUIRED', 'Delivery lifecycle planning requires an Authority-derived Quality Target snapshot.');
   const prerelease = intent.action === 'prerelease';
   if (prerelease) assert(intent.developmentClearance?.status === 'development-complete' && intent.releaseDocumentation?.inventoryDigest && project.policy?.release?.packageGateId, 'PRERELEASE_PREREQUISITES_REQUIRED', 'Prerelease requires development clearance, project-owned documentation scope, and a package Gate.');
-  const { repairOnly, closeoutOnly, exhaustive, qualityReviewLimit, priorQualityReviews } = prepareQualityPlanning({ intent, project, sourceDigest, profileConfigKeys,
+  const { repairOnly, closeoutOnly, certifyOnly, exhaustive, qualityReviewLimit, priorQualityReviews } = prepareQualityPlanning({ intent, project, sourceDigest, profileConfigKeys,
     missingTargetMessage: 'Delivery lifecycle planning requires an Authority-derived Quality Target snapshot.',
     missingInventoryMessage: 'Delivery quality planning requires an Authority-derived quality inventory snapshot.' });
   const finalGateIds = (project.gateRecipes ?? []).filter(recipe => recipe.scope === 'final' && recipe.required !== false).map(recipe => recipe.id);
@@ -64,9 +65,10 @@ export const createDeliveryLifecyclePlanner = ({
     repairOnly,
     repairKnownBeforeReview: quality && intent.sourcePolicy === 'review-and-repair',
     closeoutOnly,
+    certifyOnly,
     requireRoutineExitDecision: repairOnly || closeoutOnly,
   };
-  if (repairOnly || closeoutOnly) profileConfig.requireFinalQualityReview = false;
+  if (repairOnly || closeoutOnly || certifyOnly) profileConfig.requireFinalQualityReview = false;
   const routeId = resolveDeliveryRoute(intent);
   const actionPaths = prerelease
     ? { ...(project.policy?.actionPaths ?? defaultActionPaths), 'release-prepare': project.policy.release.versionPaths ?? [], 'release-docs': intent.releaseDocumentation.allowedPaths }
@@ -76,7 +78,7 @@ export const createDeliveryLifecyclePlanner = ({
     qualityRootPrefix: project.policy?.qualityRootPrefix ?? qualityRootPrefix,
     forbiddenPaths: project.workspace?.excluded ?? ['.git', '.agent-harness-data'],
   });
-  const features = repairOnly && !closeoutOnly
+  const features = repairOnly && !closeoutOnly && !certifyOnly
     ? repairsForFindings({
       feature: { id: 'authority-inventory', logicalRoot: `quality:${intent.target}`, forbiddenPaths: (project.workspace?.excluded ?? ['.git', '.agent-harness-data']).filter(path => !(project.policy?.qualityVerificationOutputs ?? []).includes(path)), gatePlan: [], metadata: { qualityRoot: `${project.policy?.qualityRootPrefix ?? qualityRootPrefix}:${intent.target}`, reviewRound: 0, qualityContext: { target: intent.target, version: intent.target, verificationOutputPaths: project.policy?.qualityVerificationOutputs ?? [], repairScopePaths: actionPaths.implement ?? [], findingScopePaths: project.policy?.qualityFindingPaths ?? [] } } },
       findings: intent.qualityRepairInventory.findings, dependsOn: [], repairOnly: true,
@@ -99,8 +101,8 @@ export const createDeliveryLifecyclePlanner = ({
     if (prerelease) feature.metadata.releaseDocumentationDigest = intent.releaseDocumentation.inventoryDigest;
   }
   return {
-    run: { runId, profileId, profileConfig, features, metadata: { workflow: { id: workflowDefinition.id, version: workflowDefinition.version, artifactDigest: workflowDefinition.artifactDigest }, qualityTarget: structuredClone(intent.qualityTarget), ...(intent.planRevision ? { planRevision: structuredClone(intent.planRevision) } : {}), ...(intent.changeRequest ? { changeRequest: structuredClone(intent.changeRequest) } : {}), ...(intent.qualityRepairInventory ? { qualityRepairInventory: structuredClone(intent.qualityRepairInventory) } : {}), ...(closeoutOnly ? { qualityCloseout: structuredClone(intent.qualityCloseout) } : {}) } },
-    stopCondition: { type: repairOnly || closeoutOnly ? 'routine-version-exit' : quality ? 'quality-run-complete' : full ? `${stopConditionPrefix}-full-complete` : `${stopConditionPrefix}-action-complete`, action: intent.action, requiresFeatureCompletion: true, requiresAllFindingsResolved: full || quality || intent.action === 'implement' || intent.action === 'deliver', requiredFinalGates: gateIds },
+    run: { runId, profileId, profileConfig, features, metadata: { workflow: { id: workflowDefinition.id, version: workflowDefinition.version, artifactDigest: workflowDefinition.artifactDigest }, qualityTarget: structuredClone(intent.qualityTarget), ...(intent.planRevision ? { planRevision: structuredClone(intent.planRevision) } : {}), ...(intent.changeRequest ? { changeRequest: structuredClone(intent.changeRequest) } : {}), ...(intent.qualityRepairInventory ? { qualityRepairInventory: structuredClone(intent.qualityRepairInventory) } : {}), ...(closeoutOnly ? { qualityCloseout: structuredClone(intent.qualityCloseout) } : {}), ...(certifyOnly ? { qualityCertify: structuredClone(intent.qualityCertify) } : {}) } },
+    stopCondition: { type: repairOnly || closeoutOnly ? 'routine-version-exit' : certifyOnly ? 'quality-certify-complete' : quality ? 'quality-run-complete' : full ? `${stopConditionPrefix}-full-complete` : `${stopConditionPrefix}-action-complete`, action: intent.action, requiresFeatureCompletion: true, requiresAllFindingsResolved: full || quality || intent.action === 'implement' || intent.action === 'deliver', requiredFinalGates: gateIds },
     protectedOperations: ['publication', 'commit', 'push', 'legacy-destruction', 'privilege-expansion', 'external-cutover', 'irreversible-migration'],
   };
 };

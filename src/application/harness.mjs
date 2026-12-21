@@ -73,7 +73,7 @@ import { assertFreshVisibleObservation, isVisibleHostAdapter } from '../platform
 import { assertVisibleHostReceiptOwner, createVisibleHostBindings } from '../platform/plugins/runtime/visible-host-bindings.mjs';
 import { assertDispatchResultContract, createDispatchResultContract, validateBusinessResult, validateProfileResult } from '../platform/execution/result-contract.mjs';
 import { sealLegacyFindingInventory } from '../platform/execution/known-finding-inventory.mjs';
-import { createQualityCloseoutSnapshot, createQualityInventorySnapshot, createQualityRepairInventorySnapshot, deriveQualityTargetSnapshot } from '../platform/execution/quality-target.mjs';
+import { createQualityCertifySnapshot, createQualityCloseoutSnapshot, createQualityInventorySnapshot, createQualityRepairInventorySnapshot, deriveQualityTargetSnapshot } from '../platform/execution/quality-target.mjs';
 import { sealExecutionReadinessReport, verifyExecutionReadinessReport } from './execution-readiness.mjs';
 import { readActiveRelease, resolveActiveRuntimeRoot } from '../platform/registry/active-generation.mjs';
 import { RunLineageStore, resolveRunLineage, resolveRunLineageForStart } from './lineage.mjs';
@@ -741,16 +741,18 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
           const qualityTargets = {};
           const qualityRepairInventories = {};
           const qualityCloseouts = {};
+          const qualityCertifies = {};
           const knownFindingInventories = {};
           for (const scope of scopes) {
             const target = deriveQualityTargetSnapshot({ projectId: project.id, workflowId: intent.workflowId, target: intent.target,
               sourceDigest: snapshot.digest, runs, scopeRoot: scope.root, findingScopePaths: project.policy?.qualityFindingPaths ?? [],
-              includeNonterminal: intent.action === 'quality' && ['repair-known', 'closeout'].includes(intent.preset) });
+              includeNonterminal: intent.action === 'quality' && ['repair-known', 'closeout', 'certify'].includes(intent.preset) });
             qualityTargets[scope.id] = target;
             if (intent.action === 'quality' && intent.preset === 'repair-known') {
               const inventory = createQualityRepairInventorySnapshot(target);
               qualityRepairInventories[scope.id] = inventory;
             } else if (intent.action === 'quality' && intent.preset === 'closeout') qualityCloseouts[scope.id] = createQualityCloseoutSnapshot(target);
+            else if (intent.action === 'quality' && intent.preset === 'certify') qualityCertifies[scope.id] = createQualityCertifySnapshot(target);
             else if (['quality', 'full'].includes(intent.action)) knownFindingInventories[scope.id] = createQualityInventorySnapshot(target);
           }
           if (intent.action === 'quality' && intent.preset === 'repair-known'
@@ -759,6 +761,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
           }
           intent = { ...intent, qualityTargets, ...(Object.keys(qualityRepairInventories).length ? { qualityRepairInventories } : {}),
             ...(Object.keys(qualityCloseouts).length ? { qualityCloseouts } : {}),
+            ...(Object.keys(qualityCertifies).length ? { qualityCertifies } : {}),
             ...(Object.keys(knownFindingInventories).length ? { knownFindingInventories } : {}) };
         } else if (!extension.operations.resolveQualityScopes) {
         const inventoryDeclaration = project.policy?.knownFindingInventories?.[intent.target];
@@ -773,13 +776,14 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
           runs: await readQualityPlanningHistory(authorityStore, project.id),
           legacyInventory,
           findingScopePaths: project.policy?.qualityFindingPaths ?? [],
-          includeNonterminal: intent.action === 'quality' && ['repair-known', 'closeout'].includes(intent.preset),
+          includeNonterminal: intent.action === 'quality' && ['repair-known', 'closeout', 'certify'].includes(intent.preset),
         });
         intent = { ...intent, qualityTarget };
         if (intent.action === 'quality' && intent.preset === 'repair-known') {
           intent.qualityRepairInventory = createQualityRepairInventorySnapshot(qualityTarget);
           if (intent.qualityRepairInventory.findings.length === 0) intent.qualityCloseout = createQualityCloseoutSnapshot(qualityTarget);
         } else if (intent.action === 'quality' && intent.preset === 'closeout') intent.qualityCloseout = createQualityCloseoutSnapshot(qualityTarget);
+        else if (intent.action === 'quality' && intent.preset === 'certify') intent.qualityCertify = createQualityCertifySnapshot(qualityTarget);
         else if (['implement', 'quality', 'full', 'deliver'].includes(intent.action)) {
           intent.knownFindingInventory = createQualityInventorySnapshot(qualityTarget);
           if (intent.action === 'quality' && intent.sourcePolicy === 'review-and-repair')
@@ -974,7 +978,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       for (const candidate of replacedQualityRuns) {
         assert(candidate.metadata.commandIntent.preset !== plan.intent.preset, 'LIFECYCLE_QUALITY_CONTINUATION_REQUIRED', 'An unfinished quality Run with the same preset must be continued.');
         const awaitingDecision = profileRegistry.get(candidate.profile.id).canClose(candidate).reason;
-        const repairToCloseout = plan.intent.preset === 'closeout' && candidate.metadata.commandIntent.preset === 'repair-known'
+        const repairToCloseout = ['closeout', 'certify'].includes(plan.intent.preset) && candidate.metadata.commandIntent.preset === 'repair-known'
           && candidate.findings.every(finding => finding.status === 'resolved');
         assert(candidate.metadata.commandIntent.preset !== 'release-exhaustive'
           && (repairToCloseout || !['routine-version-exit-decision-required', 'user-code-review-required'].includes(awaitingDecision)),

@@ -16,6 +16,7 @@ import {
   createTabletopCollectionProjectDescriptor,
   tabletopCollectionCommandManifest,
 } from '../integrations/legacy-consumers/collection/index.mjs';
+import { resolveExpectedPackageVersion } from '../src/application/version-prerelease.mjs';
 import { resolveLifecycleExecutionPolicy } from '../src/platform/plugins/runtime/execution-policy.mjs';
 import { sealKnownFindingInventory } from '../src/platform/execution/known-finding-inventory.mjs';
 import { createQualityRepairInventorySnapshot, deriveQualityTargetSnapshot } from '../src/platform/execution/quality-target.mjs';
@@ -239,8 +240,9 @@ test('CardWorld context-budget gate inspects the target workspace rather than ag
   assert.throws(() => execFileSync(executable, args, { cwd: tempRoot, stdio: 'pipe' }));
 });
 
-test('CardWorld descriptor binds local WASM release root and V3.9.0 -> 4.0.0 package version mapping', () => {
+test('CardWorld descriptor binds local WASM release root and resolves V3.9.0 -> 3.9.0 package version', () => {
   const descriptor = createCardWorldProjectDescriptor({ workspaceRoot: process.cwd() });
   assert.equal(descriptor.policy.release.artifactRoot, '.cardworld-local/engine-wasm-release');
-  assert.equal(descriptor.policy.release.packageVersions['V3.9.0'], '4.0.0');
+  assert.equal(descriptor.policy.release.packageVersions, undefined);
+  assert.equal(resolveExpectedPackageVersion(descriptor.policy.release, 'V3.9.0'), '3.9.0');
 });

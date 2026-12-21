@@ -12,6 +12,8 @@ import { createQualityFollowUpFeatures, createQualityGateDiagnosticReview, repai
 import { qualityReviewBudgetExhausted } from '../src/flow-kit/profiles/quality-budget.mjs';
 import { retireUnresumableQualityRun } from '../src/application/quality-run-retirement.mjs';
 import { createDeliveryLifecycleProfile } from '../src/flows/delivery-lifecycle/policy/delivery-lifecycle.mjs';
+import { readDevelopmentClearance } from '../src/application/version-prerelease.mjs';
+import { captureWorkspace } from '../src/common/workspace-snapshot.mjs';
 
 const releaseIdentity = { version: '1.0.0', artifactDigest: 'a'.repeat(64), verified: true };
 
@@ -319,6 +321,11 @@ const createHost = ({ workspace, failFirstWait = false, runningWaitCount = 0, fa
         assert(task.packet.feature.metadata.qualityCloseout?.priorRunId);
         const pinned = task.packet.feature.metadata.qualityCloseout;
         return finish({ result: result({ summary: 'Pinned quality evidence is ready for fresh final Gates.', checkpoint: 'closeout-evidence', outputs: { closeout: { schemaId: 'quality-closeout-evidence-v1', value: { priorRunId: pinned.priorRunId, sourceDigest: pinned.sourceDigest, ready: true }, evidenceRefs: ['host:closeout-evidence'] } } }), receipt: { operation: 'result', stage } });
+      }
+      if (stage === 'quality-certify') {
+        assert(task.packet.feature.metadata.qualityCertify?.priorRunId);
+        const pinned = task.packet.feature.metadata.qualityCertify;
+        return finish({ result: result({ summary: 'Prior quality review holds; ready for fresh final Gate re-certification.', checkpoint: 'certify-evidence', outputs: { certify: { schemaId: 'quality-certify-evidence-v1', value: { priorRunId: pinned.priorRunId, sourceDigest: pinned.sourceDigest, ready: true }, evidenceRefs: ['host:certify-evidence'] } } }), receipt: { operation: 'result', stage } });
       }
       if (stage === 'execution-diagnostic') return finish({ result: {
         status: 'blocked', summary: 'Fixture provides no verified remedy for the original failure.', changedFiles: [],
@@ -978,4 +985,83 @@ test('unbounded major release stops when a repair makes no source progress', asy
   assert.equal(stopped.status, 'attention-required');
   assert.equal(stopped.reason, 'quality-review-no-progress');
   assert.equal(stopped.state.features.filter(feature => feature.metadata?.qualityReview === true).length, 2);
+});
+
+test('quality certify re-certifies drifted source with fresh final Gates without LLM review and unblocks prerelease clearance', async t => {
+  const fixture = await setup({ cleanInitialReview: true });
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const project = await fixture.harness.projectRegistry.get(fixture.plan.project.id);
+  const reviewed = await fixture.harness.executeVisibleLifecyclePlan(fixture.plan, { commandId: 'certify-initial-review', preflightReport: await fixture.harness.createExecutionReadinessReport(fixture.plan) });
+  assert.equal(reviewed.status, 'closed');
+
+  await writeFile(resolve(fixture.workspace, 'README.md'), '# Post-review non-functional cleanup\n', 'utf8');
+  const driftedSnapshot = await captureWorkspace(fixture.workspace, { excluded: project.workspace.excluded });
+  await assert.rejects(
+    () => readDevelopmentClearance({ dataRoot: fixture.harness.authorityStore.root, projectId: reviewed.state.projectId, target: 'V3.8.4', runs: [reviewed.state], evidenceStore: fixture.harness.evidenceStore, currentSnapshot: driftedSnapshot, allowedPaths: ['release/docs-scope.json'] }),
+    error => error.code === 'PRERELEASE_FUNCTIONAL_SOURCE_DRIFT',
+  );
+  await assert.rejects(
+    () => fixture.harness.createLifecyclePlan({ projectId: reviewed.state.projectId, action: 'quality', target: 'V3.8.4', arguments: ['closeout'], extensionId: 'cardworld-engine-profile', executionWorkspaceRoot: fixture.workspace }),
+    error => error.code === 'QUALITY_CLOSEOUT_ALREADY_COMPLETE',
+  );
+
+  const certifyPlan = await fixture.harness.createLifecyclePlan({ projectId: reviewed.state.projectId, action: 'quality', target: 'V3.8.4', arguments: ['certify'], extensionId: 'cardworld-engine-profile', executionWorkspaceRoot: fixture.workspace });
+  assert.equal(certifyPlan.intent.preset, 'certify');
+  assert.equal(certifyPlan.run.profileConfig.certifyOnly, true);
+  assert.equal(certifyPlan.run.profileConfig.requireFinalQualityReview, false);
+  assert.equal(certifyPlan.run.profileConfig.requireRoutineExitDecision, false);
+  assert.deepEqual(certifyPlan.run.features.map(feature => feature.metadata.stage), ['quality-certify']);
+  assert.equal(certifyPlan.run.features[0].metadata.qualityReview, undefined);
+  assert.equal(certifyPlan.intent.qualityCertify.priorRunId, reviewed.state.runId);
+  assert.equal(certifyPlan.intent.qualityCertify.priorSourceDigest, reviewed.state.sourceDigest);
+  assert.equal(certifyPlan.intent.qualityCertify.sourceDigest, driftedSnapshot.digest);
+
+  const certified = await fixture.harness.executeVisibleLifecyclePlan(certifyPlan, { commandId: 'quality-certify-drifted', preflightReport: await fixture.harness.createExecutionReadinessReport(certifyPlan) });
+  assert.equal(certified.status, 'closed');
+  assert.equal(certified.state.sourceDigest, driftedSnapshot.digest);
+  assert.equal(certified.versionClearance.receipt.status, 'development-complete');
+  assert.equal(certified.versionClearance.receipt.qualityConclusion.mode, 'deterministic-recertification');
+  assert.equal(certified.versionClearance.receipt.qualityConclusion.fullReviewPerformed, false);
+  assert.equal(certified.versionClearance.receipt.qualityConclusion.priorRunId, reviewed.state.runId);
+
+  const cleared = await readDevelopmentClearance({
+    dataRoot: fixture.harness.authorityStore.root,
+    projectId: reviewed.state.projectId,
+    target: 'V3.8.4',
+    runs: [reviewed.state, certified.state],
+    evidenceStore: fixture.harness.evidenceStore,
+    currentSnapshot: driftedSnapshot,
+    allowedPaths: ['release/docs-scope.json'],
+  });
+  assert.equal(cleared.receipt.runId, certified.state.runId);
+  assert.deepEqual(cleared.authorizedPreReleaseDelta, []);
+});
+
+test('quality certify blocks when no prior review exists, when open Findings remain, or when a final Gate fails', async t => {
+  const withoutReview = await setup({ cleanInitialReview: true });
+  t.after(() => rm(withoutReview.root, { recursive: true, force: true }));
+  await assert.rejects(
+    () => withoutReview.harness.createLifecyclePlan({ projectId: withoutReview.plan.project.id, action: 'quality', target: 'V3.8.4', arguments: ['certify'], extensionId: 'cardworld-engine-profile', executionWorkspaceRoot: withoutReview.workspace }),
+    error => error.code === 'QUALITY_CERTIFY_EVIDENCE_REQUIRED',
+  );
+
+  const withFinding = await setup({ preset: 'review-only' });
+  t.after(() => rm(withFinding.root, { recursive: true, force: true }));
+  const reviewedOpen = await withFinding.harness.executeVisibleLifecyclePlan(withFinding.plan, { commandId: 'certify-open-review', preflightReport: await withFinding.harness.createExecutionReadinessReport(withFinding.plan) });
+  await assert.rejects(
+    () => withFinding.harness.createLifecyclePlan({ projectId: reviewedOpen.state.projectId, action: 'quality', target: 'V3.8.4', arguments: ['certify'], extensionId: 'cardworld-engine-profile', executionWorkspaceRoot: withFinding.workspace }),
+    error => error.code === 'QUALITY_CERTIFY_FINDINGS_OPEN',
+  );
+
+  const gateFail = await setup({ preset: 'review-only', gateFailureUntilRepair: true });
+  t.after(() => rm(gateFail.root, { recursive: true, force: true }));
+  const onGateProgress = () => {};
+  const reviewedGateFail = await gateFail.harness.executeVisibleLifecyclePlan(gateFail.plan, { commandId: 'certify-gate-review', preflightReport: await gateFail.harness.createExecutionReadinessReport(gateFail.plan, { onGateProgress }), onGateProgress });
+  const repair = await gateFail.harness.createLifecyclePlan({ projectId: reviewedGateFail.state.projectId, action: 'quality', target: 'V3.8.4', arguments: ['repair-known'], extensionId: 'cardworld-engine-profile', executionWorkspaceRoot: gateFail.workspace });
+  await gateFail.harness.executeVisibleLifecyclePlan(repair, { commandId: 'certify-gate-repair', preflightReport: await gateFail.harness.createExecutionReadinessReport(repair, { onGateProgress }), onGateProgress });
+  await writeFile(resolve(gateFail.workspace, 'README.md'), '# Drifted before final gate check\n', 'utf8');
+  const certifyPlan = await gateFail.harness.createLifecyclePlan({ projectId: reviewedGateFail.state.projectId, action: 'quality', target: 'V3.8.4', arguments: ['certify'], extensionId: 'cardworld-engine-profile', executionWorkspaceRoot: gateFail.workspace });
+  const stopped = await gateFail.harness.executeVisibleLifecyclePlan(certifyPlan, { commandId: 'certify-gate-fail', preflightReport: await gateFail.harness.createExecutionReadinessReport(certifyPlan, { onGateProgress }), onGateProgress });
+  assert.equal(stopped.reason, 'final-gates-not-passed');
+  assert.equal(stopped.state.receipts.some(item => item.kind === 'run-closure'), false);
 });

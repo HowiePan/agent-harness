@@ -98,7 +98,7 @@ export const createCardWorldProjectDescriptor = ({
       actionPaths: structuredClone(CARDWORLD_ACTION_PATHS),
       implementationVerificationRepairRetries: 2,
       planSourceAutoCompatiblePaths: ['scripts/cardworld.ps1'],
-      release: { documentationScopePath: 'release/docs-scope.json', versionPaths: ['card_world_engine/Cargo.toml', 'card_world_engine/Cargo.lock'], packageGateId: 'wasm-release-package', artifactRoot: '.cardworld-local/engine-wasm-release', artifactIdentity: { path: 'package.json', versionField: 'version' }, packageVersions: { 'V3.9.0': '4.0.0' } },
+      release: { documentationScopePath: 'release/docs-scope.json', versionPaths: ['card_world_engine/Cargo.toml', 'card_world_engine/Cargo.lock'], packageGateId: 'wasm-release-package', artifactRoot: '.cardworld-local/engine-wasm-release', artifactIdentity: { path: 'package.json', versionField: 'version' } },
       qualityVerificationOutputs: [...qualityVerificationOutputs],
       ...(verificationOutputBindings ? { verificationOutputBindings: structuredClone(verificationOutputBindings),
         verificationOutputRoutes: cardWorldVerificationOutputRoutes() } : {}),

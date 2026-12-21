@@ -219,6 +219,28 @@ export const assertQualityCloseoutSnapshot = input => {
   return structuredClone(input);
 };
 
+export const createQualityCertifySnapshot = targetInput => {
+  const target = assertQualityTargetSnapshot(targetInput);
+  const latest = target.runs.at(-1);
+  assert(latest && target.reviewHistory.length > 0, 'QUALITY_CERTIFY_EVIDENCE_REQUIRED', 'Deterministic re-certification requires an authoritative prior quality review.');
+  assert(target.findings.every(item => item.status === 'resolved'), 'QUALITY_CERTIFY_FINDINGS_OPEN', 'Deterministic re-certification requires every authoritative Finding to be resolved.');
+  assert(target.findings.every(item => item.resolutionEvidenceRefs.length > 0), 'QUALITY_CERTIFY_RESOLUTION_EVIDENCE_REQUIRED', 'Resolved Findings require authoritative resolution evidence.');
+  const body = {
+    version: '1.0', kind: 'quality-certify-snapshot', projectId: target.projectId, workflowId: target.workflowId,
+    target: target.target, ...(target.scopeRoot ? { scopeRoot: target.scopeRoot } : {}),
+    sourceDigest: target.sourceDigest, targetDigest: target.targetDigest,
+    priorRunId: latest.runId, priorSourceDigest: latest.sourceDigest,
+    resolvedFindingIds: target.findings.map(item => item.id),
+  };
+  return Object.freeze({ ...body, certifyDigest: digestJson(body) });
+};
+
+export const assertQualityCertifySnapshot = input => {
+  assert(input?.version === '1.0' && input.kind === 'quality-certify-snapshot' && typeof input.priorRunId === 'string' && digestPattern.test(input.priorSourceDigest ?? '') && Array.isArray(input.resolvedFindingIds), 'QUALITY_CERTIFY_SNAPSHOT_INVALID', 'Quality certify snapshot is invalid.');
+  assert(input.certifyDigest === digestJson(withoutKeys(input, ['certifyDigest'])), 'QUALITY_CERTIFY_SNAPSHOT_DIGEST_MISMATCH', 'Quality certify snapshot digest does not match its contents.');
+  return structuredClone(input);
+};
+
 export const qualityInventoryDigest = inventory => digestJson(withoutKeys(inventory, ['inventoryDigest']));
 
 export const createQualityInventorySnapshot = targetInput => {
