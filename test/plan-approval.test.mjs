@@ -162,6 +162,28 @@ test('archive compatibility recognizes exact legacy bytes without admitting edit
   assert.equal(await readFile(archive.path, 'utf8'), planApprovalSnapshot(revised).markdown);
 });
 
+test('archiving a new target ignores historical runs with missing external planRef files', async t => {
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'harness-plan-archive-stale-ref-'));
+  t.after(() => rm(workspaceRoot, { recursive: true, force: true }));
+  const project = { policy: { planArchiveRoot: 'docs/versions' } };
+  const staleV390 = reviewedRun(true);
+  staleV390.runId = 'v3.9.0-replan-stale';
+  staleV390.metadata.commandIntent.target = 'V3.9.0';
+  staleV390.metadata.workspace = { root: workspaceRoot };
+  staleV390.submissions[0].result.outputs.plan.value = {
+    version: 'delivery-plan/1',
+    planRef: { path: 'docs/versions/v3/v3.9.0-architecture-first-plan.json', sha256: 'a'.repeat(64) },
+  };
+  const currentV391 = reviewedRun(true);
+  currentV391.runId = 'v3.9.1-plan-1';
+  currentV391.metadata.commandIntent.target = 'V3.9.1';
+  const archive = await ensureProjectPlanArchive({
+    project, state: currentV391, workspaceRoot, previousPlanRuns: [staleV390],
+  });
+  assert.equal(archive.relativePath, 'docs/versions/v3/v3.9.1-execution-plan-review.md');
+  assert.equal(await readFile(archive.path, 'utf8'), planApprovalSnapshot(currentV391).markdown);
+});
+
 test('approved plan can bind an audited source delta while later engine edits still invalidate it', () => {
   const state = reviewedRun(true);
   const plan = planApprovalSnapshot(state);

@@ -27,11 +27,14 @@ export const ensureProjectPlanArchive = async ({ project, state, workspaceRoot, 
   let existing = null;
   try { existing = await readFile(path, 'utf8'); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
-  const priorGenerated = previousPlanRuns.some(run => {
-    const prior = planApprovalSnapshot(run);
-    return run.projectId === state.projectId && prior?.reviewApproved && prior.target === snapshot.target
-      && [prior.artifactDigest, planApprovalSnapshot(run, { legacyStructuredValues: true }).artifactDigest]
-        .includes(sha256(existing ?? ''));
+  const priorGenerated = existing !== null && existing !== snapshot.markdown && previousPlanRuns.some(run => {
+    if (run.projectId !== state.projectId || (run.metadata?.commandIntent?.target ?? run.runId) !== snapshot.target) return false;
+    let prior;
+    try { prior = planApprovalSnapshot(run); } catch { return false; }
+    if (!prior?.reviewApproved || prior.target !== snapshot.target) return false;
+    let legacyDigest = null;
+    try { legacyDigest = planApprovalSnapshot(run, { legacyStructuredValues: true })?.artifactDigest ?? null; } catch { legacyDigest = null; }
+    return [prior.artifactDigest, legacyDigest].includes(sha256(existing));
   });
   assert(existing === null || existing === snapshot.markdown || priorGenerated, 'PLAN_ARCHIVE_CONFLICT',
     `Project plan archive ${relativePath} differs from the reviewed plan; preserve it and resolve the conflict explicitly.`);

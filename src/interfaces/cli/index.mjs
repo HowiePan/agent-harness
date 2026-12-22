@@ -35,7 +35,7 @@ import { returnDevelopmentAmendment } from '../../application/development-amendm
 import { createLocalDevelopmentInvocation } from '../../application/local-development-invocation.mjs';
 import { ensureVersionClearance } from '../../application/version-clearance.mjs';
 import { applySourcePatch, recoverLocalDevelopmentRun, refreshLocalCodexBindings, syncDevelopmentSource } from './local-development-sync.mjs';
-import { migrateDevelopmentSource } from './local-development-sync.mjs';
+import { migrateDevelopmentSource, refreshLocalChannelBindings } from './local-development-sync.mjs';
 import { ensurePlanApprovalArtifact, planApprovalSatisfied } from '../../flows/delivery-lifecycle/plan-approval.mjs';
 import { previewImplementationBudget, verifyImplementationBudgetScope } from '../../application/implementation-budget.mjs';
 import { inspectDevelopmentAmendment, materializeDevelopmentAmendment } from './commands/plan-amendment.mjs';
@@ -96,7 +96,7 @@ agent-harness dev amendment-return --manifest <json> --request <json> --expected
 agent-harness dev apply --plan <json|-> --manifest <json> [--command-id <id>] [--decision <json>]
 agent-harness dev verify|doctor --manifest <json>
 agent-harness dev implementation-inspect --manifest <json> --target <version> [--workflow <id>]
-agent-harness dev sync --manifest <json> [--command-id <id>] [--decision <json>]
+agent-harness dev sync --manifest <json> [--force-rebind] [--command-id <id>] [--decision <json>]
 agent-harness dev amendment-inspect --manifest <json> --change <id> [--workflow <id>]
 agent-harness dev amendment-materialize --manifest <json> --run <id> --patch <json> [--compact]
 agent-harness dev migrate --manifest <json> (--run <id> | --no-active-run) --command-id <id> [--decision <json>] [--budget-extension <json|->] [--for-amend <change-id>] [--verification-output-repair <json|->] [--continuous-policy-migration <json|->]
@@ -228,7 +228,7 @@ if (command === 'dev' && subject === 'patch' && ['plan', 'status'].includes(argv
 }
 if (command === 'dev' && subject === 'sync') {
   const decision = await externalDevelopmentDecision(take('--decision'));
-  const result = await syncDevelopmentSource(take('--manifest'), { decision, commandId: take('--command-id') ?? newId('dev-sync') });
+  const result = await syncDevelopmentSource(take('--manifest'), { decision, commandId: take('--command-id') ?? newId('dev-sync'), forceRebind: has('--force-rebind') });
   console.log(JSON.stringify({ ok: true, ...result }, null, 2));
   process.exit(0);
 }
@@ -364,7 +364,8 @@ if (command === 'dev' && ['attach', 'rebind', 'execute'].includes(subject)) {
   const plan = await createProjectInitializationPlan(configPath, { projectRoot: loaded.projectRoot, controlRoot, dataRoot: devDataRoot, releaseIdentity, mode: 'source-link' });
   if (subject === 'execute') {
     const output = await applyProjectInitializationPlan(plan, { controlRoot, dataRoot: devDataRoot, releaseIdentity, commandId: take('--command-id') ?? newId('dev-init'), authorityDecision: decision, developmentInvocation });
-    console.log(JSON.stringify({ ok: true, mode: 'source-link', manifestFile: development.file, manifest: development.manifest, plan, ...output }, null, 2));
+    const bindingFile = await refreshLocalChannelBindings(development.file, development.manifest, output);
+    console.log(JSON.stringify({ ok: true, mode: 'source-link', manifestFile: development.file, manifest: development.manifest, plan, ...output, ...(bindingFile ? { bindingFile } : {}) }, null, 2));
     process.exit(0);
   }
   console.log(JSON.stringify({ ok: true, mode: 'source-link', manifestFile: development.file, manifest: development.manifest, plan, next: 'agent-harness dev apply --manifest <manifestFile> --plan <planFile> [--command-id <id>] [--decision <decision.json>]' }, null, 2));
@@ -382,7 +383,8 @@ if (command === 'dev' && subject === 'apply') {
   const decision = await externalDevelopmentDecision(take('--decision'));
   const developmentInvocation = decision ? null : await createLocalDevelopmentInvocation({ projectRoot: verified.manifest.projectRoot, configPath: verified.manifest.configPath, controlRoot: verified.manifest.controlRoot, dataRoot: verified.manifest.dataRoot });
   const output = await applyProjectInitializationPlan(plan, { controlRoot: verified.manifest.controlRoot, dataRoot: verified.manifest.dataRoot, releaseIdentity: verified.releaseIdentity, commandId: take('--command-id') ?? newId('dev-apply'), authorityDecision: decision, developmentInvocation });
-  console.log(JSON.stringify({ ok: true, ...output, developmentManifest: take('--manifest') }, null, 2));
+  const bindingFile = await refreshLocalChannelBindings(take('--manifest'), verified.manifest, output);
+  console.log(JSON.stringify({ ok: true, ...output, ...(bindingFile ? { bindingFile } : {}), developmentManifest: take('--manifest') }, null, 2));
   process.exit(0);
 }
 if (command === 'dev' && subject === 'doctor') {

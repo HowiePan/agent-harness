@@ -209,7 +209,10 @@ export const parseAntigravityToolOutput = (toolName, args, rawContent) => {
 export const parseAntigravitySystemMessage = content => {
   const text = String(content ?? '');
   const innerMatch = text.match(/<SYSTEM_MESSAGE>\s*(\[Message\][\s\S]*)\s*<\/SYSTEM_MESSAGE>/);
-  const inner = (innerMatch ? innerMatch[1] : text).trim();
+  const openTruncatedMatch = !innerMatch && /<truncated \d+ bytes>/.test(text)
+    ? text.match(/<SYSTEM_MESSAGE>\s*(\[Message\][\s\S]*)$/)
+    : null;
+  const inner = (innerMatch ? innerMatch[1] : (openTruncatedMatch ? openTruncatedMatch[1] : text)).trim();
   const match = inner.match(/^\[Message\]\s+timestamp=([^\s]+)\s+sender=([^\s]+)\s+priority=([^\s]+)\s+content=([\s\S]*)$/);
   if (!match) return null;
   let sender = match[2];
@@ -221,11 +224,15 @@ export const parseAntigravitySystemMessage = content => {
       messageContent = idleMatch[2];
     }
   }
+  const truncMarker = messageContent.match(/\r?\n<truncated \d+ bytes>[\s\S]*$/);
+  const truncated = Boolean(openTruncatedMatch || truncMarker);
+  const truncatedPrefix = truncMarker ? messageContent.slice(0, truncMarker.index) : messageContent;
   return {
     timestamp: match[1],
     sender,
     priority: match[3],
     content: messageContent,
+    ...(truncated ? { truncated: true, truncatedPrefix } : {}),
   };
 };
 
@@ -296,6 +303,7 @@ export const extractTranscriptTimeline = records => {
         callKey: `${record.step_index}:${k}`,
         name: call?.name ?? null,
         args: decodeAntigravityToolArgs(call?.args),
+        rawArgs: call?.args && typeof call.args === 'object' && !Array.isArray(call.args) ? call.args : {},
         outputStepIndex: outputStep?.step_index ?? null,
         outputStatus: outputStep?.status ?? null,
         outputContent: outputStep?.content ?? null,
@@ -360,7 +368,43 @@ export const resolveAntigravitySession = async ({ controlRoot, dataRoot, convers
   return { ...session, transcriptPath: canonical };
 };
 
-const writeAntigravityReceipt = async ({ controlRoot, dataRoot, request, callEvent = null, systemMessage = null, result, transcriptPath }) => {
+const recoverTruncatedSubagentSendMessage = async ({
+  systemMessage,
+  subagentId,
+  parentConversationId,
+  parentTranscriptPath,
+  subagentTranscriptUri = null,
+  expectedCallKey = null,
+  consumedSubagentCalls = null,
+}) => {
+  if (!safeId(subagentId) || !safeId(parentConversationId) || !parentTranscriptPath) return null;
+  const fallbackCandidate = resolve(dirname(parentTranscriptPath), '..', '..', '..', subagentId, '.system_generated', 'logs', 'transcript.jsonl');
+  const safeSubagentPath = await resolveSafeSubagentTranscriptPath(subagentTranscriptUri ?? fallbackCandidate, parentTranscriptPath);
+  if (!safeSubagentPath) return null;
+  const { records, transcriptPath: resolvedSubagentPath } = await loadAntigravityTranscriptRecords(safeSubagentPath);
+  const { toolEvents } = extractTranscriptTimeline(records);
+  const prefix = String(systemMessage?.truncatedPrefix ?? '');
+  const extractMessageText = item => (typeof item.args?.Message === 'string'
+    ? item.args.Message
+    : (typeof item.rawArgs?.Message === 'string' ? item.rawArgs.Message : null));
+  const candidates = toolEvents.filter(item => {
+    const messageText = extractMessageText(item);
+    return item.name === 'send_message'
+      && item.outputStatus === 'DONE'
+      && item.args?.Recipient === parentConversationId
+      && typeof messageText === 'string'
+      && (!prefix.length || messageText.startsWith(prefix))
+      && (expectedCallKey ? item.callKey === expectedCallKey : !consumedSubagentCalls?.has(`${subagentId}:${item.callKey}`));
+  });
+  if (candidates.length !== 1) return null;
+  return {
+    content: extractMessageText(candidates[0]),
+    subagentCallKey: candidates[0].callKey,
+    subagentTranscriptPath: resolvedSubagentPath,
+  };
+};
+
+const writeAntigravityReceipt = async ({ controlRoot, dataRoot, request, callEvent = null, systemMessage = null, subagentRecovery = null, result, transcriptPath }) => {
   const receiptRoot = assertHarnessWritePath(resolve(dataRoot, 'host-bridge', 'antigravity-receipts'), 'Antigravity transcript Host receipts', controlRoot);
   await mkdir(receiptRoot, { recursive: true });
   const receiptFile = assertHarnessWritePath(resolve(receiptRoot, `${request.requestId}-${request.requestDigest.slice(0, 16)}.json`), 'Antigravity transcript Host receipt', controlRoot);
@@ -383,6 +427,10 @@ const writeAntigravityReceipt = async ({ controlRoot, dataRoot, request, callEve
       systemMessageStepIndex: systemMessage.stepIndex,
       systemMessageTimestamp: systemMessage.timestamp,
       sender: systemMessage.sender,
+    } : {}),
+    ...(subagentRecovery ? {
+      subagentCallKey: subagentRecovery.subagentCallKey,
+      subagentTranscriptPathDigest: sha256(subagentRecovery.subagentTranscriptPath),
     } : {}),
     resultDigest: digestJson(result),
     createdAt: new Date().toISOString(),
@@ -428,10 +476,24 @@ export const readAntigravityTranscriptObservation = async ({
   const { systemMessages } = extractTranscriptTimeline(records);
   const msg = systemMessages.find(item => item.sender === agentId && (receipt.systemMessageStepIndex === undefined || item.stepIndex === receipt.systemMessageStepIndex));
   if (!msg) fail('ANTIGRAVITY_HISTORICAL_TERMINAL_REQUIRED', 'The bound Antigravity subagent has no unique completed native message.');
+  let rawContent = msg.content;
+  if (msg.truncated || receipt.subagentCallKey) {
+    const recovered = await recoverTruncatedSubagentSendMessage({
+      systemMessage: msg,
+      subagentId: agentId,
+      parentConversationId: sessionId,
+      parentTranscriptPath: session.transcriptPath,
+      expectedCallKey: receipt.subagentCallKey ?? null,
+    });
+    if (!recovered || (receipt.subagentTranscriptPathDigest && sha256(recovered.subagentTranscriptPath) !== receipt.subagentTranscriptPathDigest)) {
+      fail('ANTIGRAVITY_HISTORICAL_TERMINAL_REQUIRED', 'Unable to verify original untruncated subagent send_message transcript.');
+    }
+    rawContent = recovered.content;
+  }
   let result;
-  try { result = JSON.parse(msg.content.trim()); }
+  try { result = JSON.parse(rawContent.trim()); }
   catch { fail('ANTIGRAVITY_HISTORICAL_RESULT_INVALID', 'The original completed Antigravity subagent result is not structured JSON.'); }
-  return { receipt, result, task: { conversationId: agentId, state: 'completed', content: msg.content } };
+  return { receipt, result, task: { conversationId: agentId, state: 'completed', content: rawContent } };
 };
 
 export const createAntigravityTranscriptHostExchange = ({
@@ -455,6 +517,7 @@ export const createAntigravityTranscriptHostExchange = ({
   const pendingRoot = assertHarnessWritePath(resolve(dataRoot, 'host-bridge', 'antigravity-pending'), 'Antigravity pending requests', controlRoot);
   const consumedCalls = new Set();
   const consumedMessages = new Set();
+  const consumedSubagentCalls = new Set();
   const activePendingFiles = new Set();
   let watermarkStep = minStepIndex;
   let closed = false;
@@ -508,11 +571,26 @@ export const createAntigravityTranscriptHostExchange = ({
         while (Date.now() < deadline) {
           const { records, transcriptPath: resolvedPath } = await loadAntigravityTranscriptRecords(session.transcriptPath);
           const { systemMessages } = extractTranscriptTimeline(records);
-          const matched = systemMessages.find(msg => msg.sender === targetAgentId && !consumedMessages.has(`${msg.stepIndex}:${msg.sender}`));
-          if (matched) {
+          const pendingMsgs = systemMessages.filter(msg => msg.sender === targetAgentId && !consumedMessages.has(`${msg.stepIndex}:${msg.sender}`));
+          for (const matched of pendingMsgs) {
+            let messageText = matched.content;
+            let subagentRecovery = null;
+            if (matched.truncated) {
+              subagentRecovery = await recoverTruncatedSubagentSendMessage({
+                systemMessage: matched,
+                subagentId: targetAgentId,
+                parentConversationId: conversationId,
+                parentTranscriptPath: resolvedPath,
+                subagentTranscriptUri: request.arguments?.transcriptUri ?? null,
+                consumedSubagentCalls,
+              });
+              if (!subagentRecovery) continue;
+              consumedSubagentCalls.add(`${targetAgentId}:${subagentRecovery.subagentCallKey}`);
+              messageText = subagentRecovery.content;
+            }
             consumedMessages.add(`${matched.stepIndex}:${matched.sender}`);
-            const result = { message: matched.content, timed_out: false, timestamp: matched.timestamp, stepIndex: matched.stepIndex };
-            await writeAntigravityReceipt({ controlRoot, dataRoot, request, systemMessage: matched, result, transcriptPath: resolvedPath });
+            const result = { message: messageText, timed_out: false, timestamp: matched.timestamp, stepIndex: matched.stepIndex };
+            await writeAntigravityReceipt({ controlRoot, dataRoot, request, systemMessage: matched, subagentRecovery, result, transcriptPath: resolvedPath });
             return result;
           }
           await delay(pollMs);

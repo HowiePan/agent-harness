@@ -16,7 +16,7 @@ import { assertVisibleHostReceiptOwner } from '../src/platform/plugins/runtime/v
 import { writeDevelopmentSourceManifest } from '../src/application/development-source.mjs';
 import { VisibleHostEffectJournal, listAllVisibleHostEffects } from '../src/application/visible-host-effect-journal.mjs';
 import { CodexHostEffectJournal } from '../src/application/codex-host-effect-journal.mjs';
-import { createAntigravityTranscriptHostExchange, extractTranscriptTimeline, parseAntigravitySystemMessage, recordAntigravitySession, resolveAntigravityToolOutput } from '../integrations/antigravity/lib/antigravity-transcript-host-exchange.mjs';
+import { createAntigravityTranscriptHostExchange, extractTranscriptTimeline, parseAntigravitySystemMessage, readAntigravityTranscriptObservation, recordAntigravitySession, resolveAntigravityToolOutput } from '../integrations/antigravity/lib/antigravity-transcript-host-exchange.mjs';
 import { createAntigravityUserCommandHost } from '../integrations/antigravity/lib/antigravity-user-command.mjs';
 import { createAntigravitySubagentHostAdapter } from '../integrations/antigravity/lib/antigravity-subagent-host-adapter.mjs';
 import { handleAntigravityLocalSourceHook } from '../integrations/antigravity/hooks/local-source-hook.mjs';
@@ -1471,6 +1471,22 @@ test('pre-request duplicate list calls are ignored and wait_subagent tracks task
     const waitRes = await waitPromise;
     assert.equal(waitRes.timed_out, true);
     assert.equal(waitRes.subagentActive, true);
+
+    // Oversized >48KB send_message truncated in parent <SYSTEM_MESSAGE> recovers full payload from child transcript_full.jsonl (real single-encoded raw JSON string in args.Message).
+    const bigJson = JSON.stringify({ status: 'completed', summary: 'S'.repeat(50000), changedFiles: [] });
+    await writeFile(resolve(childBrain, 'logs', 'transcript_full.jsonl'), [
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'send_message', args: { Recipient: JSON.stringify(parentId), Message: bigJson } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Message sent to "${parentId}".` },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    await writeFile(childTranscript, JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', truncated_fields: ['tool_calls'] }) + '\n' + JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'sent' }) + '\n', 'utf8');
+    const truncatedSys = `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T13:19:55Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=${bigJson.slice(0, 48000)}\n<truncated 2055 bytes>\n\nNOTE: The output was truncated because it was too long.`;
+    await writeFile(parentTranscript, JSON.stringify({ step_index: 7, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: truncatedSys }) + '\n', { flag: 'a', encoding: 'utf8' });
+    const bigReq = makeReq('host_request_wait_big', 'wait_subagent', { conversationId: childId, timeoutMs: 200, transcriptUri: childUri }, 'wait');
+    const bigRes = await exchange.exchange(bigReq);
+    assert.equal(bigRes.timed_out, false);
+    assert.equal(bigRes.message, bigJson);
+    const hist = await readAntigravityTranscriptObservation({ controlRoot: repoRoot, dataRoot: harnessDataRoot, sessionId: parentId, expectedCwd: workRoot, observationRequestDigest: bigReq.requestDigest, agentId: childId, transcriptPath: parentTranscript });
+    assert.equal(hist.result.summary.length, 50000);
   } finally {
     await rm(workRoot, { recursive: true, force: true });
     await rm(harnessDataRoot, { recursive: true, force: true });

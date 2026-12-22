@@ -422,11 +422,19 @@ export const createAntigravitySubagentHostAdapter = ({
       let message = cached?.message ?? null;
       let observationRequestDigest = cached?.observationRequestDigest ?? null;
       if (message === null) {
+        const effectIdForWait = runtimeReceipt?.hostSpawnReceipt?.effectId ?? receipts.get(agentId)?.effectId ?? null;
+        let transcriptUri = receipts.get(agentId)?.transcriptUri ?? null;
+        if (!transcriptUri && effectIdForWait) {
+          const waitEffect = await journal.read(effectIdForWait, { required: false });
+          if (typeof waitEffect?.nativeResult?.logAbsoluteUri === 'string' && waitEffect.nativeResult.logAbsoluteUri.length) {
+            transcriptUri = waitEffect.nativeResult.logAbsoluteUri;
+          }
+        }
         const waited = await hostRequest({
           operation: 'wait',
           tool: 'wait_subagent',
-          arguments: { conversationId: agentId, timeoutMs: waitTimeoutMs },
-          binding: { effectId: runtimeReceipt?.hostSpawnReceipt?.effectId ?? null, dispatchId: expected.dispatchId },
+          arguments: { conversationId: agentId, timeoutMs: waitTimeoutMs, ...(transcriptUri ? { transcriptUri } : {}) },
+          binding: { effectId: effectIdForWait, dispatchId: expected.dispatchId },
         });
         observationRequestDigest = waited.request.requestDigest;
         if (waited.result?.timed_out === false && typeof waited.result?.message === 'string') {
