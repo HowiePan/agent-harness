@@ -37,6 +37,10 @@ test('cohort attribution preserves each writer and rejects missing, overlapping 
   const a = row('a'), b = row('b'), state = { dispatches: [a, b] };
   assert.deepEqual(attributeExecutionChanges({ state, dispatch: a, changedPaths: ['src/a/file', 'src/b/file'] }), ['src/a/file']);
   assert.throws(() => attributeExecutionChanges({ state, dispatch: a, changedPaths: ['unknown'] }), { code: 'EXECUTION_ACCESS_UNOWNED_CHANGE' });
+  const sole = row('a');
+  sole.status = 'assigned';
+  const committedPrior = { ...row('prior'), status: 'committed', execution: { accessGroup: 'b'.repeat(64) } };
+  assert.equal(attributeExecutionChanges({ state: { dispatches: [committedPrior, sole] }, dispatch: sole, changedPaths: ['src/a/file', 'unknown'] }), null);
   b.featureSnapshot.metadata.deliveryBatch.executionAccess.writePaths = ['src/a'];
   assert.throws(() => attributeExecutionChanges({ state, dispatch: a, changedPaths: [] }), { code: 'EXECUTION_ACCESS_CONFLICT' });
 });

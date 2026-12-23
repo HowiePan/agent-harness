@@ -706,9 +706,11 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
           reason: 'Verified original native interruption and unchanged source; continue the same task within its existing allowance.' },
         { expectedRevision: state.revision, commandId: `${commandId}.native-interruption.${dispatch.dispatchId}` })).state;
       } else if (selected === 'result-correction') {
+        const prefix = executionAccessOf(feature) && rejected.rejection?.code === 'RESULT_CHANGED_FILES_MISMATCH'
+          ? `${SERIAL_ACCESS_FALLBACK} ` : '';
         const reopened = await api.kernel.reopenFeature(plan.project.id, activeRunId, {
           featureId: feature.id,
-          reason: `${rejected.result.summary}. Reinspect the current source and correct the rejected result before reporting completion.`,
+          reason: `${prefix}${rejected.result.summary}. Reinspect the current source and correct the rejected result before reporting completion.`,
         }, { expectedRevision: state.revision, commandId: `${commandId}.reopen.${dispatch.dispatchId}` });
         state = reopened.state;
       } else if (selected === 'delivery-owner-repair') {

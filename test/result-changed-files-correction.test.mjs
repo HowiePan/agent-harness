@@ -12,7 +12,7 @@ import { proposal, completion } from './delivery-batch-support.mjs';
 import { digestJson } from '../src/common/canonical.mjs';
 import { validateContinuousExecution } from '../src/common/continuous-execution.mjs';
 
-for (const mode of ['changed-files-mismatch', 'acceptance-incomplete']) {
+for (const mode of ['changed-files-mismatch', 'execution-access-sole-writer-mismatch', 'acceptance-incomplete']) {
   test(`visible lifecycle converts registration ${mode} into in-flow result-correction without crashing Coordinator`, async t => {
     const controlRoot = resolve(process.cwd());
     const root = await mkdtemp(resolve(harnessTemporaryRoot(), `result-correction-${mode}-`));
@@ -25,6 +25,15 @@ for (const mode of ['changed-files-mismatch', 'acceptance-incomplete']) {
     await writeFile(resolve(workspaceRoot, 'scripts/engine.ps1'), 'Write-Output baseline');
     await writeFile(resolve(workspaceRoot, 'verify.mjs'), "import assert from 'node:assert/strict'; import {receive} from './src/receiver.mjs'; assert.equal(receive(4),8);");
     const approvedProposal = proposal();
+    if (mode === 'execution-access-sole-writer-mismatch') {
+      approvedProposal.deliveryBatches[0].writePaths = ['src/receiver.mjs'];
+      approvedProposal.deliveryBatches[0].executionAccess = {
+        version: 'execution-access/1',
+        readPaths: ['src/receiver.mjs', 'scripts/engine.ps1'],
+        writePaths: ['src/receiver.mjs'],
+        reason: 'Sole-writer batch reservation.',
+      };
+    }
     const extension = await loadExtensionPack('./src/flows/delivery-lifecycle/index.mjs', { controlRoot });
     const runtime = await loadExtensionPack('./integrations/codex/extensions/codex-runtime.mjs', { controlRoot });
     const packets = new Map();
@@ -61,7 +70,7 @@ for (const mode of ['changed-files-mismatch', 'acceptance-incomplete']) {
           const attempt = receiverPackets.length;
           if (attempt === 1) {
             await writeFile(resolve(workspaceRoot, 'src/receiver.mjs'), 'export const receive = x => x * 2;');
-            if (mode === 'changed-files-mismatch') {
+            if (mode === 'changed-files-mismatch' || mode === 'execution-access-sole-writer-mismatch') {
               await writeFile(resolve(workspaceRoot, 'scripts/engine.ps1'), 'Write-Output updated');
               // Deliberately omit scripts/engine.ps1 from changedFiles to trigger RESULT_CHANGED_FILES_MISMATCH
               return completion(feature, ['src/receiver.mjs']);
@@ -175,9 +184,12 @@ for (const mode of ['changed-files-mismatch', 'acceptance-incomplete']) {
     assert.equal(convergenceFeature.state, 'completed');
     const rejectedSubmission = implemented.state.submissions.find(s => s.featureId === receiverFeature.id && s.result.failureClass === 'runtime-contract');
     assert.ok(rejectedSubmission, 'expected a runtime-contract rejection submission');
-    if (mode === 'changed-files-mismatch') {
+    if (mode === 'changed-files-mismatch' || mode === 'execution-access-sole-writer-mismatch') {
       assert.equal(rejectedSubmission.result.blocker.code, 'RESULT_CHANGED_FILES_MISMATCH');
       assert.deepEqual(rejectedSubmission.changedFiles, ['scripts/engine.ps1', 'src/receiver.mjs']);
+      if (mode === 'execution-access-sole-writer-mismatch') {
+        assert.match(receiverFeature.reopenReason ?? '', /^execution-access-serial-fallback:/);
+      }
     } else {
       assert.equal(rejectedSubmission.result.blocker.code, 'DELIVERY_BATCH_ACCEPTANCE_INCOMPLETE');
     }

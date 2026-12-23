@@ -47,6 +47,10 @@ export function attributeExecutionChanges({ state, dispatch, changedPaths }) {
   assert(claims.every(item => item.access), 'EXECUTION_ACCESS_UNBOUND', 'Concurrent writers need packet-bound reservations.');
   for (let i = 0; i < claims.length; i++) for (let j = i + 1; j < claims.length; j++)
     assert(!executionAccessConflict(claims[i].access, claims[j].access), 'EXECUTION_ACCESS_CONFLICT', 'Concurrent packet reservations conflict.');
+  const otherConcurrent = state.dispatches.some(row => row.dispatchId !== dispatch.dispatchId
+    && row.epoch === dispatch.epoch && row.generation === dispatch.generation && row.sourceDigest === dispatch.sourceDigest
+    && row.status !== 'committed' && row.status !== 'superseded');
+  if (cohort.length === 1 && !otherConcurrent) return null;
   const own = [];
   for (const path of changedPaths) {
     const owners = claims.filter(item => item.access.writePaths.some(root => accessPathContains(root, path)));
