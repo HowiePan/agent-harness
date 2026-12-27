@@ -28,3 +28,25 @@ test('planning fails closed on missing lineage, incomplete release, or local-onl
     error => error.code === 'PLANNING_PREDECESSOR_NOT_RELEASED');
   assert.equal(await verifyPlanningPredecessor({ project, intent: intent('implement'), readVersionRelease }), null);
 });
+
+test('planning automatically infers the latest Git-published predecessor when omitted from versionPredecessors', async () => {
+  const releases = new Map([
+    ['V3.9.0', { state: { status: 'released', publication: { ref: 'harness/engine/V3.9.0' } }, formalReleaseStatus: 'git-published' }],
+    ['V3.9.2', { state: { status: 'released', publication: { ref: 'harness/engine/V3.9.2' } }, formalReleaseStatus: 'git-published' }],
+    ['V3.9.3', { state: { status: 'prereleased' }, formalReleaseStatus: 'not-approved' }],
+  ]);
+  const verified = await verifyPlanningPredecessor({
+    project: { id: 'engine', policy: { versionPredecessors: { 'V3.9.0': 'V3.8.5' } } },
+    intent: { action: 'plan', target: 'V3.9.3' },
+    readVersionRelease: async (_id, target) => releases.get(target),
+    listVersionReleases: async () => ['V3.9.0', 'V3.9.2', 'V3.9.3'],
+  });
+  assert.equal(verified.predecessor, 'V3.9.2');
+
+  await assert.rejects(verifyPlanningPredecessor({
+    project: { id: 'engine', policy: { versionPredecessors: {} } },
+    intent: { action: 'plan', target: 'V3.9.4' },
+    readVersionRelease: async () => ({ state: { status: 'prereleased' }, formalReleaseStatus: 'not-approved' }),
+    listVersionReleases: async () => ['V3.9.3'],
+  }), error => error.code === 'PLANNING_PREDECESSOR_NOT_RELEASED');
+});

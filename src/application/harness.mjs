@@ -53,7 +53,7 @@ import { createExecutionReadinessReport as buildExecutionReadinessReport } from 
 import { executeHeadlessLifecyclePlan, executeVisibleLifecyclePlan as runVisibleLifecyclePlan } from './lifecycle-execution-service.mjs';
 import { loadReleaseIdentity } from './release-identity.mjs';
 import { preparePrereleaseIntent, readReleaseForKind, promoteReleaseForKind } from './release-variant.mjs';
-import { publishVersionRelease, readPortableVersionRelease } from './version-prerelease.mjs';
+import { listVersionReleaseTargets, publishVersionRelease, readPortableVersionRelease } from './version-prerelease.mjs';
 import { verifyPlanningPredecessor } from './version-predecessor-gate.mjs';
 import { assessPlanArchiveSourceCompatibility, ensureProjectPlanArchive } from './plan-archive.mjs';
 import { reconcilePlanReviewFindings } from './plan-review-reconciliation.mjs';
@@ -637,7 +637,12 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       assert(required, 'PROJECT_EXTENSION_NOT_BOUND', `Project ${project.id} does not bind Extension ${extension.id}.`);
       assert(required.version === extension.version && required.digest === extension.digest, 'PROJECT_EXTENSION_IDENTITY_MISMATCH', `Project ${project.id} does not bind the active Extension ${extension.id}.`);
       if (strictProjectIdentity) assert(project.harness?.version === currentReleaseIdentity.version && project.harness?.artifactDigest === currentReleaseIdentity.artifactDigest, 'PROJECT_HARNESS_IDENTITY_MISMATCH', `Project ${project.id} does not bind the active Harness release.`);
-      await verifyPlanningPredecessor({ project, intent, readVersionRelease: (projectId, target) => api.readVersionRelease(projectId, target) });
+      await verifyPlanningPredecessor({
+        project,
+        intent,
+        readVersionRelease: (projectId, target) => api.readVersionRelease(projectId, target),
+        listVersionReleases: (projectId) => listVersionReleaseTargets({ dataRoot: authorityStore.root, projectId, workspaceRoot: workspace.root }),
+      });
       const snapshot = await captureWorkspace(workspace.root, { excluded: project.workspace.excluded ?? [] });
       if (intent.action === 'implement' && !workflowInput) {
         const states = await readImplementationPlanningHistory(authorityStore, project.id, intent);

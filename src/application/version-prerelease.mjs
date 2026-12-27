@@ -7,7 +7,7 @@ import { captureWorkspace, diffWorkspaceSnapshots } from '../common/workspace-sn
 import { currentFeatureSubmission } from '../common/feature-submission.mjs';
 import { loadReleaseDocumentationScope } from './release-documentation-scope.mjs';
 import { freezeReleaseCandidate, promoteReleaseCandidate, readReleaseCandidate, recordReleasePublication } from '../platform/release/candidate-store.mjs';
-import { publishGitVersionRelease, verifyGitVersionRelease } from '../platform/release/git-version-record.mjs';
+import { listGitVersionReleaseTargets, publishGitVersionRelease, verifyGitVersionRelease } from '../platform/release/git-version-record.mjs';
 import { inventoryReleaseArtifacts, safeReleaseRelativePath } from '../platform/release/artifacts.mjs';
 
 const digestPattern = /^[a-f0-9]{64}$/;
@@ -111,6 +111,21 @@ export const ensurePreReleaseCandidate = async ({ dataRoot, project, state, work
 };
 
 export const readVersionRelease = async ({ dataRoot, projectId, target }) => readReleaseCandidate({ dataRoot, namespace: 'version-releases', projectId, target });
+
+/** List known version-release targets for a project from local store and Git release tags. */
+export const listVersionReleaseTargets = async ({ dataRoot, projectId, workspaceRoot }) => {
+  const targets = new Set();
+  try {
+    const entries = await readdir(resolve(dataRoot, 'version-releases', safeSegment(projectId)), { withFileTypes: true });
+    for (const entry of entries) if (entry.isDirectory()) targets.add(entry.name);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  if (workspaceRoot) {
+    for (const target of await listGitVersionReleaseTargets({ workspaceRoot, projectId })) targets.add(target);
+  }
+  return [...targets];
+};
 
 /** On a new machine, reconstruct released status only from a verified remote Git tag. */
 export const readPortableVersionRelease = async ({ dataRoot, project, target, workspaceRoot }) => {

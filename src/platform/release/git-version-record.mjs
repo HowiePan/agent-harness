@@ -75,6 +75,18 @@ const validateRecord = ({ record, commit, projectId, target }) => {
   'RELEASE_GIT_RECORD_INVALID', 'Release candidate or formal approval is invalid.');
 };
 
+/** List local Git version-release tag targets for a project (gracefully empty outside Git repos). */
+export const listGitVersionReleaseTargets = async ({ workspaceRoot, projectId }) => {
+  const prefix = `refs/tags/harness/${safeSegment(projectId)}/`;
+  try {
+    const { stdout } = await runFile('git', ['-C', workspaceRoot, 'for-each-ref', '--format=%(refname:strip=4)', prefix],
+      { encoding: 'utf8', windowsHide: true });
+    return stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+};
+
 /** Verify an immutable Git attestation against its remote tag and committed package bytes. */
 export const verifyGitVersionRelease = async ({ workspaceRoot, projectId, target, remote = 'origin' }) => {
   const ref = releaseRef(projectId, target);
