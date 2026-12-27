@@ -183,3 +183,25 @@ test('prerelease candidate accepts mapped packageVersions when facade semver dif
   assert.equal(frozen.state.status, 'prereleased');
   assert.equal(frozen.candidate.artifactRoot, '.cardworld-local/engine-wasm-release');
 });
+
+test('candidate accepts documentation updates made in an earlier failed submission of release-docs', async t => {
+  const { workspaceRoot, dataRoot, project } = await setup(t);
+  const docs = await loadReleaseDocumentationScope({ workspaceRoot, configPath: project.policy.release.documentationScopePath, excluded: project.workspace.excluded });
+  const snapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded });
+  const audit = { auditedFiles: docs.files.map(file => file.path), updatedFiles: ['README.md'], resolved: ['finalized release status'], unresolved: [] };
+  const state = {
+    status: 'closed', runId: 'prerelease-retry', sourceDigest: snapshot.digest,
+    metadata: { projectDescriptorDigest: project.descriptorDigest, commandIntent: { action: 'prerelease', target: 'V3.8.4', releaseDocumentation: docs,
+      developmentClearance: { status: 'development-complete', receiptDigest: digestJson({ status: 'development-complete' }) } } },
+    profile: { config: { requiredFinalGates: ['package'] } },
+    features: [{ id: 'release-docs/V3.8.4', submissionId: 'docs-retry-ok', metadata: { stage: 'release-documentation' } }],
+    submissions: [
+      { submissionId: 'docs-failed-json', featureId: 'release-docs/V3.8.4', result: { status: 'failed', changedFiles: ['README.md'] } },
+      { submissionId: 'docs-retry-ok', featureId: 'release-docs/V3.8.4', result: { status: 'completed', changedFiles: [], outputs: { 'release-docs': { value: audit } } } },
+    ],
+    gates: [{ id: 'package', scope: 'final', status: 'passed', forcedFresh: true, sourceDigest: snapshot.digest, evidenceRefs: ['gate-evidence'] }],
+    receipts: [{ kind: 'run-closure', digest: 'd'.repeat(64) }],
+  };
+  const frozen = await ensurePreReleaseCandidate({ dataRoot, project, state, workspaceRoot });
+  assert.equal(frozen.state.status, 'prereleased');
+});

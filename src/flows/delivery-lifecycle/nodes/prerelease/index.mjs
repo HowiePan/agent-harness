@@ -16,11 +16,28 @@ export const releasePrepareNode = deliveryNode('release-prepare', 'release-prepa
 
 export const releaseDocsNode = deliveryNode('release-docs', 'release-docs', 'release-documentation', ['release-prepare'], {
   task: deliveryTask({
-    role: { id: 'release-documentation-auditor', description: 'Audits the entire project-declared release documentation corpus and repairs proven drift.' },
-    objective: 'Make all configured current and historical documentation consistent with verified implementation and authoritative evidence before candidate freeze.',
-    instructions: ['Use the project-owned pinned documentation scope, not an inferred list.', 'Inspect every declared main file and every existing file under declared directories, including older version history.', 'Compare behavior, public API, examples, version claims, links, and earlier omissions with current source and immutable evidence.', 'Correct supported omissions and contradictions; preserve historical receipts and identify any issue that cannot be verified.', 'Return every audited file, every updated file, resolved issues, and unresolved issues.'],
-    steps: [{ id: 'inventory', instruction: 'Enumerate the complete configured document corpus.' }, { id: 'audit', instruction: 'Cross-check current and historical claims against source and evidence.' }, { id: 'repair', instruction: 'Update all supported gaps inside the declared scope.' }, { id: 'report', instruction: 'Report exact coverage and unresolved issues.' }],
-    acceptance: ['Every configured document has an audit disposition.', 'Known historical and current discrepancies are corrected with evidence.', 'Unresolved contradictions block candidate creation.'],
+    role: { id: 'release-documentation-auditor', description: 'Audits the entire project-declared release documentation corpus and finalizes release status before candidate freeze.' },
+    objective: 'Finalize all configured current and historical documentation—including transitioning the target release and any prior released versions to formal released status—so the frozen prerelease snapshot is ready for promotion without further file edits.',
+    instructions: [
+      'Use the project-owned pinned documentation scope, not an inferred list.',
+      'Inspect every declared main file and every existing file under declared directories, including older version history.',
+      'Because release/publish promotes the frozen prerelease snapshot without modifying workspace files, update the target version (and any prior already-released version still marked in-certification, pending-release, or unreleased) to formal released status across all configured docs (root guides, changelog, version index, version doc, project plan, and requirements index).',
+      'Compare behavior, public API, examples, version claims, links, and earlier omissions with current source and immutable evidence.',
+      'Correct supported omissions and contradictions; preserve historical receipts and identify any issue that cannot be verified.',
+      'Return every audited file, every updated file, resolved issues, and unresolved issues.',
+    ],
+    steps: [
+      { id: 'inventory', instruction: 'Enumerate the complete configured document corpus.' },
+      { id: 'audit', instruction: 'Cross-check release status markers, current claims, and historical claims against source and evidence.' },
+      { id: 'repair', instruction: 'Finalize target/prior release status markers and update all supported gaps inside the declared scope before candidate freeze.' },
+      { id: 'report', instruction: 'Report exact coverage and unresolved issues.' },
+    ],
+    acceptance: [
+      'Every configured document has an audit disposition.',
+      'Target version and any prior released versions are marked as formally released across all configured docs before candidate freeze (no stale in-certification/pending-release status remains).',
+      'Known historical and current discrepancies are corrected with evidence.',
+      'Unresolved contradictions block candidate creation.',
+    ],
     inputs: [{ id: 'documentation-scope', source: 'intent', path: 'releaseDocumentation', required: true, description: 'Project-owned expanded documentation scope and digest.' }],
   }),
 });
