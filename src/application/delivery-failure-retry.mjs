@@ -139,4 +139,4 @@ export const headroomRetryReason = review =>
   `The approved check ${review.checkId} can now be admitted under the bound host memory policy. Rerun the original check. Failure evidence: ${review.evidenceRef}`;
 
 export const deliveryOwnerRetryReason = review =>
-  `${deliveryOwnerRetryPrefix(review)} Stay in the original owner's scope and remaining attempt budget. Failure evidence: ${review.evidenceRef}. Retain the approved checks and rerun them on current source.`;
+  `${deliveryOwnerRetryPrefix(review)} Stay in the original owner's scope and remaining attempt budget. Failure evidence: ${review.evidenceRef}. Inspect the full failure stdout/stderr, audit all related code, test cases, capability/schema bindings and context budgets in one comprehensive pass (do not fix only the first error line), and run the declared check locally via run-bounded-script.mjs (resourceClass "test" or "build", copying policyBinding verbatim from packet.scriptPolicyBinding) until it passes before submitting. Retain the approved checks and rerun them on current source.`;

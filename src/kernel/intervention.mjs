@@ -394,8 +394,12 @@ export const reserveIntervention = async (state, input, evidence, now, evidenceS
   assert(!correctionOf || validCorrection, 'INTERVENTION_CORRECTION_INVALID', 'Clarification requires the exact unaccepted diagnosis and verified source-bound assessment.');
   const history=problemHistory(state,source);
   assert(!continuousPolicy(state) || body.problem.problemId===executionProblemId(source),'INTERVENTION_PROBLEM_MISMATCH','Problem identity must bind the current contract.');
+  const maxCorrectionStreak = continuousPolicy(state)
+    ? continuousPolicy(state).recovery.sameStrategyFailures
+      + (assessment?.assessment?.issues?.length && assessment.assessment.issues.every(i => i.code === 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID') ? 1 : 0)
+    : 0;
   assert(body.budget.limit === interventionAllowance(source,state)
-    && (continuousPolicy(state) ? !validCorrection||correctionStreak(state,source,assessment.assessment)<continuousPolicy(state).recovery.sameStrategyFailures : history.length < interventionAllowance(source,state))
+    && (continuousPolicy(state) ? !validCorrection||correctionStreak(state,source,assessment.assessment)<maxCorrectionStreak : history.length < interventionAllowance(source,state))
     && (validCorrection || !history.some(item => item.fingerprint === body.fingerprint)),
   'INTERVENTION_LIMIT_REACHED', 'Repeated unchanged evidence or exhausted recovery allowance cannot create more diagnostics.');
   const candidate = validateWorkGraph([...state.features, input.feature]).at(-1);

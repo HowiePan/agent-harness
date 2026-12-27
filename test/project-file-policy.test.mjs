@@ -83,3 +83,21 @@ test('an actual sibling project edit is rejected before Authority can accept it'
   assert.equal(after.revision, state.revision);
   assert.equal(after.submissions.length, 0);
 });
+test('read-only quality feature can bind bounded script within project roots', async t => {
+  const { readScriptPolicyBinding } = await import('../src/application/script-policy-binding.mjs');
+  const f = await makeFixture({ policy: { projectFilePolicy: policy } }); t.after(f.cleanup);
+  const quality = { ...owner, id: 'quality/v1', allowedPaths: [], metadata: { sourcePolicy: 'read-only', qualityReview: true } };
+  await mkdir(resolve(f.workspace, 'engine'));
+  const scriptPath = resolve(f.workspace, 'engine/check.mjs');
+  await writeFile(scriptPath, 'console.log("ok");');
+  await startRun(f, { features: [quality] });
+  const { dispatch, state } = await dispatchAndBind(f, 'run');
+  const packet = buildDispatchPacket(state, dispatch, state.features[0]);
+  const resolved = await readScriptPolicyBinding({
+    cwd: f.workspace,
+    script: scriptPath,
+    policyBinding: { projectId: f.projectId, runId: 'run', dispatchId: dispatch.dispatchId, dataRoot: f.harness.authorityStore.root, packetDigest: dispatch.packetDigest }
+  }, f.harness.authorityStore.controlRoot);
+  assert.equal(resolved.binding.dispatchId, dispatch.dispatchId);
+  assert.throws(() => assertFeatureFileAccess({ feature: quality, policy, path: 'engine/check.mjs' }), { code: 'FEATURE_READ_ONLY' });
+});

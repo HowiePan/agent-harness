@@ -17,6 +17,6 @@ export const readScriptPolicyBinding = async (request,controlRoot) => {
     && !s.metadata.operatorStop?.requested && resolve(request.cwd)===resolve(s.metadata.workspace.root),
     'SCRIPT_POLICY_BINDING_INVALID','Resource policy requires the current active project Dispatch.');
   assertFeatureFileAccess({feature:f,policy:s.metadata.projectFilePolicy,path:relative(s.metadata.workspace.root,request.script).replaceAll('\\','/'),
-    workspaceRoot:s.metadata.workspace.root});
+    workspaceRoot:s.metadata.workspace.root,allowReadOnly:true});
   return {policy:s.metadata.continuousExecution,binding:{projectId:s.projectId,runId:s.runId,dispatchId:d.dispatchId,packetDigest:d.packetDigest}};
 };

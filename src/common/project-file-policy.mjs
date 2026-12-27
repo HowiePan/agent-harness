@@ -26,15 +26,15 @@ export const validateProjectFilePolicy = policy => {
   return structuredClone(policy);
 };
 
-export const assertFeatureFileAccess = ({ feature, policy, path, workspaceRoot = null }) => {
+export const assertFeatureFileAccess = ({ feature, policy, path, workspaceRoot = null, allowReadOnly = false }) => {
   assert(safeProjectFile(path), 'FEATURE_FILE_PATH_INVALID', `Unsafe project-relative file: ${path}`);
   if (policy) {
-    assert(!readOnlyFeature(feature), 'FEATURE_READ_ONLY', `Feature ${feature.id} is read-only.`);
+    if (!allowReadOnly) assert(!readOnlyFeature(feature), 'FEATURE_READ_ONLY', `Feature ${feature.id} is read-only.`);
     validateProjectFilePolicy(policy);
     assert(policy.roots.some(root => within(root, path)), 'PROJECT_FILE_OUTSIDE_BOUNDARY', `File is outside this project's owned roots: ${path}`);
     assert(!['.git', '.agent-harness-data', ...policy.protectedPaths].some(root => within(root, path)),
       'PROJECT_FILE_PROTECTED', `File is protected: ${path}`);
-    if (feature.metadata?.inheritedDependencyRepair) {
+    if (feature.metadata?.inheritedDependencyRepair && !allowReadOnly) {
       const directory = posix.dirname(path);
       const sameDirectory = directory !== '.' && feature.allowedPaths.some(reference =>
         comparable(posix.dirname(reference)) === comparable(directory));
@@ -42,8 +42,10 @@ export const assertFeatureFileAccess = ({ feature, policy, path, workspaceRoot =
         && !feature.forbiddenPaths.some(root => within(root, path)), 'FEATURE_PATH_NOT_ALLOWED',
       `Inherited owner ${feature.id} may adjust paths only within its approved scope or the same project-owned directory: ${path}`);
     }
-  } else {
+  } else if (!(allowReadOnly && readOnlyFeature(feature))) {
     assert(feature.allowedPaths.some(root => legacyWithin(root, path)), 'FEATURE_PATH_NOT_ALLOWED', `Feature ${feature.id} changed an unauthorized path: ${path}`);
+    assert(!feature.forbiddenPaths.some(root => legacyWithin(root, path)), 'FEATURE_PATH_FORBIDDEN', `Feature ${feature.id} changed a forbidden path: ${path}`);
+  } else {
     assert(!feature.forbiddenPaths.some(root => legacyWithin(root, path)), 'FEATURE_PATH_FORBIDDEN', `Feature ${feature.id} changed a forbidden path: ${path}`);
   }
   if (workspaceRoot) assertNoLinkPath(workspaceRoot, resolve(workspaceRoot, path), 'Project file change');

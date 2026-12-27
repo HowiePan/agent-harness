@@ -103,8 +103,12 @@ const settled = (state, feature) => {
   if(needsStructuredActions(state,feature)&&!assessment?.assessment.issues.some(i=>i.code==='STRUCTURED_RESOLUTION_ACTIONS_REQUIRED'))return false;
   if (!assessment || assessment.disposition === 'accepted') return false;
   if (assessment.disposition !== 'correction-required') return true;
+  const maxCorrectionStreak = continuousPolicy(state)
+    ? continuousPolicy(state).recovery.sameStrategyFailures
+      + (assessment.assessment?.issues?.length && assessment.assessment.issues.every(i => i.code === 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID') ? 1 : 0)
+    : 0;
   return (!continuousPolicy(state) && problemHistory(state,parent).length >= interventionAllowance(parent,state))
-      || (continuousPolicy(state) && correctionStreak(state,parent,assessment.assessment)>=continuousPolicy(state).recovery.sameStrategyFailures);
+      || (continuousPolicy(state) && correctionStreak(state,parent,assessment.assessment)>=maxCorrectionStreak);
 };
 export const needsStructuredActions=(state,feature)=>{
   const submission=state.submissions.find(s=>s.submissionId===feature.submissionId);
@@ -472,9 +476,13 @@ export const applyInterruptionReview = async ({ state, feature, project, kernel,
 const scheduleReviewCorrection = async ({ state, parent, original, submission, assessmentId, assessment, value, stopFeedback,
   kernel, evidenceStore, authorityStore, commandId, preview = false }) => {
   const context = interruptionContext(state, parent);
+  const maxCorrectionStreak = continuousPolicy(state)
+    ? continuousPolicy(state).recovery.sameStrategyFailures
+      + (assessment.issues?.length && assessment.issues.every(i => i.code === 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID') ? 1 : 0)
+    : 0;
   const decision = decideInterruption({ ...context, problem: { ...context.problem, correctionOf: submission.submissionId, assessmentId },
     facts: { ...context.facts, diagnosticCorrectionVerified: true,
-      correctionRepeated:Boolean(continuousPolicy(state)&&correctionStreak(state,parent,assessment)>=continuousPolicy(state).recovery.sameStrategyFailures) }, capabilities: [diagnosticCapability] });
+      correctionRepeated:Boolean(continuousPolicy(state)&&correctionStreak(state,parent,assessment)>=maxCorrectionStreak) }, capabilities: [diagnosticCapability] });
   if (decision.action !== 'diagnose') return preview ? null
     : { state, result: { correctionScheduled: false, interruption: decision } };
   const proof = await evidenceStore.put(decision, { projectId: state.projectId, runId: state.runId, featureId: parent.id,

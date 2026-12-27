@@ -267,7 +267,7 @@ export const createAntigravitySubagentHostAdapter = ({
       const taskName = `ah_${digestJson({ sessionId, ...binding }).slice(0, 20)}`;
       const deliveryNotes = [
         `Send the terminal result JSON via send_message with exact Recipient: "${sessionId}" (copy verbatim; do not alter any character).`,
-        'Validate your exact JSON payload with JSON.parse before sending so no bracket or string syntax errors occur.',
+        'Validate your exact JSON payload with JSON.parse before sending so no bracket or string syntax errors occur. Never retype multi-layer nested JSON from memory into send_message: print the exact JSON.stringify(result) string (or place top-level fields such as evidenceRefs at the end so trailing closing braces are not miscounted) and copy it verbatim without dropping trailing "}" braces.',
         'Host lease handshake note: right after spawn, the parent session services manage_subagents(Action: "list") within ~5-15s so AuthorityStore commits your active Lease. Perform read-only inspection first; if dev amendment-materialize or run-bounded-script returns PLAN_AMENDMENT_ACTIVE_DISPATCH_REQUIRED or SCRIPT_POLICY_BINDING_INVALID immediately after spawn, use schedule(DurationSeconds: 10) and retry once before treating it as blocked.',
         ...(prompt.includes('delivery-plan-v1')
           ? ['Before submitting a delivery-plan-v1 artifact via planRef, verify with a read-only check that checks[].inputs exist or have upstream producers, any executionAccess.readPaths covers its batch checks[].inputs, and all dependency edges are acyclic without convergence-to-descendant inversions.']

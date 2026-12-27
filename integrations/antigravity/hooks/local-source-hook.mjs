@@ -167,6 +167,35 @@ export const handleAntigravityLocalSourceHook = async (event, { bindingsDir } = 
   try { bindingsDir = await selectLocalSourceBindingsDir({ prompt: submitted, cwd, defaultBindingsDir }); }
   catch (error) { return blockInvocation(error?.code ?? 'LOCAL_SOURCE_ROUTE_FAILED', error.message); }
 
+  let handledUserStepIndex = null;
+  let handledUserPromptDigest = null;
+  if (event?.conversationId && event?.transcriptPath) {
+    try {
+      const { records } = await loadAntigravityTranscriptRecords(event.transcriptPath);
+      const latestUser = [...records].reverse().find(record => record?.type === 'USER_INPUT' && record?.source === 'USER_EXPLICIT');
+      if (Number.isInteger(latestUser?.step_index)) {
+        handledUserStepIndex = latestUser.step_index;
+        handledUserPromptDigest = sha256(submitted);
+        if (isAbsolute(bindingsDir ?? '')) {
+          try {
+            const declared = JSON.parse(await readFile(resolve(bindingsDir, 'bindings.json'), 'utf8'));
+            const dataRoot = declared?.harness?.dataRoot;
+            if (isAbsolute(dataRoot ?? '')) {
+              const existingSession = JSON.parse(await readFile(resolve(dataRoot, 'host-bridge', 'antigravity-sessions', `${event.conversationId}.json`), 'utf8'));
+              if (existingSession?.lastHandledUserStepIndex === handledUserStepIndex && existingSession?.lastHandledUserPromptDigest === handledUserPromptDigest) {
+                return {};
+              }
+            }
+          } catch (error) {
+            if (error?.code !== 'ENOENT') throw error;
+          }
+        }
+      }
+    } catch {
+      /* Ignore unreadable or non-JSONL transcript during pre-hook evaluation; session binding still records path. */
+    }
+  }
+
   let bindings;
   let synchronized = null;
   try { bindings = await loadAntigravityBindings(bindingsDir); }
@@ -178,27 +207,7 @@ export const handleAntigravityLocalSourceHook = async (event, { bindingsDir } = 
     catch (retryError) { return blockInvocation(retryError?.code ?? 'LOCAL_SOURCE_BINDING_UNAVAILABLE', retryError.message); }
   }
 
-  let handledUserStepIndex = null;
-  let handledUserPromptDigest = null;
   if (event?.conversationId && event?.transcriptPath) {
-    try {
-      const { records } = await loadAntigravityTranscriptRecords(event.transcriptPath);
-      const latestUser = [...records].reverse().find(record => record?.type === 'USER_INPUT' && record?.source === 'USER_EXPLICIT');
-      if (Number.isInteger(latestUser?.step_index)) {
-        handledUserStepIndex = latestUser.step_index;
-        handledUserPromptDigest = sha256(submitted);
-        try {
-          const existingSession = JSON.parse(await readFile(resolve(bindings.harness.dataRoot, 'host-bridge', 'antigravity-sessions', `${event.conversationId}.json`), 'utf8'));
-          if (existingSession?.lastHandledUserStepIndex === handledUserStepIndex && existingSession?.lastHandledUserPromptDigest === handledUserPromptDigest) {
-            return {};
-          }
-        } catch (error) {
-          if (error.code !== 'ENOENT') throw error;
-        }
-      }
-    } catch {
-      /* Ignore unreadable or non-JSONL transcript during pre-hook evaluation; session binding still records path. */
-    }
     await recordAntigravitySession({
       controlRoot: bindings.harness.controlRoot,
       dataRoot: bindings.harness.dataRoot,

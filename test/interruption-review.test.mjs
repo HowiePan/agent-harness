@@ -3,9 +3,9 @@ import test from 'node:test';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { makeFixture, startRun, feature, dispatchAndBind, recordResult, command } from './test-support.mjs';
-import { sha256, digestJson } from '../src/common/canonical.mjs';
+import { sha256, digestJson, withoutKeys } from '../src/common/canonical.mjs';
 import { featureContractDigest } from '../src/application/interruption-policy.mjs';
-import { reviewableInterruptions, hasPendingIntervention, applyPendingInterruptionReviews, interruptionContext, preparePendingDependencyRepair } from '../src/application/interruption-review.mjs';
+import { reviewableInterruptions, hasPendingIntervention, hasPendingResumableIntervention, applyPendingInterruptionReviews, interruptionContext, preparePendingDependencyRepair } from '../src/application/interruption-review.mjs';
 import { decideInterruption } from '../src/application/interruption-policy.mjs';
 import { sealInterruptionOutcome } from '../src/application/interruption-outcome.mjs';
 import { advanceIdleInterruption, shouldRetryProjectLocalScope } from '../src/application/lifecycle-execution-service.mjs';
@@ -854,4 +854,111 @@ test('shouldRetryProjectLocalScope directly reopens unowned project-owned scope 
   const repeated = structuredClone(state);
   repeated.events.push({ type: 'feature.reopened', featureId: 'bypasses-fix', reason: `[project-local-scope-reopen:${state.sourceDigest}] retry` });
   assert.deepEqual(shouldRetryProjectLocalScope({ feature: feat, result: blockedResult, state: repeated, workspaceRoot: f.workspace }), []);
+});
+
+test('host-adapter diagnostic JSON format rejection carries over and schedules clarification inside continuous policy', async t => {
+  const f = await fixture(t, { continuous: true, projectOwned: true });
+  await schedule(f);
+  const runState = await f.harness.authorityStore.read(f.projectId, 'run');
+  const scheduled = await f.harness.dispatch(f.projectId, 'run', { maxConcurrency: 1, runtimePluginId: 'test-runtime' }, command(runState));
+  const dispatch = scheduled.result.dispatches[0];
+  const promptDigest = sha256('diagnostic-prompt');
+  const bound = await f.harness.bindDispatch(f.projectId, 'run', {
+    dispatchId: dispatch.dispatchId,
+    agentId: `agent-${dispatch.dispatchId}`,
+    runtimeReceipt: {
+      runtimePluginId: 'test-runtime',
+      receiptId: `receipt-${dispatch.dispatchId}`,
+      prompt: { promptDigest },
+      hostSpawnReceipt: { effectId: 'effect-1', provider: 'antigravity-host' },
+    },
+  }, command(scheduled.state));
+  const lease = bound.result.lease;
+  const failed = {
+    status: 'failed',
+    summary: 'Antigravity subagent output did not conform to visible-agent-result schema: Expected } at pos 10',
+    changedFiles: [],
+    failureClass: 'runtime-contract',
+    blocker: { kind: 'runtime-contract', summary: 'Expected } at pos 10', resumeWhen: null, code: 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID' },
+  };
+  const rejectionBody = {
+    kind: 'result-rejected-receipt', version: '1.0', agentId: lease.agentId, dispatchId: dispatch.dispatchId,
+    packetDigest: dispatch.packetDigest, promptDigest,
+    resultContractDigest: dispatch.execution.result.contractDigest,
+    code: 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID', nativeOutputDigest: sha256('{"status":"completed"'),
+    errors: [], observationRequestDigest: 'a'.repeat(64),
+  };
+  const receiptDigest = digestJson(rejectionBody);
+  const hostResultReceipt = {
+    protocolVersion: '1.0', kind: 'antigravity-host-result-receipt', provider: 'antigravity-host',
+    operation: 'result', agentId: lease.agentId, dispatchId: dispatch.dispatchId,
+    effectId: 'effect-1',
+    resultDigest: digestJson(failed), observationRequestDigest: rejectionBody.observationRequestDigest,
+    rejectionDigest: receiptDigest,
+  };
+  await f.harness.recordResult(f.projectId, 'run', dispatch.dispatchId, failed, {
+    commandId: command().commandId,
+    runtimeEvidence: { resultRejection: { ...rejectionBody, receiptDigest }, hostResultReceipt },
+  });
+  const prior = await f.harness.authorityStore.read(f.projectId, 'run');
+  assert.equal(prior.features.find(item => item.id === dispatch.featureId).state, 'failed-budget');
+  assert.equal(await hasPendingResumableIntervention(prior, f.harness.evidenceStore, f.harness.authorityStore), true);
+
+  const next = await f.harness.kernel.startRun({
+    projectId: f.projectId, runId: 'replacement-format-clarify', profileId: prior.profile.id,
+    profileConfig: prior.profile.config, features: [structuredClone(prior.features[0])], sourceDigest: prior.sourceDigest,
+    pluginSetDigest: prior.pluginSetDigest, policyDigest: prior.policyDigest, metadata: withoutKeys(prior.metadata, ['interruptionLedger']),
+    attemptCarryover: { logicalRoots: ['owner'], sources: [{ runId: prior.runId, authorityDigest: prior.authorityDigest }] },
+  }, command());
+  assert.equal(await hasPendingResumableIntervention(next.state, f.harness.evidenceStore, f.harness.authorityStore), true);
+
+  // First rejection in `run` -> schedule 2nd diagnostic in `run`, fail it with ANTIGRAVITY_SUBAGENT_RESULT_INVALID,
+  // then verify carryover into a replacement Run still stays resumable (sameStrategyFailures + 1 = 3).
+  const clarified = await applyPendingInterruptionReviews(f.harness, prior, 'clarify-host-format-rejection');
+  const pendingDiag = clarified.features.find(item => item.kind === 'execution-diagnostic' && item.state === 'pending');
+  assert.ok(pendingDiag);
+  assert.equal(pendingDiag.metadata.intervention.validationFeedback.issues[0].code, 'ANTIGRAVITY_SUBAGENT_RESULT_INVALID');
+
+  const sched2 = await f.harness.dispatch(f.projectId, 'run', { maxConcurrency: 1, runtimePluginId: 'test-runtime' }, command(clarified));
+  const d2 = sched2.result.dispatches[0];
+  const promptDigest2 = sha256('diagnostic-prompt-2');
+  const bound2 = await f.harness.bindDispatch(f.projectId, 'run', {
+    dispatchId: d2.dispatchId,
+    agentId: `agent-${d2.dispatchId}`,
+    runtimeReceipt: {
+      runtimePluginId: 'test-runtime',
+      receiptId: `receipt-${d2.dispatchId}`,
+      prompt: { promptDigest: promptDigest2 },
+      hostSpawnReceipt: { effectId: 'effect-2', provider: 'antigravity-host' },
+    },
+  }, command(sched2.state));
+  const rej2 = {
+    ...rejectionBody,
+    agentId: bound2.result.lease.agentId,
+    dispatchId: d2.dispatchId,
+    packetDigest: d2.packetDigest,
+    promptDigest: promptDigest2,
+    resultContractDigest: d2.execution.result.contractDigest,
+    observationRequestDigest: 'b'.repeat(64),
+  };
+  const rej2Digest = digestJson(rej2);
+  await f.harness.recordResult(f.projectId, 'run', d2.dispatchId, failed, {
+    commandId: command().commandId,
+    runtimeEvidence: {
+      resultRejection: { ...rej2, receiptDigest: rej2Digest },
+      hostResultReceipt: { ...hostResultReceipt, agentId: bound2.result.lease.agentId, dispatchId: d2.dispatchId, effectId: 'effect-2', observationRequestDigest: rej2.observationRequestDigest, rejectionDigest: rej2Digest },
+    },
+  });
+  const afterSecond = await f.harness.authorityStore.read(f.projectId, 'run');
+  assert.equal(await hasPendingResumableIntervention(afterSecond, f.harness.evidenceStore, f.harness.authorityStore), true);
+  const next2 = await f.harness.kernel.startRun({
+    projectId: f.projectId, runId: 'replacement-format-clarify-3', profileId: afterSecond.profile.id,
+    profileConfig: afterSecond.profile.config, features: [structuredClone(afterSecond.features[0])], sourceDigest: afterSecond.sourceDigest,
+    pluginSetDigest: afterSecond.pluginSetDigest, policyDigest: afterSecond.policyDigest, metadata: withoutKeys(afterSecond.metadata, ['interruptionLedger']),
+    attemptCarryover: { logicalRoots: ['owner'], sources: [{ runId: afterSecond.runId, authorityDigest: afterSecond.authorityDigest }] },
+  }, command());
+  assert.equal(await hasPendingResumableIntervention(next2.state, f.harness.evidenceStore, f.harness.authorityStore), true);
+  const clarified3 = await applyPendingInterruptionReviews(f.harness, next2.state, 'clarify-host-format-rejection-3');
+  const pendingDiag3 = clarified3.features.filter(item => item.kind === 'execution-diagnostic' && item.state === 'pending');
+  assert.equal(pendingDiag3.length, 1);
 });

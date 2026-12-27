@@ -1,9 +1,15 @@
 import { digestJson, withoutKeys } from '../common/canonical.mjs';
 
+const hostAdapterFormatErrors = new Set([
+  'ANTIGRAVITY_SUBAGENT_RESULT_INVALID',
+  'CODEX_COLLABORATION_RESULT_JSON_INVALID',
+  'CODEX_COLLABORATION_RESULT_SCHEMA_INVALID',
+]);
 const formatErrors = new Set([
   'VISIBLE_RESULT_SCHEMA_INVALID', 'RESULT_OUTPUT_PORT_INVALID',
   'RESULT_OUTPUT_PORTS_MISMATCH', 'RESULT_OUTPUT_SCHEMA_ID_MISMATCH',
   'RESULT_OUTPUT_VALUE_SCHEMA_INVALID', 'RESULT_OUTPUT_BUDGET_EXCEEDED',
+  ...hostAdapterFormatErrors,
 ]);
 const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 
@@ -45,6 +51,9 @@ export const readDiagnosticResultRejection = async ({ state, feature, submission
   const { dispatch, lease, record } = attested;
   const rejection = record.runtimeEvidence?.resultRejection;
   const host = record.runtimeEvidence?.hostResultReceipt;
+  const expectedHostResultDigest = hostAdapterFormatErrors.has(rejection?.code)
+    ? digestJson(submission.result)
+    : rejection?.nativeOutputDigest;
   if (rejection?.kind !== 'result-rejected-receipt' || rejection.version !== '1.0'
     || rejection.receiptDigest !== digestJson(withoutKeys(rejection, ['receiptDigest']))
     || rejection.code !== submission.result.blocker.code || !Array.isArray(rejection.errors)
@@ -53,7 +62,7 @@ export const readDiagnosticResultRejection = async ({ state, feature, submission
     || rejection.packetDigest !== dispatch.packetDigest || rejection.promptDigest !== lease.runtimeReceipt.prompt?.promptDigest
     || rejection.resultContractDigest !== dispatch.execution?.result?.contractDigest
     || !isDigest(rejection.nativeOutputDigest) || !isDigest(rejection.observationRequestDigest)
-    || host?.rejectionDigest !== rejection.receiptDigest || host.resultDigest !== rejection.nativeOutputDigest
+    || host?.rejectionDigest !== rejection.receiptDigest || host.resultDigest !== expectedHostResultDigest
     || host.agentId !== lease.agentId || host.dispatchId !== dispatch.dispatchId || host.operation !== 'result'
     || host.observationRequestDigest !== rejection.observationRequestDigest
     || (lease.runtimeReceipt.hostSpawnReceipt?.effectId && host.effectId !== lease.runtimeReceipt.hostSpawnReceipt.effectId)
