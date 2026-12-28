@@ -22,9 +22,11 @@ const collectFiles = async (sourceRoot, current, output) => {
   }
 };
 
+const sameCheckoutRoot = (left, right) => (process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right);
+
 export const captureDevelopmentSourceIdentity = async ({ sourceRoot: sourceRootInput = harnessProjectRoot() } = {}) => {
   const sourceRoot = resolve(sourceRootInput);
-  assert(sourceRoot === harnessProjectRoot(), 'DEVELOPMENT_SOURCE_CHECKOUT_MISMATCH', 'Source-link mode must use the exact Agent Harness checkout running this command.', { expected: harnessProjectRoot(), actual: sourceRoot });
+  assert(sameCheckoutRoot(sourceRoot, harnessProjectRoot()), 'DEVELOPMENT_SOURCE_CHECKOUT_MISMATCH', 'Source-link mode must use the exact Agent Harness checkout running this command.', { expected: harnessProjectRoot(), actual: sourceRoot });
   const packageJson = JSON.parse(await readFile(resolve(sourceRoot, 'package.json'), 'utf8'));
   const collectGroup = async (rootFiles, roots) => {
     const absoluteFiles = [];
@@ -88,7 +90,7 @@ export const writeDevelopmentGenerationSnapshot = async (source, { dataRoot: dat
 export const writeDevelopmentSourceManifest = async ({ bindingId, sourceRoot: sourceRootInput = harnessProjectRoot(), controlRoot: controlRootInput, dataRoot: dataRootInput, configPath, projectRoot, now = () => new Date().toISOString() } = {}) => {
   const source = await captureDevelopmentSourceIdentity({ sourceRoot: sourceRootInput });
   const controlRoot = harnessControlRoot(controlRootInput ?? source.sourceRoot);
-  assert(controlRoot === source.sourceRoot, 'DEVELOPMENT_CONTROL_ROOT_MISMATCH', 'Source-link controlRoot must be the exact Harness source checkout.');
+  assert(sameCheckoutRoot(controlRoot, source.sourceRoot), 'DEVELOPMENT_CONTROL_ROOT_MISMATCH', 'Source-link controlRoot must be the exact Harness source checkout.');
   const dataRoot = assertHarnessWritePath(dataRootInput, 'Development data root', controlRoot);
   const safeBindingId = safeSegment(bindingId, 'bindingId');
   const body = {

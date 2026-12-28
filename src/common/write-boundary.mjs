@@ -14,6 +14,8 @@ export const insideOrEqual = (root, target) => {
 
 const packageIsInstalledDependency = () => harnessProjectRoot().split(sep).some(segment => segment.toLowerCase() === 'node_modules');
 
+const samePath = (left, right) => (process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right);
+
 export const harnessControlRoot = input => {
   const packageRoot = harnessProjectRoot();
   if (input === undefined && packageIsInstalledDependency()) {
@@ -26,7 +28,7 @@ export const harnessControlRoot = input => {
   assert(realRoot === root || (['win32', 'darwin'].includes(process.platform) && realRoot.toLowerCase() === root.toLowerCase()), 'HARNESS_CONTROL_ROOT_LINK_FORBIDDEN', 'The Agent Harness control root path may not traverse symbolic links or junctions.', { root, realRoot });
   if (process.platform === 'win32') assert(!/^c:[\\/]/i.test(realRoot), 'HARNESS_SYSTEM_DRIVE_FORBIDDEN', 'The Agent Harness control root may not be located on the Windows C drive.', { root: realRoot });
   assert(insideOrEqual(root, packageRoot), 'HARNESS_RUNTIME_OUTSIDE_CONTROL_ROOT', 'The Agent Harness runtime must be contained by its standalone control root.', { root, packageRoot });
-  if (root !== packageRoot) {
+  if (!samePath(root, packageRoot)) {
     const markerPath = resolve(root, installationMarker);
     assert(existsSync(markerPath), 'HARNESS_INSTALLATION_NOT_INITIALIZED', 'The standalone control root has not been initialized.', { root, markerPath });
     const marker = JSON.parse(readFileSync(markerPath, 'utf8'));
