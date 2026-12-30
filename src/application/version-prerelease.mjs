@@ -77,13 +77,17 @@ export const ensurePreReleaseCandidate = async ({ dataRoot, project, state, work
   const result = currentFeatureSubmission(state, docsFeature, { status: 'completed' })?.result;
   const audit = result?.outputs?.['release-docs']?.value;
   const finalFiles = docs.files.map(file => file.path);
+  const removedFiles = audit?.removedFiles ?? [];
   const featureChangedFiles = [...new Set(
     state.submissions.filter(item => item.featureId === docsFeature?.id).flatMap(item => item.result?.changedFiles ?? []),
   )];
   const allowedUpdatedFiles = new Set([...featureChangedFiles, ...(intent.authorizedPreReleaseDelta ?? [])]);
   assert(audit && Array.isArray(audit.auditedFiles) && digestJson([...audit.auditedFiles].sort()) === digestJson([...finalFiles].sort())
     && Array.isArray(audit.updatedFiles)
-    && featureChangedFiles.every(file => audit.updatedFiles.includes(file))
+    && Array.isArray(removedFiles)
+    && new Set(removedFiles).size === removedFiles.length
+    && removedFiles.every(file => !finalFiles.includes(file) && allowedUpdatedFiles.has(file))
+    && featureChangedFiles.every(file => audit.updatedFiles.includes(file) || removedFiles.includes(file))
     && audit.updatedFiles.every(file => finalFiles.includes(file) && allowedUpdatedFiles.has(file))
     && Array.isArray(audit.unresolved) && audit.unresolved.length === 0,
   'PRERELEASE_DOCUMENT_AUDIT_INCOMPLETE', 'Documentation audit must cover every configured file with no unresolved issue.');

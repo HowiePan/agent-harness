@@ -205,3 +205,35 @@ test('candidate accepts documentation updates made in an earlier failed submissi
   const frozen = await ensurePreReleaseCandidate({ dataRoot, project, state, workspaceRoot });
   assert.equal(frozen.state.status, 'prereleased');
 });
+
+test('candidate accepts temporary docs removed by release-docs and rejects non-removed entries', async t => {
+  const { workspaceRoot, dataRoot, project } = await setup(t);
+  await writeFile(resolve(workspaceRoot, 'docs', 'old', 'temp-plan.json'), '{}\n');
+  await rm(resolve(workspaceRoot, 'docs', 'old', 'temp-plan.json'));
+  const docs = await loadReleaseDocumentationScope({ workspaceRoot, configPath: project.policy.release.documentationScopePath, excluded: project.workspace.excluded });
+  const snapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded });
+  const audit = {
+    auditedFiles: docs.files.map(file => file.path),
+    updatedFiles: ['README.md'],
+    removedFiles: ['docs/old/temp-plan.json'],
+    resolved: ['removed unreferenced temporary plan doc'],
+    unresolved: [],
+  };
+  const state = {
+    status: 'closed', runId: 'prerelease-cleanup', sourceDigest: snapshot.digest,
+    metadata: { projectDescriptorDigest: project.descriptorDigest, commandIntent: { action: 'prerelease', target: 'V3.8.4', releaseDocumentation: docs,
+      developmentClearance: { status: 'development-complete', receiptDigest: digestJson({ status: 'development-complete' }) } } },
+    profile: { config: { requiredFinalGates: ['package'] } },
+    features: [{ id: 'release-docs/V3.8.4', submissionId: 'docs-cleanup-ok', metadata: { stage: 'release-documentation' } }],
+    submissions: [{ submissionId: 'docs-cleanup-ok', featureId: 'release-docs/V3.8.4', result: { status: 'completed', changedFiles: ['README.md', 'docs/old/temp-plan.json'], outputs: { 'release-docs': { value: audit } } } }],
+    gates: [{ id: 'package', scope: 'final', status: 'passed', forcedFresh: true, sourceDigest: snapshot.digest, evidenceRefs: ['gate-evidence'] }],
+    receipts: [{ kind: 'run-closure', digest: 'e'.repeat(64) }],
+  };
+  const frozen = await ensurePreReleaseCandidate({ dataRoot, project, state, workspaceRoot });
+  assert.equal(frozen.state.status, 'prereleased');
+  assert.deepEqual(frozen.candidate.documentation.audit.removedFiles, ['docs/old/temp-plan.json']);
+  const stillExists = structuredClone(state);
+  stillExists.submissions[0].result.outputs['release-docs'].value.removedFiles = ['README.md'];
+  await assert.rejects(() => ensurePreReleaseCandidate({ dataRoot, project, state: stillExists, workspaceRoot }),
+    error => error.code === 'PRERELEASE_DOCUMENT_AUDIT_INCOMPLETE');
+});

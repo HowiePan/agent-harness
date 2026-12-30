@@ -100,7 +100,7 @@ export const deliveryValueSchemas = Object.freeze({
   'delivery-review-v1': { type: 'object', required: ['approved'], properties: { approved: { type: 'boolean' } }, additionalProperties: true },
   'delivery-receipt-v1': { type: 'object', required: ['receiptId', 'status'], properties: { receiptId: string, status: string }, additionalProperties: true },
   'release-preparation-v1': { type: 'object', required: ['version', 'changedFiles'], properties: { version: string, changedFiles: strings }, additionalProperties: true },
-  'release-documentation-audit-v1': { type: 'object', required: ['auditedFiles', 'updatedFiles', 'resolved', 'unresolved'], properties: { auditedFiles: strings, updatedFiles: strings, resolved: strings, unresolved: strings }, additionalProperties: true },
+  'release-documentation-audit-v1': { type: 'object', required: ['auditedFiles', 'updatedFiles', 'resolved', 'unresolved'], properties: { auditedFiles: strings, updatedFiles: strings, removedFiles: strings, resolved: strings, unresolved: strings }, additionalProperties: true },
 });
 
 /** Publish the same completion evidence required by the approved-proposal Profile. */
