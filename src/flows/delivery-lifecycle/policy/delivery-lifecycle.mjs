@@ -177,7 +177,34 @@ export const createDeliveryLifecycleProfile = (id = 'delivery-lifecycle') => Obj
     if (feature.metadata?.stage === 'release-documentation' && result.status === 'completed') {
       const audit = result.outputs?.['release-docs']?.value;
       const audited = audit?.auditedFiles;
-      return { ok: Array.isArray(audited) && new Set(audited).size === audited.length && Array.isArray(audit.unresolved) && audit.unresolved.length === 0, reason: 'release-documentation-audit-incomplete' };
+      const updated = audit?.updatedFiles;
+      const removed = audit?.removedFiles ?? [];
+      if (!Array.isArray(audited) || new Set(audited).size !== audited.length
+        || !Array.isArray(updated) || !Array.isArray(removed) || new Set(removed).size !== removed.length
+        || !Array.isArray(audit?.unresolved) || audit.unresolved.length !== 0) {
+        return { ok: false, reason: 'release-documentation-audit-incomplete' };
+      }
+      const expectedFiles = state.metadata?.commandIntent?.releaseDocumentation?.files;
+      if (Array.isArray(expectedFiles)) {
+        const expected = new Set(expectedFiles.map(file => file.path));
+        const auditedSet = new Set(audited);
+        const removedSet = new Set(removed);
+        const allowedDelta = new Set([
+          ...(result.changedFiles ?? []),
+          ...(state.metadata?.commandIntent?.authorizedPreReleaseDelta ?? []),
+        ]);
+        const overlap = removed.filter(file => auditedSet.has(file));
+        const missing = [...expected].filter(file => !auditedSet.has(file) && !removedSet.has(file));
+        const unexpected = audited.filter(file => !expected.has(file) && !allowedDelta.has(file));
+        const invalidRemoved = removed.filter(file => !allowedDelta.has(file));
+        if (overlap.length > 0 || missing.length > 0 || unexpected.length > 0 || invalidRemoved.length > 0) {
+          return {
+            ok: false,
+            reason: `release-documentation-audit-incomplete: missing=[${missing.slice(0, 5).join(', ')}] unexpected=[${unexpected.slice(0, 5).join(', ')}] overlap=[${overlap.slice(0, 5).join(', ')}] invalidRemoved=[${invalidRemoved.slice(0, 5).join(', ')}]`,
+          };
+        }
+      }
+      return { ok: true };
     }
     if (feature.metadata?.stage === 'quality-certify' && result.status === 'completed') {
       const pinned = state.metadata?.qualityCertify;

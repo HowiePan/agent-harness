@@ -8,6 +8,7 @@ import { captureWorkspace } from '../src/common/workspace-snapshot.mjs';
 import { loadReleaseDocumentationScope } from '../src/application/release-documentation-scope.mjs';
 import { ensurePreReleaseCandidate, promoteVersionRelease, readDevelopmentClearance, readVersionRelease } from '../src/application/version-prerelease.mjs';
 import { ensureVersionClearance } from '../src/application/version-clearance.mjs';
+import { deliveryLifecycleProfile } from '../src/flows/delivery-lifecycle/policy/delivery-lifecycle.mjs';
 import { createCardWorldProjectDescriptor, createCardWorldLifecyclePlan } from '../integrations/legacy-consumers/cardworld/index.mjs';
 
 const setup = async t => {
@@ -236,4 +237,61 @@ test('candidate accepts temporary docs removed by release-docs and rejects non-r
   stillExists.submissions[0].result.outputs['release-docs'].value.removedFiles = ['README.md'];
   await assert.rejects(() => ensurePreReleaseCandidate({ dataRoot, project, state: stillExists, workspaceRoot }),
     error => error.code === 'PRERELEASE_DOCUMENT_AUDIT_INCOMPLETE');
+});
+
+test('release-documentation submission validation rejects auditedFiles typos before final gates', () => {
+  const feature = { id: 'release-docs/V3.9.7', metadata: { stage: 'release-documentation' } };
+  const state = {
+    metadata: {
+      commandIntent: {
+        action: 'prerelease',
+        target: 'V3.9.7',
+        releaseDocumentation: {
+          files: [{ path: 'README.md' }, { path: 'docs/versions/v1/v1.7.4.md' }, { path: 'docs/versions/v3/temp.md' }],
+        },
+      },
+    },
+  };
+  const typo = deliveryLifecycleProfile.validateResult({
+    feature,
+    state,
+    result: {
+      status: 'completed',
+      changedFiles: ['README.md', 'docs/versions/v3/temp.md'],
+      outputs: {
+        'release-docs': {
+          value: {
+            auditedFiles: ['README.md', 'docs/versions/v3/v1.7.4.md'],
+            updatedFiles: ['README.md'],
+            removedFiles: ['docs/versions/v3/temp.md'],
+            resolved: [],
+            unresolved: [],
+          },
+        },
+      },
+    },
+  });
+  assert.equal(typo.ok, false);
+  assert.match(typo.reason, /docs\/versions\/v1\/v1\.7\.4\.md/);
+  assert.match(typo.reason, /docs\/versions\/v3\/v1\.7\.4\.md/);
+  const ok = deliveryLifecycleProfile.validateResult({
+    feature,
+    state,
+    result: {
+      status: 'completed',
+      changedFiles: ['README.md', 'docs/versions/v3/temp.md'],
+      outputs: {
+        'release-docs': {
+          value: {
+            auditedFiles: ['README.md', 'docs/versions/v1/v1.7.4.md'],
+            updatedFiles: ['README.md'],
+            removedFiles: ['docs/versions/v3/temp.md'],
+            resolved: [],
+            unresolved: [],
+          },
+        },
+      },
+    },
+  });
+  assert.equal(ok.ok, true);
 });
