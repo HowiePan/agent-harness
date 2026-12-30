@@ -21,7 +21,8 @@ export const validateProjectFilePolicy = policy => {
     && Array.isArray(policy.roots) && policy.roots.length > 0
     && policy.roots.every(path => path === '.' || safeProjectFile(path))
     && Array.isArray(policy.protectedPaths) && policy.protectedPaths.every(safeProjectFile)
-    && (policy.artifactRoots === undefined || Array.isArray(policy.artifactRoots) && policy.artifactRoots.every(safeProjectFile)),
+    && (policy.artifactRoots === undefined || Array.isArray(policy.artifactRoots) && policy.artifactRoots.every(safeProjectFile))
+    && (policy.referencePaths === undefined || Array.isArray(policy.referencePaths) && policy.referencePaths.every(safeProjectFile)),
   'PROJECT_FILE_POLICY_INVALID', 'Project file policy requires explicit owned roots and protected paths.');
   return structuredClone(policy);
 };
