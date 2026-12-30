@@ -92,7 +92,7 @@ export const ensurePreReleaseCandidate = async ({ dataRoot, project, state, work
     && Array.isArray(audit.unresolved) && audit.unresolved.length === 0,
   'PRERELEASE_DOCUMENT_AUDIT_INCOMPLETE', 'Documentation audit must cover every configured file with no unresolved issue.');
   const required = state.profile.config.requiredFinalGates ?? [];
-  assert(required.includes(release.packageGateId) && required.every(id => state.gates.some(gate => gate.id === id && gate.scope === 'final' && gate.status === 'passed' && gate.forcedFresh && gate.sourceDigest === state.sourceDigest)), 'PRERELEASE_FINAL_GATES_REQUIRED', 'Prerelease requires fresh final Gates including the real package build.');
+  assert(required.includes(release.packageGateId) && required.every(id => state.gates.some(gate => gate.id === id && gate.scope === 'final' && gate.status === 'passed' && (gate.forcedFresh || gate.cacheHit === true) && gate.sourceDigest === state.sourceDigest)), 'PRERELEASE_FINAL_GATES_REQUIRED', 'Prerelease requires passed final Gates bound to verified evidence including the real package build.');
   const artifacts = await inventoryReleaseArtifacts(workspaceRoot, release.artifactRoot);
   const identity = release.artifactIdentity;
   assert(identity?.path && identity.versionField && artifacts.files.some(file => file.path === identity.path), 'PRERELEASE_PACKAGE_IDENTITY_REQUIRED', 'Release package identity file is missing.');

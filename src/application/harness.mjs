@@ -477,7 +477,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       const snapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded ?? [] });
       assert(snapshot.digest === state.sourceDigest, 'WORKSPACE_SOURCE_DRIFT', 'Workspace changed outside a committed Feature result.', { authoritySourceDigest: state.sourceDigest, workspaceSourceDigest: snapshot.digest });
       const snapshotEvidence = await evidenceStore.put(snapshot, { mediaType: 'application/json', projectId, ...(state.metadata?.workspaceRef ? { workspaceRef: state.metadata.workspaceRef } : {}), runId, epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest, artifactDigest: state.artifactDigest, policyDigest: state.policyDigest, pluginSetDigest: state.pluginSetDigest, labels: ['workspace-snapshot'] });
-      const visibleHeartbeatTimeoutMs = Number(project.policy?.visibleHeartbeatTimeoutMs ?? 120000);
+      const visibleHeartbeatTimeoutMs = Number(project.policy?.visibleHeartbeatTimeoutMs ?? 600000);
       if (runtimePolicy.mode === 'conversation-visible') assert(Number.isFinite(visibleHeartbeatTimeoutMs) && visibleHeartbeatTimeoutMs > 0, 'VISIBLE_AGENT_HEARTBEAT_TIMEOUT_INVALID', 'Visible Agent heartbeat timeout must be a positive number of milliseconds.');
       const scheduledInput = { ...input, maxConcurrency: schedulingLimit, runtimePluginId, runtimeRequirements: { mode: runtimePolicy.mode, userVisible: runtimePolicy.userVisible, hostOrchestrated: runtimePolicy.hostOrchestrated, ...(runtimePolicy.mode === 'conversation-visible' ? { heartbeatTimeoutMs: visibleHeartbeatTimeoutMs } : {}) }, sourceSnapshotRef: snapshotEvidence.ref };
       if (input.candidateFeatureIds) {
@@ -1577,7 +1577,7 @@ export const createHarness = async ({ controlRoot: controlRootInput, dataRoot: d
       const retainedVerification=await readVerifiedRegistration({registration,resultingSourceDigest:resultingSnapshot.digest,evidenceStore,
         workspaceRoot,onProgress:onVerificationProgress});
       const deliveryVerification = retainedVerification??(feature.metadata?.deliveryBatch && ['completed', 'verification-ready'].includes(validatedResult.status)
-        ? await withVerificationLease({ kernel, authorityStore, state, lease, commandId }, verifyDelivery)
+        ? await withVerificationLease({ kernel, authorityStore, state, lease, commandId, intervalMs: project.policy?.verificationHeartbeatIntervalMs }, verifyDelivery)
         : await verifyDelivery());
       await registration.advance('verified',{resultingSourceDigest:resultingSnapshot.digest,deliveryVerification});
       onVerificationProgress({phase:'result-registration',stage:'verified',dispatchId,retained:Boolean(retainedVerification)});

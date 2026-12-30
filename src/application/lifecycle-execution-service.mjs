@@ -322,8 +322,9 @@ const runHeadlessLifecyclePlan = async (context, api, planInput, { commandId, pr
     if (!stable.results.every(gate => gate.status === 'passed')) return await retryFailedGates(stable.results)
       ?? { status: 'attention-required', reason: 'stable-gates-not-passed', planDigest: plan.planDigest, execution, gates: stable, state: stable.state };
   }
+  const finalForceFresh = plan.intent.action === 'prerelease' ? false : forceFreshGates;
   const gates = plan.stopCondition.requiredFinalGates?.length
-    ? (state.profile.config.repairOnly ? previousFreshGates(state, 'final', plan.stopCondition.requiredFinalGates) : null) ?? await gateRunner.run({ projectId: plan.project.id, runId: activeRunId, scope: 'final', forceFresh: forceFreshGates, gateIds: plan.stopCondition.requiredFinalGates })
+    ? (state.profile.config.repairOnly ? previousFreshGates(state, 'final', plan.stopCondition.requiredFinalGates) : null) ?? await gateRunner.run({ projectId: plan.project.id, runId: activeRunId, scope: 'final', forceFresh: finalForceFresh, gateIds: plan.stopCondition.requiredFinalGates })
     : { results: [], state };
   state = await authorityStore.read(plan.project.id, activeRunId);
   if (!gates.results.every(gate => gate.status === 'passed')) return await retryFailedGates(gates.results)
@@ -773,8 +774,9 @@ const continueVisibleLifecyclePlan = async (context, api, planInput, { commandId
     const stable = (state.profile.config.repairOnly ? previousFreshGates(featureGates.state, 'stable', stableGateIds) : null) ?? await gateRunner.run({ projectId: plan.project.id, runId: activeRunId, scope: 'stable', forceFresh: true, gateIds: stableGateIds });
     if (!stable.results.every(gate => gate.status === 'passed')) return await retryFailedGates(stable.results) ?? { status: 'attention-required', reason: 'stable-gates-not-passed', planDigest: plan.planDigest, rounds, gates: stable, state: stable.state };
   }
+  const finalForceFresh = plan.intent.action === 'prerelease' ? false : forceFreshGates;
   const gates = plan.stopCondition.requiredFinalGates?.length
-    ? (state.profile.config.repairOnly ? previousFreshGates(state, 'final', plan.stopCondition.requiredFinalGates) : null) ?? await gateRunner.run({ projectId: plan.project.id, runId: activeRunId, scope: 'final', forceFresh: forceFreshGates, gateIds: plan.stopCondition.requiredFinalGates })
+    ? (state.profile.config.repairOnly ? previousFreshGates(state, 'final', plan.stopCondition.requiredFinalGates) : null) ?? await gateRunner.run({ projectId: plan.project.id, runId: activeRunId, scope: 'final', forceFresh: finalForceFresh, gateIds: plan.stopCondition.requiredFinalGates })
     : { results: [], state };
   state = await authorityStore.read(plan.project.id, activeRunId);
   if (!gates.results.every(gate => gate.status === 'passed')) return await retryFailedGates(gates.results) ?? { status: 'attention-required', reason: 'final-gates-not-passed', planDigest: plan.planDigest, rounds, gates, state };

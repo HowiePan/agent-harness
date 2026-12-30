@@ -52,6 +52,30 @@ export const toolchainInputs = async (recipe, cwd) => {
   return digests;
 };
 
+const normalizeScopePath = value => String(value ?? '').replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+const matchesScopePath = (filePath, pattern) => {
+  const normalized = normalizeScopePath(pattern);
+  if (!normalized) return false;
+  return filePath === normalized || filePath.startsWith(`${normalized}/`);
+};
+
+export const computeScopedSourceDigest = (snapshot, recipe) => {
+  const hasInputs = Array.isArray(recipe?.inputPaths) && recipe.inputPaths.length > 0;
+  const hasIgnores = Array.isArray(recipe?.ignorePaths) && recipe.ignorePaths.length > 0;
+  if (!hasInputs && !hasIgnores) return null;
+  const files = (snapshot?.files ?? []).filter(file => {
+    const filePath = normalizeScopePath(file.path);
+    if (hasInputs && !recipe.inputPaths.some(pattern => matchesScopePath(filePath, pattern))) return false;
+    if (hasIgnores && recipe.ignorePaths.some(pattern => matchesScopePath(filePath, pattern))) return false;
+    return true;
+  });
+  return digestJson({
+    inputPaths: hasInputs ? recipe.inputPaths.map(normalizeScopePath).sort() : null,
+    ignorePaths: hasIgnores ? recipe.ignorePaths.map(normalizeScopePath).sort() : null,
+    files,
+  });
+};
+
 const validateRecipe = recipe => {
   assert(recipe?.id && Array.isArray(recipe.command) && recipe.command.length > 0, 'GATE_RECIPE_INVALID', 'Gate Recipe requires an id and non-empty command array.');
   assertExecutionClass(recipe.executionClass, EXECUTION_CLASSES.DETERMINISTIC_PROCESS, { code: 'GATE_EXECUTION_CLASS_INVALID', subject: `Gate Recipe ${recipe.id}` });
@@ -194,22 +218,27 @@ export class ProjectGateRunner {
       const executable = recipe.executorPluginId ? null : await executableAvailable(recipe.command[0], resolve(workspaceRoot, recipe.cwd ?? '.'));
       assert(recipe.executorPluginId || executable, 'GATE_EXECUTABLE_UNAVAILABLE', `Gate ${recipe.id} executable is unavailable.`);
       const toolchainDigest = digestJson({ declared: recipe.toolchainDigest ?? null, executable, executableDigest: executable ? await fileDigest(executable) : null, inputs: recipe.executorPluginId ? [] : await toolchainInputs(recipe, resolve(workspaceRoot, recipe.cwd ?? '.')), executorPlugin });
-      const cacheKey = { gateId: recipe.id, specDigest, sourceDigest: state.sourceDigest, artifactDigest: state.artifactDigest, policyDigest: state.policyDigest, toolchainDigest, environmentDigest: digestJson({ platform: process.platform, arch: process.arch, inherited: process.env }), pluginDigest: digestJson({ executorPlugin, pluginSetDigest: state.pluginSetDigest, harnessDigest: state.metadata?.lifecycleExecution?.harnessArtifactDigest ?? this.harness.releaseIdentity.artifactDigest }) };
+      const scopedSourceDigest = computeScopedSourceDigest(before, recipe);
+      const cacheKey = { gateId: recipe.id, specDigest, sourceDigest: scopedSourceDigest ?? state.sourceDigest, artifactDigest: state.artifactDigest, policyDigest: state.policyDigest, toolchainDigest, environmentDigest: digestJson({ platform: process.platform, arch: process.arch, inherited: process.env }), pluginDigest: digestJson({ executorPlugin, pluginSetDigest: state.pluginSetDigest, harnessDigest: state.metadata?.lifecycleExecution?.harnessArtifactDigest ?? this.harness.releaseIdentity.artifactDigest }) };
       const cached = await this.cache.get(cacheKey, { forceFresh: forceFresh || recipe.forceFresh === true });
       let status;
       let evidenceRefs;
       let executorReceipt = null;
       let cacheOriginRef = null;
+      let reusedFromSourceDigest = null;
       let after = before;
       if (cached.hit) {
         cacheOriginRef = cached.value.result.evidenceRefs?.[0];
         const origin = await this.harness.evidenceStore.read(cacheOriginRef);
         const originBody = JSON.parse(origin.bytes.toString('utf8'));
-        assert(origin.metadata.sourceDigest === state.sourceDigest && origin.metadata.gateSpecDigest === specDigest && origin.metadata.toolchainDigest === toolchainDigest && originBody.status === 'passed' && originBody.executorReceipt?.payload?.status === 'passed', 'GATE_CACHE_EVIDENCE_INVALID', 'Cached Gate Evidence is not reusable.');
+        const sourceMatched = origin.metadata.sourceDigest === state.sourceDigest
+          || (scopedSourceDigest !== null && originBody.scopedSourceDigest === scopedSourceDigest);
+        assert(sourceMatched && origin.metadata.gateSpecDigest === specDigest && origin.metadata.toolchainDigest === toolchainDigest && originBody.status === 'passed' && originBody.executorReceipt?.payload?.status === 'passed', 'GATE_CACHE_EVIDENCE_INVALID', 'Cached Gate Evidence is not reusable.');
         executorReceipt = originBody.executorReceipt;
+        reusedFromSourceDigest = origin.metadata.sourceDigest;
         after = await captureWorkspace(workspaceRoot, { excluded });
         status = after.digest === before.digest ? 'passed' : 'failed';
-        this.onProgress({ gateId: recipe.id, phase: 'cache-hit', status });
+        this.onProgress({ gateId: recipe.id, phase: 'cache-hit', status, reusedFromSourceDigest, ...(scopedSourceDigest ? { scopedSourceDigest } : {}) });
       } else {
         if (recipe.executorPluginId) issuedGateInvocations.add(spec);
         executorReceipt = recipe.executorPluginId ? await this.harness.invokeGateExecutor(recipe.executorPluginId, spec, { onProgress: this.onProgress }) : await host.invoke(manifest.id, 'execute', spec);
@@ -219,7 +248,7 @@ export class ProjectGateRunner {
         status = after.digest === before.digest ? executorReceipt.payload.status : 'failed';
       }
       assert(after.digest === before.digest || status === 'failed', 'GATE_SOURCE_DRIFT', 'Gate changed its source workspace.');
-      const evidence = await this.harness.evidenceStore.put({ recipe, spec, specDigest, status, executorPlugin: { id: executorPlugin.id, version: executorPlugin.version }, executorReceipt, sourceBefore: before.digest, sourceAfter: after.digest, sourceDrift: after.digest !== before.digest, cacheHit: cached.hit, cacheOriginRef }, { mediaType: 'application/json', projectId, ...(state.metadata?.workspaceRef ? { workspaceRef: state.metadata.workspaceRef } : {}), runId, epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest, artifactDigest: state.artifactDigest, policyDigest: state.policyDigest, pluginSetDigest: state.pluginSetDigest, toolchainDigest, gateSpecDigest: specDigest, labels: ['gate-result', `gate:${recipe.id}`] });
+      const evidence = await this.harness.evidenceStore.put({ recipe, spec, specDigest, status, executorPlugin: { id: executorPlugin.id, version: executorPlugin.version }, executorReceipt, sourceBefore: before.digest, sourceAfter: after.digest, sourceDrift: after.digest !== before.digest, cacheHit: cached.hit, cacheOriginRef, ...(scopedSourceDigest ? { scopedSourceDigest } : {}), ...(reusedFromSourceDigest ? { reusedFromSourceDigest } : {}) }, { mediaType: 'application/json', projectId, ...(state.metadata?.workspaceRef ? { workspaceRef: state.metadata.workspaceRef } : {}), runId, epoch: state.epoch, generation: state.generation, sourceDigest: state.sourceDigest, artifactDigest: state.artifactDigest, policyDigest: state.policyDigest, pluginSetDigest: state.pluginSetDigest, toolchainDigest, gateSpecDigest: specDigest, labels: ['gate-result', `gate:${recipe.id}`] });
       evidenceRefs = [evidence.ref];
       if (status === 'passed' && !cached.hit) await this.cache.put(cacheKey, { status, evidenceRefs });
       state = await this.harness.authorityStore.read(projectId, runId);

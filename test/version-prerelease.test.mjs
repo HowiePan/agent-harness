@@ -9,6 +9,8 @@ import { loadReleaseDocumentationScope } from '../src/application/release-docume
 import { ensurePreReleaseCandidate, promoteVersionRelease, readDevelopmentClearance, readVersionRelease } from '../src/application/version-prerelease.mjs';
 import { ensureVersionClearance } from '../src/application/version-clearance.mjs';
 import { deliveryLifecycleProfile } from '../src/flows/delivery-lifecycle/policy/delivery-lifecycle.mjs';
+import { DEFAULT_VERIFICATION_HEARTBEAT_INTERVAL_MS } from '../src/application/delivery-verification-lease.mjs';
+import { computeScopedSourceDigest } from '../src/platform/workflow/gates/project-gate-runner.mjs';
 import { createCardWorldProjectDescriptor, createCardWorldLifecyclePlan } from '../integrations/legacy-consumers/cardworld/index.mjs';
 
 const setup = async t => {
@@ -294,4 +296,67 @@ test('release-documentation submission validation rejects auditedFiles typos bef
     },
   });
   assert.equal(ok.ok, true);
+});
+
+test('verification heartbeat defaults to fixed lower 180s interval', () => {
+  assert.equal(DEFAULT_VERIFICATION_HEARTBEAT_INTERVAL_MS, 180000);
+});
+
+test('computeScopedSourceDigest ignores unrelated files and changes for in-scope edits', () => {
+  const base = {
+    files: [
+      { path: 'docs/guide.md', sha256: 'a'.repeat(64) },
+      { path: 'src/lib.rs', sha256: 'b'.repeat(64) },
+    ],
+  };
+  const docEdited = {
+    files: [
+      { path: 'docs/guide.md', sha256: 'c'.repeat(64) },
+      { path: 'src/lib.rs', sha256: 'b'.repeat(64) },
+    ],
+  };
+  const srcEdited = {
+    files: [
+      { path: 'docs/guide.md', sha256: 'a'.repeat(64) },
+      { path: 'src/lib.rs', sha256: 'd'.repeat(64) },
+    ],
+  };
+  assert.equal(computeScopedSourceDigest(base, {}), null);
+  const codeRecipe = { inputPaths: ['src'], ignorePaths: ['docs'] };
+  assert.equal(computeScopedSourceDigest(base, codeRecipe), computeScopedSourceDigest(docEdited, codeRecipe));
+  assert.notEqual(computeScopedSourceDigest(base, codeRecipe), computeScopedSourceDigest(srcEdited, codeRecipe));
+});
+
+test('ensurePreReleaseCandidate accepts verified cacheHit final gates bound to current sourceDigest', async t => {
+  const { workspaceRoot, dataRoot, project } = await setup(t);
+  const docs = await loadReleaseDocumentationScope({ workspaceRoot, configPath: project.policy.release.documentationScopePath, excluded: project.workspace.excluded });
+  const snapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded });
+  const audit = { auditedFiles: docs.files.map(file => file.path), updatedFiles: ['README.md'], resolved: ['finalized release status'], unresolved: [] };
+  const state = {
+    status: 'closed', runId: 'prerelease-cached-gate', sourceDigest: snapshot.digest,
+    metadata: {
+      projectDescriptorDigest: project.descriptorDigest,
+      commandIntent: {
+        action: 'prerelease',
+        target: 'V3.8.4',
+        releaseDocumentation: docs,
+        developmentClearance: { status: 'development-complete', receiptDigest: digestJson({ status: 'development-complete' }) },
+      },
+    },
+    profile: { config: { requiredFinalGates: ['package'] } },
+    features: [{ id: 'release-docs/V3.8.4', submissionId: 'docs-ok', metadata: { stage: 'release-documentation' } }],
+    submissions: [{
+      submissionId: 'docs-ok',
+      featureId: 'release-docs/V3.8.4',
+      result: { status: 'completed', changedFiles: ['README.md'], outputs: { 'release-docs': { value: audit } } },
+    }],
+    gates: [{ id: 'package', scope: 'final', status: 'passed', forcedFresh: false, cacheHit: true, sourceDigest: snapshot.digest, evidenceRefs: ['cached-gate-evidence'] }],
+    receipts: [{ kind: 'run-closure', digest: 'e'.repeat(64) }],
+  };
+  const frozen = await ensurePreReleaseCandidate({ dataRoot, project, state, workspaceRoot });
+  assert.equal(frozen.state.status, 'prereleased');
+  const unverified = structuredClone(state);
+  unverified.gates[0].cacheHit = false;
+  await assert.rejects(() => ensurePreReleaseCandidate({ dataRoot, project, state: unverified, workspaceRoot }),
+    error => error.code === 'PRERELEASE_FINAL_GATES_REQUIRED');
 });
