@@ -23,6 +23,13 @@
     "planChangeRequests": { "type": "object", "additionalProperties": { "type": "object" } },
     "actionPaths": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
     "qualityVerificationOutputs": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+    "qualityFindingPaths": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+    "qualityRootPrefix": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+    "deliveryBatchPolicy": { "const": "bounded-delivery/2" },
+    "implementationVerificationRepairRetries": { "type": "integer", "minimum": 0, "maximum": 2 },
+    "planSourceAutoCompatiblePaths": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+    "planArchiveRoot": { "type": "string", "minLength": 1 },
+    "release": { "type": "object", "additionalProperties": true },
     "qualityReviewLimit": { "oneOf": [{ "type": "object", "required": ["mode", "maxRechecks"], "properties": { "mode": { "const": "bounded" }, "maxRechecks": { "type": "integer", "minimum": 0 } }, "additionalProperties": false }, { "type": "object", "required": ["mode"], "properties": { "mode": { "const": "unbounded" } }, "additionalProperties": false }] },
     "majorReleaseTargets": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
     "excluded": { "type": "array", "uniqueItems": true, "items": { "type": "string" } }

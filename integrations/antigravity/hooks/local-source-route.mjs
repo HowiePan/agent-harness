@@ -89,5 +89,26 @@ export const resolveLocalSourceProjectBindingsDir = async ({ cwd: inputCwd, proj
     if (samePath(current, root)) break;
     current = dirname(current);
   }
+  if (projectAlias) {
+    const entries = index.entries.filter(entry => entry.alias === projectAlias && isAbsolute(entry.projectRoot) && inside(root, entry.projectRoot));
+    if (entries.length === 1) {
+      const selected = entries[0];
+      const projectRoot = await realpath(selected.projectRoot);
+      const configBytes = await optionalFile(resolve(projectRoot, 'harness.json'));
+      if (!configBytes) fail('LOCAL_SOURCE_ROUTE_IDENTITY_MISMATCH', `Registered route is missing harness.json for ${projectAlias}.`);
+      let config;
+      try { config = JSON.parse(configBytes); }
+      catch { fail('LOCAL_SOURCE_ROUTE_CONFIG_INVALID', `Invalid harness.json at ${projectRoot}.`); }
+      if (config?.binding?.alias !== projectAlias || selected.configSha256 !== digest(configBytes) || selected.projectId !== config.binding.projectId || !isAbsolute(selected.bindingsDir) || !inside(await realpath(index.controlRoot), await realpath(selected.bindingsDir))) {
+        fail('LOCAL_SOURCE_ROUTE_IDENTITY_MISMATCH', `Registered route is stale or invalid for ${projectAlias}.`);
+      }
+      const binding = JSON.parse(await readFile(resolve(selected.bindingsDir, 'bindings.json'), 'utf8'));
+      if (!binding.projects?.[projectAlias] || binding.projects[projectAlias].projectId !== selected.projectId || !samePath(binding.projects[projectAlias].workspaceRoot, projectRoot) || !samePath(binding.harness.controlRoot, index.controlRoot)) {
+        fail('LOCAL_SOURCE_ROUTE_IDENTITY_MISMATCH', `Binding identity mismatch for ${projectAlias}.`);
+      }
+      return selected.bindingsDir;
+    }
+    if (entries.length > 1) fail('LOCAL_SOURCE_ROUTE_NOT_REGISTERED', `Project route is not uniquely registered for ${projectAlias} inside ${root}.`);
+  }
   fail('LOCAL_SOURCE_ROUTE_ALIAS_UNKNOWN', `No registered ancestor project matches ${projectAlias ?? 'the current directory'}.`);
 };
