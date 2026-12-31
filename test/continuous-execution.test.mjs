@@ -95,6 +95,10 @@ test('extended resources reject missing active Dispatch policy binding',async t=
  await assert.rejects(readScriptPolicyBinding(request,resolve('.')),{code:'SCRIPT_POLICY_BINDING_INVALID'});
  request.policyBinding.packetDigest=d.dispatch.packetDigest;
  assert.equal((await readScriptPolicyBinding(request,resolve('.'))).policy.version,policy.version);
+ if(process.platform==='win32'){
+  const swapped=f.workspace.replace(/^([A-Za-z]):/,(_,drive)=>drive===drive.toUpperCase()?`${drive.toLowerCase()}:`:`${drive.toUpperCase()}:`);
+  assert.equal((await readScriptPolicyBinding({...request,cwd:swapped},resolve('.'))).policy.version,policy.version);
+ }
 });
 test('Windows logs spill after display limit, retain exact bytes, and disk overflow still fails',{skip:process.platform!=='win32',timeout:30000},async t=>{
  const f=await makeFixture();t.after(f.cleanup);

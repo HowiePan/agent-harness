@@ -12,6 +12,18 @@ const within = (scope, path) => safe(scope) && (path === scope || path.startsWit
 const hash = value => /^[a-f0-9]{64}$/.test(value ?? '');
 const activeDispatch = item => ['requested', 'assigned'].includes(item.status);
 
+export const latestOrdinaryResumeEvent = state => {
+  const events = Array.isArray(state?.events) ? state.events : [];
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type === 'decision.recorded'
+      && event.epoch === state.epoch && event.generation === state.generation
+      && typeof event.id === 'string' && event.id.startsWith('action-recovery/')) continue;
+    return event?.type === 'run.recovered' && event.mode === 'ordinary-resume' ? event : null;
+  }
+  return null;
+};
+
 export const requestedUnleasedImplementation = state => {
   const active = state.dispatches.filter(activeDispatch);
   const dispatch = active[0];
@@ -146,7 +158,7 @@ export const assessInterruptedWorkspace = ({ state, before, after, effect, prepa
     && !state.leases.some(item => item.status === 'active')
     && !state.dispatches.some(item => ['requested', 'assigned'].includes(item.status)), code,
   'Interrupted source recovery requires an idle implementation Run.');
-  const recovered = state.events.at(-1);
+  const recovered = latestOrdinaryResumeEvent(state);
   assert(recovered?.type === 'run.recovered' && recovered.mode === 'ordinary-resume'
     && recovered.epoch === state.epoch && recovered.generation === state.generation
     && recovered.previous?.epoch === state.epoch
@@ -169,14 +181,16 @@ export const assessInterruptedWorkspace = ({ state, before, after, effect, prepa
     && spawn.promptDigest === lease.runtimeReceipt?.prompt?.promptDigest, code,
   'The abandoned Lease and Feature must retain their original Dispatch identity and paths.');
   const outcome = effect?.outcome;
+  const settled = effect.state === 'settled' && ['result-observed', 'result-rejected'].includes(outcome?.disposition);
   const interrupted = ['interrupted', 'absent-after-interrupt'].includes(outcome?.disposition)
     && outcome.target === lease.agentId
     && [outcome.interruptRequestDigest, outcome.interruptResultDigest, outcome.verificationRequestDigest].every(hash)
     && (outcome.disposition !== 'absent-after-interrupt' || hash(outcome.observationRequestDigest));
   const terminal = outcome?.disposition === 'already-terminal'
     && outcome.observedAgentName === lease.agentId && hash(outcome.observationRequestDigest);
-  assert(effect.state === 'contained' && (outcome?.reason === 'preflight-reconciliation'
-    || outcome?.reason === 'development-run-recovery' && state.metadata?.operatorStop?.requested === true) && (interrupted || terminal)
+  const contained = effect.state === 'contained' && (outcome?.reason === 'preflight-reconciliation'
+    || outcome?.reason === 'development-run-recovery' && state.metadata?.operatorStop?.requested === true) && (interrupted || terminal);
+  assert((settled || contained)
     && effect.canonicalAgentName === lease.agentId && effect.nativeTaskName === spawn.nativeTaskName
     && effect.sessionId === spawn.sessionId && effect.requestDigest === spawn.requestDigest
     && effect.binding?.projectId === state.projectId && effect.binding.runId === state.runId

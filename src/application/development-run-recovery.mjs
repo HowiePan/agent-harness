@@ -24,7 +24,7 @@ export const optionalImplementationCarryoverPlan = input => {
   catch(error){if(error.code==='CARRYOVER_NO_COMPLETIONS')return null;throw error;}
 };
 import { assertPlanningReplacementScope, developmentRecoveryArguments, isPlanningRecovery } from './development-planning-recovery.mjs';
-import { hasUnleasedNativeFence, recoverInterruptedWorkspace, readInterruptedWorkspaceDraft,
+import { hasUnleasedNativeFence, latestOrdinaryResumeEvent, recoverInterruptedWorkspace, readInterruptedWorkspaceDraft,
   requestedUnleasedImplementation, settledActiveImplementation } from './interrupted-workspace-recovery.mjs';
 import { approvedBudgetExtensionProgress, approvedPostPatchBudgetProgress } from './development-budget-migration.mjs';
 import { environmentBlockedFeatures, reviewDevelopmentEnvironment } from './development-environment-review.mjs';
@@ -508,7 +508,7 @@ export const recoverDevelopmentRun = async ({ manifestFile, runId, commandId, cw
   const settledActive = receipt && !sourceRecovery && !environmentReview && !unleased && ['H2', 'H3'].includes(receipt.level)
     && Boolean(settledActiveImplementation(state));
   if (state.metadata.commandIntent.action === 'implement'
-    && receipt && (unleased || settledActive || state.events.at(-1)?.type === 'run.recovered' && state.events.at(-1).mode === 'ordinary-resume'))
+    && receipt && (unleased || settledActive || latestOrdinaryResumeEvent(state)))
     state = await recoverInterruptedWorkspace({ state, project, authorityStore: harness.authorityStore,
     evidenceStore: harness.evidenceStore, controlRoot: manifest.controlRoot, dataRoot: manifest.dataRoot,
     commandId: `${commandId}.interrupted-source`, patchReceiptDigest: receipt.receiptDigest, unleased, settledActive });
