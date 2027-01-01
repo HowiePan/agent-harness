@@ -50,10 +50,20 @@ const withVerificationOutputs = (feature, outputs) => {
   return feature;
 };
 
-const ownerTask = (capability, ticket = null) => defineNodeTaskContract({
+const buildConfiguredInstructions = (requiredSkills = [], taskInstructions = []) => {
+  const lines = [];
+  if (requiredSkills.length) {
+    lines.push(`Before editing, read these project skills completely: ${requiredSkills.join(', ')}.`);
+  }
+  lines.push(...taskInstructions);
+  return lines;
+};
+
+const ownerTask = (capability, ticket = null, extraInstructions = []) => defineNodeTaskContract({
   role: { id: 'capability-owner', description: 'Owns reusable Collection capabilities consumed by multiple game packs.' },
   objective: `Resolve Collection-owned shared capability ${capability.key} for its declared batch consumers.`,
   instructions: [
+    ...extraInstructions,
     'Inspect all consumer gaps and the pinned packaged engine public API before editing.',
     ...(capability.acceptance ?? []),
     'Implement every reusable Collection-owned mapping and contract that the published artifact supports; continue after finding an engine gap.',
@@ -73,8 +83,8 @@ const ownerTask = (capability, ticket = null) => defineNodeTaskContract({
   evidenceRequirements: ['Cite current-source verification and exact changed files.', 'Cite public-artifact black-box evidence for each remaining engine gap.'],
 });
 
-const ownerFeature = ({ batchId, capability, dependsOn = [], round = 0, ticket = null, forbiddenPaths = [], verificationOutputPaths = [] }) => {
-  const task = ownerTask(capability, ticket);
+const ownerFeature = ({ batchId, capability, dependsOn = [], round = 0, ticket = null, forbiddenPaths = [], verificationOutputPaths = [], extraInstructions = [] }) => {
+  const task = ownerTask(capability, ticket, extraInstructions);
   return withVerificationOutputs({
     id: `shared/${batchId}/${capability.key}/${round}`,
     executionClass: 'agent-reasoning', kind: 'shared-capability', ownerRole: task.role.id,
@@ -110,11 +120,13 @@ export const extendCollectionFeatures = ({ intent, project, batch, itemIds, feat
     '.expo', 'apps/mobile/.expo']
     .every(path => verificationOutputPaths.includes(path)), 'COLLECTION_VERIFICATION_OUTPUTS_REQUIRED',
   'Collection Descriptor must declare the project check:ci and cleanroom verification output paths.');
+  const extraInstructions = buildConfiguredInstructions(project.policy?.requiredSkills, project.policy?.taskInstructions);
   const owners = capabilities.map(capability => ownerFeature({
     batchId: batch.id, capability,
     dependsOn: features.filter(feature => feature.metadata.stage === 'rules' && capability.consumers.includes(feature.metadata.gameId)).map(feature => feature.id),
     forbiddenPaths,
     verificationOutputPaths,
+    extraInstructions,
   }));
   for (const feature of features) withVerificationOutputs(feature, verificationOutputPaths);
   for (const feature of features.filter(item => item.metadata.stage === 'produce')) {
@@ -125,6 +137,7 @@ export const extendCollectionFeatures = ({ intent, project, batch, itemIds, feat
     feature.attemptLimit = 12;
     feature.metadata.collectionProgressRetries = 11;
     feature.task = taskWithInstructions(feature.task, [
+      ...extraInstructions,
       'If verified Game Pack changes are complete for this attempt but independent game-owned work remains, return blocked with failureClass collection-game-incomplete, exact changedFiles, and nonempty readyRemaining. Harness will continue this Feature in the same command.',
       'If only a Collection-owned shared capability prevents progress, complete this Feature with a typed sharedCapabilityRequest in the produce output; do not label it engine-artifact.',
       'The request must name a declared capability key, blocked scenario IDs, summary, and evidence. Exhaust independent game-owned work first. Harness will run the owner and a game continuation in this same command.',

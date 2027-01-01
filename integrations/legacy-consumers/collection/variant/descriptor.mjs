@@ -43,6 +43,9 @@ export const createTabletopCollectionProjectDescriptor = ({
   maxLogicalGames = 10,
   qualityReviewLimit = { mode: 'bounded', maxRechecks: 2 },
   release = null,
+  extraGates = [],
+  requiredSkills = [],
+  taskInstructions = [],
   batches = [],
 } = {}) => {
   assert(workspaceRoot && isAbsolute(workspaceRoot), 'COLLECTION_WORKSPACE_REQUIRED', 'Collection descriptor requires an absolute workspaceRoot.');
@@ -90,6 +93,8 @@ export const createTabletopCollectionProjectDescriptor = ({
       qualityReviewLimit: structuredClone(qualityReviewLimit),
       qualityVerificationOutputs: [...verificationOutputPaths],
       ...(release ? { release: structuredClone({ ...release, manifestItemsKey: release.manifestItemsKey ?? 'gameIds' }) } : {}),
+      ...(requiredSkills.length ? { requiredSkills: [...requiredSkills] } : {}),
+      ...(taskInstructions.length ? { taskInstructions: [...taskInstructions] } : {}),
       collectionBatches: structuredClone(batches),
       profileConfigs: { 'collection-batch': { maxLogicalGames, requireBlockedScenarioAudit: true } },
     },
@@ -107,6 +112,7 @@ export const createTabletopCollectionProjectDescriptor = ({
       pnpmGate('collection-engine-boundary', 'check:engine-boundary'),
       pnpmGate('collection-release-contract', 'check:release-contract'),
       pnpmGate('collection-cleanroom', 'cleanroom'),
+      ...extraGates.map(gate => pnpmGate(gate.id, gate.script, gate.timeoutMs ?? 900000, gate.scope ?? 'final')),
     ],
     artifactProviders: [],
   };
