@@ -9,8 +9,8 @@ const DEFAULT_B1_CAPABILITY = Object.freeze({
   acceptance: [
     'Resolve Texas author Schema/compiler gaps and Junqi graph/author-data gaps wherever the pinned public API permits.',
     'Reassess the Liars Dice and Riichi author mappings and every other B1 shared gap against the packaged public API.',
-    'Exhaust Collection-owned shared schema, compiler, family kit, runtime, adapter, registry, and verification work for B1.',
-    'Preserve the pinned published engine artifact and report remaining public-artifact gaps with black-box evidence.',
+    'Before writing any shared/compiler/family-kit code regardless of size, evaluate T0-T3 ownership with cardworld-boundary-triage (P1+P2+G1-G4). Implement T3 mappings directly; for engine-owned T0/T1/T2 gaps, wire defects, missing same-source contract SDKs, or neutral orchestration flows, suspend only the affected capability/scenario, record an ECR, and continue all remaining independent work.',
+    'Do not build substitute implementations or transitional *-pack.ts glue in game-compiler solely to turn tests green; report remaining engine-owned gaps with black-box evidence as engine-artifact blockers while keeping engine-artifact.lock.json unchanged until user approval.',
   ],
 });
 
@@ -139,9 +139,10 @@ export const extendCollectionFeatures = ({ intent, project, batch, itemIds, feat
     feature.task = taskWithInstructions(feature.task, [
       ...extraInstructions,
       'If verified Game Pack changes are complete for this attempt but independent game-owned work remains, return blocked with failureClass collection-game-incomplete, exact changedFiles, and nonempty readyRemaining. Harness will continue this Feature in the same command.',
-      'If only a Collection-owned shared capability prevents progress, complete this Feature with a typed sharedCapabilityRequest in the produce output; do not label it engine-artifact.',
+      'If only a Collection-owned shared capability (T3 mapping/compiler/schema wiring) prevents progress, complete this Feature with a typed sharedCapabilityRequest in the produce output; do not label it engine-artifact.',
+      'Before writing any compiler/shared code regardless of size, apply cardworld-boundary-triage (P1+P2+G1-G4). If a gap belongs to the engine (T0/T1/T2 primitive, wire defect, missing same-source contract SDK, or neutral stateful orchestration), suspend only that feature/scenario, record an ECR, label that scenario engine-artifact, and continue all remaining independent scenarios; do not write substitute TS glue to make tests pass.',
       'The request must name a declared capability key, blocked scenario IDs, summary, and evidence. Exhaust independent game-owned work first. Harness will run the owner and a game continuation in this same command.',
-      'When all remaining scenarios are verified public-artifact gaps, report blocked with an exhaustive engine-artifact scenario audit. Do not report a complete game while required scenarios remain blocked.',
+      'Only when all remaining scenarios are verified engine-artifact gaps (including ECR-recorded T0/T1/T2 prerequisites), report blocked with an exhaustive engine-artifact scenario audit. Do not report a complete game while required scenarios remain blocked.',
     ]);
   }
   return validateWorkGraph([...owners, ...features]);

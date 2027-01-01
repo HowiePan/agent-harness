@@ -183,6 +183,11 @@ export const resolveRunLineage = ({ plan, states, currentLineage = null, policy 
         const raw = states.find(item => item.runId === candidate.runId);
         return Boolean(raw && effectivelyAllRemainingBlocked(raw));
       };
+      const failedGateCandidate = candidate => {
+        if (candidate.status !== 'ready') return false;
+        const raw = states.find(item => item.runId === candidate.runId);
+        return Boolean(Array.isArray(raw?.gates) && raw.gates.some(gate => gate.status === 'failed'));
+      };
       if (plan.intent.action === 'quality' && plan.intent.preset === 'release-exhaustive') {
         action = 'block';
         selectedRunId = null;
@@ -224,6 +229,13 @@ export const resolveRunLineage = ({ plan, states, currentLineage = null, policy 
         && candidates.some(candidate => candidate.sourceDigest !== plan.run.sourceDigest)) {
         action = 'supersede-and-start';
         reasonCode = 'BLOCKED_RUN_SOURCE_REPLANNED';
+      } else if (plan.intent.action === 'produce'
+        && candidates.every(candidate => candidate.status === 'closed' || failedGateCandidate(candidate))
+        && candidates.some(failedGateCandidate)
+        && candidates.every(candidate => candidate.activeLeaseCount === 0 && candidate.activeDispatchCount === 0)
+        && candidates.some(candidate => candidate.sourceDigest !== plan.run.sourceDigest)) {
+        action = 'supersede-and-start';
+        reasonCode = 'GATE_FAILED_RUN_SOURCE_REPLANNED';
       } else if (plan.intent.action === 'prerelease'
         && candidates.every(candidate => ['closed', 'all-remaining-blocked'].includes(candidate.status))
         && candidates.some(candidate => candidate.status === 'all-remaining-blocked')

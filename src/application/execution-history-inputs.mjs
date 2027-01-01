@@ -20,6 +20,7 @@ const header = state => ({projectId:state.projectId,runId:state.runId,status:sta
   dispatches:state.dispatches.filter(d=>['requested','assigned'].includes(d.status)
     ||state.leases.some(l=>['requested','active'].includes(l.status)&&l.dispatchId===d.dispatchId)),
   features:state.features.map(f=>({id:f.id,state:f.state,metadata:{stage:f.metadata?.stage}})),
+  gates:(state.gates??[]).map(g=>({id:g.id,status:g.status})),
   submissions:state.submissions.filter(s=>s.result?.outputs?.['plan-review']).map(s=>({featureId:s.featureId,
     result:{status:s.result.status,outputs:{'plan-review':{value:{approved:s.result.outputs['plan-review'].value?.approved}}}}})),
 });

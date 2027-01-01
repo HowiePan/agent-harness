@@ -117,8 +117,14 @@ export const assertDevelopmentRunRecoveryEffects = (state, effects, { allowUnobs
     const effect = bound[0];
     assert(bound.length === 1 && effect.binding.packetDigest === transport.packetDigest,
     'DEVELOPMENT_RUN_HOST_EFFECT_REQUIRED', 'Interrupted dispatch requires its unique packet-bound Host Effect.');
-    assert(hasUnleasedNativeFence(effect, { allowUnobservedAbsence: allowUnobservedAbsence
-      && transport.dispatchId === requestedUnleasedImplementation(state)?.dispatchId }),
+    const allowUnobservedForDispatch = (allowUnobservedAbsence
+      && transport.dispatchId === requestedUnleasedImplementation(state)?.dispatchId)
+      || (effect.contract?.id === 'antigravity-subagent-native'
+        && effect.state === 'contained'
+        && effect.nativeTaskName === null && effect.nativeResult === null
+        && effect.outcome?.disposition === 'not-observed'
+        && ['development-run-recovery-unleased', 'preflight-reconciliation'].includes(effect.outcome?.reason));
+    assert(hasUnleasedNativeFence(effect, { allowUnobservedAbsence: allowUnobservedForDispatch }),
     'DEVELOPMENT_RUN_HOST_EFFECT_PENDING', 'The unleased Agent needs a verified native fence.', { effectId: effect.effectId });
   }
   assert(!effects.some(effect => effect.binding?.projectId === state.projectId && effect.binding?.runId === state.runId

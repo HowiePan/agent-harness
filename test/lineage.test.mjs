@@ -64,6 +64,17 @@ test('lineage resolver selects every safe lifecycle continuation without user ch
   assert.equal(resolveRunLineage({ plan: changedProducePlan, states: [partiallyBlockedProduce], policy: { automaticBlockedRunReplacement: true }, now: () => now }).action, 'block');
   assert.equal(resolveRunLineage({ plan: changedProducePlan, states: [blockedProduce], now: () => now }).action, 'block');
   assert.equal(resolveRunLineage({ plan: { ...changedProducePlan, run: { ...changedProducePlan.run, sourceDigest: plan.run.sourceDigest } }, states: [blockedProduce], policy: { automaticBlockedRunReplacement: true }, now: () => now }).action, 'block');
+  const gateFailedBody = {
+    ...state({ runId: 'gate-failed-produce', planDigest: 'd'.repeat(64), status: 'ready' }),
+    gates: [{ id: 'collection-shared-verify', status: 'failed' }],
+  };
+  const gateFailedProduce = { ...gateFailedBody, authorityDigest: digestJson(Object.fromEntries(Object.entries(gateFailedBody).filter(([k]) => k !== 'authorityDigest'))) };
+  const gateFailedReplan = resolveRunLineage({ plan: changedProducePlan, states: [gateFailedProduce], now: () => now });
+  assert.equal(gateFailedReplan.action, 'supersede-and-start');
+  assert.equal(gateFailedReplan.reasonCode, 'GATE_FAILED_RUN_SOURCE_REPLANNED');
+  assert.equal(resolveRunLineage({ plan: { ...changedProducePlan, run: { ...changedProducePlan.run, sourceDigest: plan.run.sourceDigest } }, states: [gateFailedProduce], now: () => now }).action, 'block');
+  assert.equal(resolveRunLineage({ plan: changedProducePlan, states: [state({ runId: 'healthy-idle-produce', planDigest: 'd'.repeat(64), status: 'ready' })], now: () => now }).action, 'block');
+  assert.equal(resolveRunLineage({ plan: changedProducePlan, states: [gateFailedProduce], policy: { automaticLineageResolution: false }, now: () => now }).action, 'block');
   const baseBlocked = state({ runId: 'blocked-prerelease', planDigest: 'd'.repeat(64), status: 'all-remaining-blocked' });
   const blockedPrerelease = { ...baseBlocked, metadata: { ...baseBlocked.metadata, projectDescriptorDigest: '1'.repeat(64) } };
   const changedPrereleasePlan = { ...plan, project: { ...plan.project, descriptorDigest: '2'.repeat(64) }, intent: { ...plan.intent, action: 'prerelease' } };
