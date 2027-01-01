@@ -1536,3 +1536,49 @@ test('Antigravity PreInvocation deduplicates handled user step before checking s
     await rm(dataRoot, { recursive: true, force: true });
   }
 });
+
+test('Antigravity PreInvocation re-handles retried USER_INPUT with same step_index when created_at differs', async () => {
+  const workRoot = await makeTempRoot('ag-hook-retry-work');
+  const dataRoot = await makeTempRoot('ag-hook-retry-data');
+  try {
+    const projectRoot = resolve(workRoot, 'proj');
+    const transcriptPath = resolve(workRoot, 'transcript.jsonl');
+    const bindingsDir = resolve(dataRoot, '.plugin-data');
+    const sessionDir = resolve(dataRoot, 'host-bridge', 'antigravity-sessions');
+    await mkdir(projectRoot, { recursive: true });
+    await mkdir(bindingsDir, { recursive: true });
+    await mkdir(sessionDir, { recursive: true });
+    const commandText = 'h:local demo plan V1.0.0';
+    // Same step_index and prompt text, newer created_at (model switch / retried turn).
+    await writeFile(transcriptPath, `${JSON.stringify({ step_index: 174, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-31T13:29:36Z', content: commandText })}\n`, 'utf8');
+    await writeFile(resolve(bindingsDir, 'bindings.json'), JSON.stringify({
+      harness: {
+        controlRoot: repoRoot,
+        entrypoint: resolve(repoRoot, 'bin', 'agent-harness.mjs'),
+        dataRoot,
+        release: { mode: 'source-link', version: '1.0.0', artifactDigest: '0'.repeat(64), developmentManifest: resolve(dataRoot, 'missing-manifest.json') },
+      },
+      projects: { demo: { projectId: 'demo', workspaceRoot: projectRoot } },
+    }), 'utf8');
+    await writeFile(resolve(sessionDir, 'conv-retry-1.json'), JSON.stringify({
+      conversationId: 'conv-retry-1',
+      lastHandledUserStepIndex: 174,
+      lastHandledUserPromptDigest: sha256(commandText),
+      lastHandledUserCreatedAt: '2026-12-31T13:29:22Z',
+    }), 'utf8');
+
+    const hookResult = await handleAntigravityLocalSourceHook({
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+      lastUserInput: commandText,
+      cwd: projectRoot,
+      conversationId: 'conv-retry-1',
+      transcriptPath,
+    }, { bindingsDir });
+    // Because created_at differs, dedup must NOT silently return {}.
+    assert.notDeepEqual(hookResult, {});
+  } finally {
+    await rm(workRoot, { recursive: true, force: true });
+    await rm(dataRoot, { recursive: true, force: true });
+  }
+});

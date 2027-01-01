@@ -324,6 +324,7 @@ export const recordAntigravitySession = async ({
   cwd = process.cwd(),
   lastHandledUserStepIndex = undefined,
   lastHandledUserPromptDigest = undefined,
+  lastHandledUserCreatedAt = undefined,
 }) => {
   if (!safeId(conversationId)) fail('ANTIGRAVITY_SESSION_INVALID', 'Antigravity session requires a valid conversationId.');
   if (!isAbsolute(transcriptPath ?? '')) fail('ANTIGRAVITY_TRANSCRIPT_PATH_REQUIRED', 'Antigravity session requires an absolute transcriptPath.');
@@ -334,6 +335,7 @@ export const recordAntigravitySession = async ({
   const previous = await readJson(file, null);
   const stepIndex = lastHandledUserStepIndex !== undefined ? lastHandledUserStepIndex : (previous?.lastHandledUserStepIndex ?? null);
   const promptDigest = lastHandledUserPromptDigest !== undefined ? lastHandledUserPromptDigest : (previous?.lastHandledUserPromptDigest ?? null);
+  const createdAt = lastHandledUserCreatedAt !== undefined ? lastHandledUserCreatedAt : (previous?.lastHandledUserCreatedAt ?? null);
   const payload = {
     protocolVersion: '1.0',
     kind: 'antigravity-session-binding',
@@ -343,6 +345,7 @@ export const recordAntigravitySession = async ({
     cwd: resolve(cwd),
     ...(stepIndex !== null && stepIndex !== undefined ? { lastHandledUserStepIndex: stepIndex } : {}),
     ...(promptDigest ? { lastHandledUserPromptDigest: promptDigest } : {}),
+    ...(createdAt ? { lastHandledUserCreatedAt: createdAt } : {}),
     updatedAt: new Date().toISOString(),
   };
   await atomicWriteJson(file, payload, { root: sessionsRoot });

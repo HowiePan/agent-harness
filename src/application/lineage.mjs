@@ -15,6 +15,28 @@ const lineageSchema = JSON.parse(readFileSync(new URL('../../schemas/run-lineage
 const activeLease = lease => lease.status === 'active';
 const activeDispatch = dispatch => ['requested', 'assigned'].includes(dispatch.status);
 const terminalStatus = status => ['closed', 'incomplete', 'failed', 'superseded'].includes(status);
+const blockedFeatureState = state => ['blocked', 'failed-budget', 'cancelled'].includes(state);
+const effectivelyAllRemainingBlocked = state => {
+  if (state?.status === 'all-remaining-blocked') return true;
+  if (state?.status !== 'ready' || !Array.isArray(state.features) || !state.features.length) return false;
+  if ((state.leases ?? []).some(activeLease) || (state.dispatches ?? []).some(activeDispatch)) return false;
+  const remaining = state.features.filter(feature => !['completed', 'superseded'].includes(feature.state));
+  if (!remaining.length) return false;
+  const blockedIds = new Set(remaining.filter(feature => blockedFeatureState(feature.state)).map(feature => feature.id));
+  if (!blockedIds.size) return false;
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (const feature of remaining) {
+      if (blockedIds.has(feature.id)) continue;
+      if ((feature.dependsOn ?? []).some(depId => blockedIds.has(depId))) {
+        blockedIds.add(feature.id);
+        progressed = true;
+      }
+    }
+  }
+  return remaining.every(feature => blockedIds.has(feature.id));
+};
 const rejectedPlanReview = state => state.status === 'closure-blocked' && state.submissions?.some(submission =>
   state.features?.some(feature => feature.id === submission.featureId && feature.metadata?.stage === 'plan-review')
   && submission.result?.status === 'completed' && submission.result.outputs?.['plan-review']?.value?.approved === false);
@@ -156,6 +178,11 @@ export const resolveRunLineage = ({ plan, states, currentLineage = null, policy 
         ?? (retiredParent ? candidateFor(retiredParent, createdAt) : null));
       const amendmentRetry = plan.intent.action === 'amend' && revision?.replacesAmendment
         && states.find(state => state.runId === revision.replacesAmendment.runId && matchesAmendmentRetry(state, plan));
+      const blockedCandidate = candidate => {
+        if (candidate.status === 'all-remaining-blocked') return true;
+        const raw = states.find(item => item.runId === candidate.runId);
+        return Boolean(raw && effectivelyAllRemainingBlocked(raw));
+      };
       if (plan.intent.action === 'quality' && plan.intent.preset === 'release-exhaustive') {
         action = 'block';
         selectedRunId = null;
@@ -191,8 +218,8 @@ export const resolveRunLineage = ({ plan, states, currentLineage = null, policy 
         reasonCode = 'APPROVED_REPLAN_REPLACES_TERMINAL_IMPLEMENTATION';
       } else if (policy.automaticBlockedRunReplacement === true
         && plan.intent.action === 'produce'
-        && candidates.every(candidate => ['closed', 'all-remaining-blocked'].includes(candidate.status))
-        && candidates.some(candidate => candidate.status === 'all-remaining-blocked')
+        && candidates.every(candidate => candidate.status === 'closed' || blockedCandidate(candidate))
+        && candidates.some(blockedCandidate)
         && candidates.every(candidate => candidate.activeLeaseCount === 0 && candidate.activeDispatchCount === 0)
         && candidates.some(candidate => candidate.sourceDigest !== plan.run.sourceDigest)) {
         action = 'supersede-and-start';

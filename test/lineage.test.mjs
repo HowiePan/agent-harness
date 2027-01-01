@@ -41,6 +41,27 @@ test('lineage resolver selects every safe lifecycle continuation without user ch
   const sourceReplan = resolveRunLineage({ plan: changedProducePlan, states: [blockedProduce], policy: { automaticBlockedRunReplacement: true }, now: () => now });
   assert.equal(sourceReplan.action, 'supersede-and-start');
   assert.equal(sourceReplan.reasonCode, 'BLOCKED_RUN_SOURCE_REPLANNED');
+  const transitivelyBlockedBody = {
+    ...state({ runId: 'transitively-blocked-produce', planDigest: 'd'.repeat(64), status: 'ready' }),
+    features: [
+      { id: 'shared/B1/collection-shared/0', state: 'blocked', dependsOn: [] },
+      { id: 'game/B1/doudizhu/0', state: 'pending', dependsOn: ['shared/B1/collection-shared/0'] },
+      { id: 'diagnostic/1', state: 'completed', dependsOn: [] },
+    ],
+  };
+  const transitivelyBlockedProduce = { ...transitivelyBlockedBody, authorityDigest: digestJson(Object.fromEntries(Object.entries(transitivelyBlockedBody).filter(([k]) => k !== 'authorityDigest'))) };
+  const transitiveReplan = resolveRunLineage({ plan: changedProducePlan, states: [transitivelyBlockedProduce], policy: { automaticBlockedRunReplacement: true }, now: () => now });
+  assert.equal(transitiveReplan.action, 'supersede-and-start');
+  assert.equal(transitiveReplan.reasonCode, 'BLOCKED_RUN_SOURCE_REPLANNED');
+  const runnableBody = {
+    ...state({ runId: 'partially-blocked-produce', planDigest: 'd'.repeat(64), status: 'ready' }),
+    features: [
+      { id: 'shared/B1/collection-shared/0', state: 'blocked', dependsOn: [] },
+      { id: 'game/B1/independent/0', state: 'pending', dependsOn: [] },
+    ],
+  };
+  const partiallyBlockedProduce = { ...runnableBody, authorityDigest: digestJson(Object.fromEntries(Object.entries(runnableBody).filter(([k]) => k !== 'authorityDigest'))) };
+  assert.equal(resolveRunLineage({ plan: changedProducePlan, states: [partiallyBlockedProduce], policy: { automaticBlockedRunReplacement: true }, now: () => now }).action, 'block');
   assert.equal(resolveRunLineage({ plan: changedProducePlan, states: [blockedProduce], now: () => now }).action, 'block');
   assert.equal(resolveRunLineage({ plan: { ...changedProducePlan, run: { ...changedProducePlan.run, sourceDigest: plan.run.sourceDigest } }, states: [blockedProduce], policy: { automaticBlockedRunReplacement: true }, now: () => now }).action, 'block');
   const baseBlocked = state({ runId: 'blocked-prerelease', planDigest: 'd'.repeat(64), status: 'all-remaining-blocked' });

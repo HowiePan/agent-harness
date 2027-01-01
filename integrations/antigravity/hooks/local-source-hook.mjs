@@ -169,6 +169,7 @@ export const handleAntigravityLocalSourceHook = async (event, { bindingsDir } = 
 
   let handledUserStepIndex = null;
   let handledUserPromptDigest = null;
+  let handledUserCreatedAt = null;
   if (event?.conversationId && event?.transcriptPath) {
     try {
       const { records } = await loadAntigravityTranscriptRecords(event.transcriptPath);
@@ -176,13 +177,17 @@ export const handleAntigravityLocalSourceHook = async (event, { bindingsDir } = 
       if (Number.isInteger(latestUser?.step_index)) {
         handledUserStepIndex = latestUser.step_index;
         handledUserPromptDigest = sha256(submitted);
+        handledUserCreatedAt = typeof latestUser?.created_at === 'string' ? latestUser.created_at : null;
         if (isAbsolute(bindingsDir ?? '')) {
           try {
             const declared = JSON.parse(await readFile(resolve(bindingsDir, 'bindings.json'), 'utf8'));
             const dataRoot = declared?.harness?.dataRoot;
             if (isAbsolute(dataRoot ?? '')) {
               const existingSession = JSON.parse(await readFile(resolve(dataRoot, 'host-bridge', 'antigravity-sessions', `${event.conversationId}.json`), 'utf8'));
-              if (existingSession?.lastHandledUserStepIndex === handledUserStepIndex && existingSession?.lastHandledUserPromptDigest === handledUserPromptDigest) {
+              const existingCreatedAt = typeof existingSession?.lastHandledUserCreatedAt === 'string' ? existingSession.lastHandledUserCreatedAt : null;
+              if (existingSession?.lastHandledUserStepIndex === handledUserStepIndex
+                && existingSession?.lastHandledUserPromptDigest === handledUserPromptDigest
+                && existingCreatedAt === handledUserCreatedAt) {
                 return {};
               }
             }
@@ -215,7 +220,11 @@ export const handleAntigravityLocalSourceHook = async (event, { bindingsDir } = 
       transcriptPath: event.transcriptPath,
       artifactDirectoryPath: event.artifactDirectoryPath ?? null,
       cwd,
-      ...(handledUserStepIndex !== null ? { lastHandledUserStepIndex: handledUserStepIndex, lastHandledUserPromptDigest: handledUserPromptDigest } : {}),
+      ...(handledUserStepIndex !== null ? {
+        lastHandledUserStepIndex: handledUserStepIndex,
+        lastHandledUserPromptDigest: handledUserPromptDigest,
+        lastHandledUserCreatedAt: handledUserCreatedAt,
+      } : {}),
     });
   }
 

@@ -95,6 +95,8 @@ test('extended resources reject missing active Dispatch policy binding',async t=
  await assert.rejects(readScriptPolicyBinding(request,resolve('.')),{code:'SCRIPT_POLICY_BINDING_INVALID'});
  request.policyBinding.packetDigest=d.dispatch.packetDigest;
  assert.equal((await readScriptPolicyBinding(request,resolve('.'))).policy.version,policy.version);
+ assert.equal((await readScriptPolicyBinding({...request,cwd:resolve(f.workspace,'work/owner')},resolve('.'))).policy.version,policy.version);
+ await assert.rejects(readScriptPolicyBinding({...request,cwd:resolve(f.workspace,'..')},resolve('.')),{code:'SCRIPT_POLICY_BINDING_INVALID'});
  if(process.platform==='win32'){
   const swapped=f.workspace.replace(/^([A-Za-z]):/,(_,drive)=>drive===drive.toUpperCase()?`${drive.toLowerCase()}:`:`${drive.toUpperCase()}:`);
   assert.equal((await readScriptPolicyBinding({...request,cwd:swapped},resolve('.'))).policy.version,policy.version);
