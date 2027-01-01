@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { assert, fail } from '../../common/errors.mjs';
 import { canonicalize, digestJson, sha256, withoutKeys } from '../../common/canonical.mjs';
-import { assertNoLinkPath, safeSegment } from '../../common/paths.mjs';
+import { assertNoLinkPath, safeSegment, slash } from '../../common/paths.mjs';
 import { captureWorkspace } from '../../common/workspace-snapshot.mjs';
 
 const runFile = promisify(execFile);
@@ -105,15 +105,41 @@ export const verifyGitVersionRelease = async ({ workspaceRoot, projectId, target
   return { ref, tagOid: local.tagOid, commit: local.commit, record: local.record, remoteVerified: true };
 };
 
+const isExcludedReleasePath = (rawPath, excluded = []) => {
+  const normalized = slash(rawPath).replace(/^\.\//, '').replace(/\/$/, '');
+  if (!normalized) return false;
+  const parts = normalized.split('/');
+  const excludedNames = new Set(excluded.filter(item => !slash(item).includes('/')));
+  const excludedPaths = [...new Set(excluded.map(item => slash(item).replace(/^\.\//, '').replace(/\/$/, '')).filter(item => item.includes('/')))];
+  return parts.some(part => excludedNames.has(part))
+    || excludedPaths.some(item => normalized === item || normalized.startsWith(`${item}/`));
+};
+
+const hasDirtyReleasePaths = (statusBuffer, excluded = []) => {
+  const entries = statusBuffer.toString('utf8').split('\0').filter(Boolean);
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const code = entry.slice(0, 2);
+    const path = entry.slice(3);
+    if (!isExcludedReleasePath(path, excluded)) return true;
+    if ((code.includes('R') || code.includes('C')) && i + 1 < entries.length) {
+      i += 1;
+      if (!isExcludedReleasePath(entries[i], excluded)) return true;
+    }
+  }
+  return false;
+};
+
 /** Publish an already approved version. Safe to retry after a push or local-state interruption. */
 export const publishGitVersionRelease = async ({ workspaceRoot, temporaryRoot, project, target, candidate, receipt, remote = 'origin' }) => {
   const projectId = project.id;
   const ref = releaseRef(projectId, target);
   const actualRoot = (await git(workspaceRoot, ['rev-parse', '--show-toplevel'], 'RELEASE_GIT_REPOSITORY_REQUIRED')).toString('utf8').trim();
   assert(resolve(actualRoot).toLowerCase() === resolve(workspaceRoot).toLowerCase(), 'RELEASE_GIT_ROOT_MISMATCH', 'Release workspace must be the Git repository root.');
-  const status = (await git(workspaceRoot, ['status', '--porcelain', '--untracked-files=all'], 'RELEASE_GIT_STATUS_FAILED')).toString('utf8');
-  assert(!status.trim(), 'RELEASE_GIT_DIRTY', 'Formal Git release requires a clean committed workspace.');
-  const snapshot = await captureWorkspace(workspaceRoot, { excluded: project.workspace.excluded ?? [] });
+  const excluded = project.workspace.excluded ?? [];
+  const status = await git(workspaceRoot, ['status', '--porcelain', '-z', '--untracked-files=all'], 'RELEASE_GIT_STATUS_FAILED');
+  assert(!hasDirtyReleasePaths(status, excluded), 'RELEASE_GIT_DIRTY', 'Formal Git release requires a clean committed workspace.');
+  const snapshot = await captureWorkspace(workspaceRoot, { excluded });
   assert(snapshot.digest === candidate.sourceDigest, 'RELEASE_GIT_SOURCE_DRIFT', 'Committed workspace differs from the frozen release candidate.');
   const commit = (await git(workspaceRoot, ['rev-parse', 'HEAD'], 'RELEASE_GIT_HEAD_FAILED')).toString('utf8').trim();
   assert(oidPattern.test(commit), 'RELEASE_GIT_HEAD_INVALID', 'Release HEAD is not a commit ID.');

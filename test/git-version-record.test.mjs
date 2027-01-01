@@ -91,3 +91,15 @@ test('a legacy local-only approval publishes its original receipt without anothe
   const repeated = await publishVersionRelease({ dataRoot, project, target: 'V3.8.5', workspaceRoot, candidateDigest: candidate.candidateDigest });
   assert.deepEqual(repeated.state.publication, result.state.publication);
 });
+
+test('Git publication ignores dirty files inside project.workspace.excluded while still rejecting owned dirty files', async t => {
+  const { root, workspaceRoot, project, candidate, receipt } = await fixture(t);
+  await mkdir(resolve(workspaceRoot, 'tabletop-collection'), { recursive: true });
+  await writeFile(resolve(workspaceRoot, 'tabletop-collection', 'untracked.txt'), 'sibling project work\n');
+  const excludedProject = { ...project, workspace: { ...project.workspace, excluded: ['tabletop-collection'] } };
+  const published = await publishGitVersionRelease({ workspaceRoot, temporaryRoot: root, project: excludedProject, target: 'V3.8.5', candidate, receipt });
+  assert.equal(published.remoteVerified, true);
+  await writeFile(resolve(workspaceRoot, 'README.md'), 'dirty owned source\n');
+  await assert.rejects(() => publishGitVersionRelease({ workspaceRoot, temporaryRoot: root, project: excludedProject, target: 'V3.8.5', candidate, receipt }),
+    error => error.code === 'RELEASE_GIT_DIRTY');
+});
